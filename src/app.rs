@@ -1340,8 +1340,8 @@ impl VerilogIde {
         if let Some(path) = clicked {
             self.side = SideView::Explorer;
             self.sidebar_visible = true;
-            self.note_explorer(path);
             self.expand_to(&path);
+            self.note_explorer(path);
         }
     }
 
