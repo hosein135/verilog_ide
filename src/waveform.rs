@@ -174,6 +174,7 @@ pub struct WaveInput {
     pub shortcuts: Vec<Shortcut>,
 }
 
+#[derive(Clone, Debug)]
 struct Scale {
     label: String,
     factor: u64,
@@ -1568,7 +1569,7 @@ impl WaveView {
             return Some(number);
         };
         let exp = unit_index as i32 - scale_unit as i32;
-        let mut ticks = number / f64::from(self.scale.factor.max(1));
+        let mut ticks = number / (self.scale.factor.max(1) as f64);
         if exp >= 0 {
             ticks *= 1000_f64.powi(exp);
         } else {

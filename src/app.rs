@@ -14,8 +14,8 @@ use crate::wave_tools::{self, WaveToolKind, WaveToolOutput};
 use crate::waveform::{self, Radix, ViewMode, WaveCmd, WaveInput, WaveNotice, WaveView};
 use crate::welcome::{self, StartChoice};
 use cpui::{
-    App, Appearance, Color, CursorIcon, FileDialog, Frame, IconName, Keymap, Options, Rect,
-    Response, Sizing, Theme, TreeUi, Ui,
+    Action, App, Appearance, Color, FileDialog, Frame, IconName, Keymap, Options, Rect, Response,
+    Sizing, Theme, TreeUi, Ui,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
