@@ -63,12 +63,8 @@ pub fn prepare_job(
 
     let tb_src = std::fs::read_to_string(&tb_path)
         .map_err(|e| format!("Read {}: {e}", tb_path.display()))?;
-    let top = pick_top_module(&tb_path, &tb_src).ok_or_else(|| {
-        format!(
-            "Could not find a module in testbench {}",
-            tb_path.display()
-        )
-    })?;
+    let top = pick_top_module(&tb_path, &tb_src)
+        .ok_or_else(|| format!("Could not find a module in testbench {}", tb_path.display()))?;
 
     let vcd_name = parse_dumpfile(&tb_src).unwrap_or_else(|| format!("{top}.vcd"));
     let expected_vcd = resolve_vcd_path(root, &vcd_name);
@@ -200,10 +196,7 @@ fn pick_testbench(
         if content.contains("$finish") {
             score += 3;
         }
-        if module_names(content)
-            .iter()
-            .any(|m| is_testbench_ident(m))
-        {
+        if module_names(content).iter().any(|m| is_testbench_ident(m)) {
             score += 4;
         }
         score

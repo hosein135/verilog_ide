@@ -22,6 +22,23 @@ const INDENT: &str = "    ";
 const UNDO_LIMIT: usize = 80;
 const JOIN: Duration = Duration::from_millis(800);
 
+/// Byte offset of the first character on a 1-based `line`.
+pub fn line_byte(content: &str, line: usize) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    let mut current = 1usize;
+    for (index, ch) in content.char_indices() {
+        if ch == '\n' {
+            current += 1;
+            if current == line {
+                return (index + ch.len_utf8()).min(content.len());
+            }
+        }
+    }
+    content.len()
+}
+
 /// Byte offset `cursor` as a 1-based line and column.
 pub fn cursor_line_col(content: &str, cursor: usize) -> (usize, usize) {
     let mut line = 1usize;
@@ -1786,7 +1803,7 @@ fn tab_stop(x: f32, digit: f32) -> f32 {
 mod tests {
     use super::{
         cursor_line_col, end_byte, home_byte, indent_lines, insert, leading_indent, line_at,
-        line_body, line_starts, normalize, sel_range, undo, word_at, EditKind, Session,
+        line_body, line_byte, line_starts, normalize, sel_range, undo, word_at, EditKind, Session,
     };
     use crate::project::OpenFile;
     use std::path::PathBuf;
@@ -1809,6 +1826,15 @@ mod tests {
         assert_eq!(line_body("a\nb\n", &starts, 2), "");
         assert_eq!(line_at(&starts, 2), 1);
         assert_eq!(line_at(&starts, 1), 0);
+    }
+
+    #[test]
+    fn line_byte_finds_the_third_line() {
+        let text = "a\nbc\ndef";
+        assert_eq!(line_byte(text, 1), 0);
+        assert_eq!(line_byte(text, 2), 2);
+        assert_eq!(line_byte(text, 3), 5);
+        assert_eq!(line_byte(text, 9), text.len());
     }
 
     #[test]

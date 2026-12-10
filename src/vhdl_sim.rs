@@ -47,9 +47,8 @@ pub fn prepare_job(
             .to_string()
     })?;
     let tb_src = read_open_or_disk(&tb_path, open)?;
-    let top = pick_top_entity(&tb_path, &tb_src).ok_or_else(|| {
-        format!("Could not find an entity in {}", tb_path.display())
-    })?;
+    let top = pick_top_entity(&tb_path, &tb_src)
+        .ok_or_else(|| format!("Could not find an entity in {}", tb_path.display()))?;
     let wave_stem = top.strip_suffix("_tb").unwrap_or(&top);
     let expected_vcd = root.join(format!("{wave_stem}.vcd"));
     Ok(VhdlJob {
@@ -159,13 +158,7 @@ fn run_vhdl_job(job: &VhdlJob) -> SimResult {
 /// The SystemVerilog name xezim gives a VHDL identifier.
 fn sv_ident(name: &str) -> String {
     name.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch
-            } else {
-                '_'
-            }
-        })
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
         .collect()
 }
 
@@ -261,10 +254,7 @@ fn entity_names(src: &str) -> Vec<String> {
                     .collect();
                 let after = rest[name.len()..].trim_start();
                 let declares = after.starts_with("is")
-                    && after
-                        .as_bytes()
-                        .get(2)
-                        .is_none_or(|b| !is_ident_byte(*b));
+                    && after.as_bytes().get(2).is_none_or(|b| !is_ident_byte(*b));
                 if !name.is_empty() && declares {
                     names.push(name);
                 }

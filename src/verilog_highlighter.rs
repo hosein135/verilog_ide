@@ -5,31 +5,160 @@ use std::ops::Range;
 use std::path::Path;
 
 const KEYWORDS: &[&str] = &[
-    "alias", "always", "always_comb", "always_ff", "always_latch", "and", "assign", "automatic",
-    "begin", "bind", "buf", "bufif0", "bufif1", "case", "casex", "casez", "cell", "cmos",
-    "deassign", "default", "defparam", "disable", "edge", "else", "end", "endcase",
-    "endfunction", "endgenerate", "endmodule", "endprimitive", "endspecify", "endtable",
-    "endtask", "event", "for", "force", "forever", "fork", "function", "generate", "genvar",
-    "highz0", "highz1", "if", "ifnone", "initial", "inout", "input", "integer", "join",
-    "join_any", "join_none", "large", "localparam", "macromodule", "medium", "module", "nand",
-    "negedge", "nmos", "nor", "not", "notif0", "notif1", "or", "output", "parameter", "pmos",
-    "posedge", "primitive", "pull0", "pull1", "pulldown", "pullup", "rcmos", "real", "realtime",
-    "reg", "release", "repeat", "return", "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1",
-    "scalared", "signed", "small", "specify", "specparam", "strong0", "strong1", "supply0",
-    "supply1", "table", "task", "time", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1",
-    "triand", "trior", "trireg", "unsigned", "until", "until_with", "use", "vectored", "wait",
-    "wand", "weak0", "weak1", "while", "wire", "with", "wor", "xnor", "xor",
+    "alias",
+    "always",
+    "always_comb",
+    "always_ff",
+    "always_latch",
+    "and",
+    "assign",
+    "automatic",
+    "begin",
+    "bind",
+    "buf",
+    "bufif0",
+    "bufif1",
+    "case",
+    "casex",
+    "casez",
+    "cell",
+    "cmos",
+    "deassign",
+    "default",
+    "defparam",
+    "disable",
+    "edge",
+    "else",
+    "end",
+    "endcase",
+    "endfunction",
+    "endgenerate",
+    "endmodule",
+    "endprimitive",
+    "endspecify",
+    "endtable",
+    "endtask",
+    "event",
+    "for",
+    "force",
+    "forever",
+    "fork",
+    "function",
+    "generate",
+    "genvar",
+    "highz0",
+    "highz1",
+    "if",
+    "ifnone",
+    "initial",
+    "inout",
+    "input",
+    "integer",
+    "join",
+    "join_any",
+    "join_none",
+    "large",
+    "localparam",
+    "macromodule",
+    "medium",
+    "module",
+    "nand",
+    "negedge",
+    "nmos",
+    "nor",
+    "not",
+    "notif0",
+    "notif1",
+    "or",
+    "output",
+    "parameter",
+    "pmos",
+    "posedge",
+    "primitive",
+    "pull0",
+    "pull1",
+    "pulldown",
+    "pullup",
+    "rcmos",
+    "real",
+    "realtime",
+    "reg",
+    "release",
+    "repeat",
+    "return",
+    "rnmos",
+    "rpmos",
+    "rtran",
+    "rtranif0",
+    "rtranif1",
+    "scalared",
+    "signed",
+    "small",
+    "specify",
+    "specparam",
+    "strong0",
+    "strong1",
+    "supply0",
+    "supply1",
+    "table",
+    "task",
+    "time",
+    "tran",
+    "tranif0",
+    "tranif1",
+    "tri",
+    "tri0",
+    "tri1",
+    "triand",
+    "trior",
+    "trireg",
+    "unsigned",
+    "until",
+    "until_with",
+    "use",
+    "vectored",
+    "wait",
+    "wand",
+    "weak0",
+    "weak1",
+    "while",
+    "wire",
+    "with",
+    "wor",
+    "xnor",
+    "xor",
     // Common SystemVerilog
-    "logic", "bit", "byte", "int", "longint", "shortint", "typedef", "struct", "enum",
-    "interface", "endinterface", "class", "endclass", "package", "endpackage", "import",
-    "export", "virtual", "static", "const", "unique", "priority", "assert", "property",
+    "logic",
+    "bit",
+    "byte",
+    "int",
+    "longint",
+    "shortint",
+    "typedef",
+    "struct",
+    "enum",
+    "interface",
+    "endinterface",
+    "class",
+    "endclass",
+    "package",
+    "endpackage",
+    "import",
+    "export",
+    "virtual",
+    "static",
+    "const",
+    "unique",
+    "priority",
+    "assert",
+    "property",
 ];
 
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "else", "enum", "extern",
-    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
-    "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
-    "type", "unsafe", "use", "where", "while",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,13 +178,48 @@ pub struct Highlight(TokenKind);
 impl Highlight {
     fn color(self) -> Color {
         match self.0 {
-            TokenKind::Comment => Color { r: 0.34, g: 0.46, b: 0.40, a: 1.0 },
-            TokenKind::Directive => Color { r: 0.05, g: 0.40, b: 0.52, a: 1.0 },
-            TokenKind::String => Color { r: 0.62, g: 0.32, b: 0.05, a: 1.0 },
-            TokenKind::Number => Color { r: 0.08, g: 0.45, b: 0.28, a: 1.0 },
-            TokenKind::Keyword => Color { r: 0.68, g: 0.26, b: 0.08, a: 1.0 },
-            TokenKind::SystemTask => Color { r: 0.12, g: 0.32, b: 0.66, a: 1.0 },
-            TokenKind::Operator => Color { r: 0.25, g: 0.32, b: 0.38, a: 1.0 },
+            TokenKind::Comment => Color {
+                r: 0.34,
+                g: 0.46,
+                b: 0.40,
+                a: 1.0,
+            },
+            TokenKind::Directive => Color {
+                r: 0.05,
+                g: 0.40,
+                b: 0.52,
+                a: 1.0,
+            },
+            TokenKind::String => Color {
+                r: 0.62,
+                g: 0.32,
+                b: 0.05,
+                a: 1.0,
+            },
+            TokenKind::Number => Color {
+                r: 0.08,
+                g: 0.45,
+                b: 0.28,
+                a: 1.0,
+            },
+            TokenKind::Keyword => Color {
+                r: 0.68,
+                g: 0.26,
+                b: 0.08,
+                a: 1.0,
+            },
+            TokenKind::SystemTask => Color {
+                r: 0.12,
+                g: 0.32,
+                b: 0.66,
+                a: 1.0,
+            },
+            TokenKind::Operator => Color {
+                r: 0.25,
+                g: 0.32,
+                b: 0.38,
+                a: 1.0,
+            },
         }
     }
 }
@@ -185,8 +349,7 @@ fn highlight_line(
             continue;
         }
 
-        if b.is_ascii_digit()
-            || (b == b'.' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
         {
             let start = i;
             i += 1;
@@ -217,7 +380,8 @@ fn highlight_line(
             if bytes.get(i) == Some(&b'[') {
                 i += 1;
             }
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
             {
                 i += 1;
             }
@@ -254,7 +418,12 @@ fn highlight_line(
     merge_spans(spans)
 }
 
-fn push_span(spans: &mut Vec<(Range<usize>, Highlight)>, start: usize, end: usize, kind: TokenKind) {
+fn push_span(
+    spans: &mut Vec<(Range<usize>, Highlight)>,
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+) {
     if start < end {
         spans.push((start..end, Highlight(kind)));
     }
@@ -289,8 +458,29 @@ fn is_keyword(word: &str, rust: bool, vhdl: bool) -> bool {
 fn is_operator_byte(b: u8) -> bool {
     matches!(
         b,
-        b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'!' | b'&' | b'|' | b'^'
-            | b'~' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b':' | b',' | b'.' | b'?'
+        b'+' | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'='
+            | b'<'
+            | b'>'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b';'
+            | b':'
+            | b','
+            | b'.'
+            | b'?'
     )
 }
 
@@ -315,15 +505,101 @@ pub fn vhdl_syntax_for_path(path: &Path) -> bool {
 }
 
 const VHDL_KEYWORDS: &[&str] = &[
-    "abs", "access", "after", "alias", "all", "and", "architecture", "array", "assert",
-    "attribute", "begin", "block", "body", "buffer", "bus", "case", "component",
-    "configuration", "constant", "disconnect", "downto", "else", "elsif", "end", "entity",
-    "exit", "file", "for", "function", "generate", "generic", "group", "guarded", "if",
-    "impure", "in", "inertial", "inout", "is", "label", "library", "linkage", "literal",
-    "loop", "map", "mod", "nand", "new", "next", "nor", "not", "null", "of", "on", "open",
-    "or", "others", "out", "package", "port", "postponed", "procedure", "process", "pure",
-    "range", "record", "register", "reject", "rem", "report", "return", "rol", "ror",
-    "select", "severity", "signal", "shared", "sla", "sll", "sra", "srl", "subtype", "then",
-    "to", "transport", "type", "unaffected", "units", "until", "use", "variable", "wait",
-    "when", "while", "with", "xnor", "xor",
+    "abs",
+    "access",
+    "after",
+    "alias",
+    "all",
+    "and",
+    "architecture",
+    "array",
+    "assert",
+    "attribute",
+    "begin",
+    "block",
+    "body",
+    "buffer",
+    "bus",
+    "case",
+    "component",
+    "configuration",
+    "constant",
+    "disconnect",
+    "downto",
+    "else",
+    "elsif",
+    "end",
+    "entity",
+    "exit",
+    "file",
+    "for",
+    "function",
+    "generate",
+    "generic",
+    "group",
+    "guarded",
+    "if",
+    "impure",
+    "in",
+    "inertial",
+    "inout",
+    "is",
+    "label",
+    "library",
+    "linkage",
+    "literal",
+    "loop",
+    "map",
+    "mod",
+    "nand",
+    "new",
+    "next",
+    "nor",
+    "not",
+    "null",
+    "of",
+    "on",
+    "open",
+    "or",
+    "others",
+    "out",
+    "package",
+    "port",
+    "postponed",
+    "procedure",
+    "process",
+    "pure",
+    "range",
+    "record",
+    "register",
+    "reject",
+    "rem",
+    "report",
+    "return",
+    "rol",
+    "ror",
+    "select",
+    "severity",
+    "signal",
+    "shared",
+    "sla",
+    "sll",
+    "sra",
+    "srl",
+    "subtype",
+    "then",
+    "to",
+    "transport",
+    "type",
+    "unaffected",
+    "units",
+    "until",
+    "use",
+    "variable",
+    "wait",
+    "when",
+    "while",
+    "with",
+    "xnor",
+    "xor",
 ];

@@ -91,7 +91,11 @@ pub fn locate_samples_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("samples"));
-            candidates.extend(walk_up(dir.to_path_buf()).into_iter().map(|p| p.join("samples")));
+            candidates.extend(
+                walk_up(dir.to_path_buf())
+                    .into_iter()
+                    .map(|p| p.join("samples")),
+            );
         }
     }
 
@@ -110,10 +114,7 @@ pub fn locate_language_sample(language: ProjectLanguage) -> Option<PathBuf> {
         ProjectLanguage::Verilog => locate_half_adder_sample(),
         ProjectLanguage::Vhdl => {
             let nested = samples.join("half_adder_vhdl");
-            nested
-                .join("half_adder.vhd")
-                .is_file()
-                .then_some(nested)
+            nested.join("half_adder.vhd").is_file().then_some(nested)
         }
     }
 }
@@ -167,7 +168,10 @@ pub fn validate_entry_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-pub fn load_project(root: PathBuf, choice: Option<ProjectLanguage>) -> Result<IdeProject, LoadError> {
+pub fn load_project(
+    root: PathBuf,
+    choice: Option<ProjectLanguage>,
+) -> Result<IdeProject, LoadError> {
     if !root.is_dir() {
         return Err(LoadError::Io(format!("Not a folder: {}", root.display())));
     }
@@ -522,9 +526,173 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>, pred: &impl Fn(&Path) -> bool)
 
 fn is_verilog_file(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("v" | "vh" | "sv" | "svh" | "vl")
     )
+}
+
+/// Path relative to `root` when `path` is inside it, otherwise the full path.
+pub fn relative_display(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+/// Every file the explorer would show, sorted, for Go to File.
+pub fn list_workspace_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk_workspace(root, &mut files);
+    files.sort();
+    files
+}
+
+const SEARCH_FILE_LIMIT: usize = 400;
+const SEARCH_FILE_BYTES: u64 = 512 * 1024;
+const SEARCH_HITS_PER_FILE: usize = 30;
+
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    pub start: usize,
+    pub end: usize,
+    pub preview: String,
+}
+
+/// Case-insensitive search of workspace text files. Stops after `hit_limit` matches.
+pub fn search_paths(paths: &[PathBuf], query: &str, hit_limit: usize) -> Vec<SearchHit> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() || hit_limit == 0 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+    for path in paths {
+        if hits.len() >= hit_limit || scanned >= SEARCH_FILE_LIMIT {
+            break;
+        }
+        if !is_searchable(path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > SEARCH_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        scanned += 1;
+        let room = hit_limit.min(hits.len() + SEARCH_HITS_PER_FILE);
+        collect_hits(path, &text, &needle, &mut hits, room);
+    }
+    hits
+}
+
+fn is_searchable(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "v" | "sv"
+                | "vh"
+                | "svh"
+                | "vl"
+                | "vhd"
+                | "vhdl"
+                | "md"
+                | "txt"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "log"
+                | "csv"
+                | "h"
+                | "saif"
+        )
+    )
+}
+
+fn collect_hits(path: &Path, text: &str, needle: &str, hits: &mut Vec<SearchHit>, limit: usize) {
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0usize;
+    while hits.len() < limit {
+        let Some(rel) = lower[from..].find(needle) else {
+            break;
+        };
+        let start = from + rel;
+        let end = (start + needle.len()).min(text.len());
+        let (line, column) = line_col_at(text, start);
+        hits.push(SearchHit {
+            path: path.to_path_buf(),
+            line,
+            column,
+            start,
+            end,
+            preview: line_preview(text, start),
+        });
+        from = end;
+        if from >= lower.len() {
+            break;
+        }
+    }
+}
+
+fn line_col_at(text: &str, byte: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (index, ch) in text.char_indices() {
+        if index >= byte {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+fn line_preview(text: &str, byte: usize) -> String {
+    let start = text[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let end = text[byte..]
+        .find('\n')
+        .map(|index| byte + index)
+        .unwrap_or(text.len());
+    let mut line: String = text[start..end].trim().chars().take(120).collect();
+    if text[start..end].trim().chars().count() > 120 {
+        line.push('…');
+    }
+    line
+}
+
+fn walk_workspace(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if should_skip(&name) || name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            walk_workspace(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
 }
 
 /// Collect all directory paths in a tree (for expand-all in explorer).
@@ -616,11 +784,26 @@ pub fn save_file(file: &mut OpenFile) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_project_in, delete_file, infer_language, load_project, rename_file,
-        sanitize_project_name, validate_entry_name,
+        create_project_in, delete_file, infer_language, list_workspace_files, load_project,
+        relative_display, rename_file, sanitize_project_name, search_paths, validate_entry_name,
     };
     use crate::language::ProjectLanguage;
     use std::path::PathBuf;
+
+    #[test]
+    fn workspace_lists_and_searches_the_half_adder() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/half_adder");
+        let files = list_workspace_files(&root);
+        assert!(files.iter().any(|path| path.ends_with("half_adder.v")));
+        let hits = search_paths(&files, "half_adder", 20);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.line >= 1 && hit.path.ends_with("half_adder.v")));
+        assert_eq!(
+            relative_display(&root, &root.join("half_adder.v")),
+            PathBuf::from("half_adder.v").display().to_string()
+        );
+    }
 
     #[test]
     fn samples_load_as_their_language() {
@@ -637,10 +820,7 @@ mod tests {
 
     #[test]
     fn new_project_scaffolds_and_renames() {
-        let dir = std::env::temp_dir().join(format!(
-            "verilog-ide-proj-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("verilog-ide-proj-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let project = create_project_in(&dir, "Demo Adder", ProjectLanguage::Vhdl).expect("create");
         assert!(project.root.join("Demo_Adder.vhd").is_file());

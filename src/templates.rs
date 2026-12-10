@@ -60,7 +60,10 @@ pub fn design_ident(name: &str) -> String {
 }
 
 /// Design file, its body, testbench file, and its body for a new project.
-pub fn scaffold_pair(language: ProjectLanguage, project_name: &str) -> (String, String, String, String) {
+pub fn scaffold_pair(
+    language: ProjectLanguage,
+    project_name: &str,
+) -> (String, String, String, String) {
     let ident = design_ident(project_name);
     match language {
         ProjectLanguage::Verilog => (

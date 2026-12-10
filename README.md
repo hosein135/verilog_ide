@@ -4,14 +4,15 @@ Desktop IDE for **Verilog** and **VHDL**, written in Rust with [CPUI](https://gi
 
 ## Features
 
-- Start screen with only **New Verilog**, **New VHDL**, and **Open existing**. Nothing is opened until you choose one.
-- Project explorer with file-type icons, and create, rename, and delete for files
-- Light theme
+- Welcome window on startup: load a sample, create a Verilog or VHDL project, or open a folder as the project. Recent folders are listed there and under **File**
+- Activity bar for Explorer, Search, and Run, plus a command palette, Go to File, Go to Line, and search across the folder
+- Explorer tree with indent guides, file-type icons, and a context menu to create, rename, delete, and copy a path
+- Dark theme by default, with Light under **View → Appearance**
 - Multi-tab editor with syntax highlighting for Verilog and VHDL. The status bar shows the caret line and column
 - New design / testbench templates for the project's language
 - **Samples** menu: Verilog half adder (`samples/half_adder`) and VHDL half adder (`samples/half_adder_vhdl`)
 - **Run** (F5): Verilog and VHDL both use [xezim](https://github.com/aionhw/xezim) (`vhd` branch) and write a `.vcd`
-- **Text / Wave** for the active `.vcd`, `.fst`, or `.ghw` sits on the right of the tab bar. Traces are drawn with [wellen](https://github.com/ekiwi/wellen) from [Surfer](https://gitlab.com/surfer-project/surfer)
+- **Text / Wave** for the active `.vcd`, `.fst`, or `.ghw` sits on the right of the tab bar. Traces are drawn with [wellen](https://github.com/ekiwi/wellen) from [Surfer](https://gitlab.com/surfer-project/surfer), with Surfer-style zoom, pan, markers, measure, and value formats
 - **Anon VCD**: flatten and rename the open `.vcd` with [vcd-anon](https://gitlab.com/surfer-project/vcd-anon). Writes `name.anon.vcd` and `name.anon.mapping.txt`
 - **To SAIF**: convert a `.vcd` / `.fst` / `.ghw` dump to a switching-activity `.saif` with [wave2saif](https://gitlab.com/surfer-project/wave2saif)
 - Console + problems panel, find, save shortcuts
@@ -63,7 +64,18 @@ Verilog and VHDL projects simulate with the bundled [xezim](https://github.com/a
 
 [Surfer](https://gitlab.com/surfer-project/surfer) is vendored at `vendor/surfer` (`v0.7.0`). Its parser, [wellen](https://github.com/ekiwi/wellen), is a Cargo dependency and is compiled with the rest of the crate.
 
-Open a `.vcd`, `.fst`, or `.ghw` file, then use **Text** or **Wave** beside the tab bar (or **View**). Wave draws traces in the editor pane (scroll to zoom, drag to pan, click to place a cursor). **Run** opens the new `.vcd` as a waveform.
+Open a `.vcd`, `.fst`, or `.ghw` file, then use **Text** or **Wave** beside the tab bar (or **View**). Wave draws traces in the editor pane. **Run** opens the new `.vcd` as a waveform.
+
+The viewer follows Surfer's controls:
+
+- Scroll zooms at the pointer. Drag pans. **Ctrl-drag** zooms into that range. **Shift-drag** measures, and **Zoom to measure** fits that span
+- **+** / **−** zoom, **Shift+F** fits the whole dump, **S** / **E** jump to the start or end, **Space** centers the cursor
+- **H** / **L** or **Left** / **Right** step to the previous or next edge (**Shift** skips zeros). **Up** / **Down** select a signal. **Ctrl+Up** / **Ctrl+Down** reorder it
+- **M** drops a marker at the cursor. **0**–**9** jump to that marker. **Ctrl** plus a digit moves the marker. The overview strip shows the full time range
+- A scope tree, filter, and value column sit beside the traces. Formats are hex, bin, oct, unsigned, signed, and ASCII. Double-click a name to cycle the format
+- Middle-button drag matches Surfer's compass: left or right zooms into the gesture, up-left fits, up-right zooms out, down-left jumps to the start, and down-right jumps to the end
+
+Right-click the waves for the same commands. **Go to time** accepts a number of ticks or a time such as `12ns`.
 
 ## VCD tools
 
