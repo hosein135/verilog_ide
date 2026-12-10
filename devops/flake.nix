@@ -29,9 +29,8 @@
             overlays = [ (import rustOverlay) ];
           };
           # xezim on the vhd branch (vendor/xezim) requires rustc 1.100+.
-          # The rust-overlay pin in ./.tack is the revision previously recorded
-          # in flake.lock, which predates that release. Move it with
-          # `tack update rust-overlay`.
+          # That release is in the rust-overlay pin in ./.tack (2026-12-09).
+          # Move the pin with `tack update rust-overlay`.
           rustToolchain = pkgs.rust-bin.stable."1.100.0".default;
           linuxRuntimeLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [
             pkgs.libxkbcommon

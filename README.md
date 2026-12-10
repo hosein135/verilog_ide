@@ -33,7 +33,7 @@ What `run.sh` does:
 
 ## Reproducibility
 
-- **Nix**: `devops/flake.nix` has no inputs of its own. nixpkgs **25.05** and rust-overlay are pinned in `devops/.tack` (tack). `nix flake update` cannot move them; `tack update <name>` does. The dev shell asks for Rust **1.100.0**. The frozen rust-overlay revision is the one previously recorded in `devops/flake.lock`, which predates that release. Move it with `tack update rust-overlay`
+- **Nix**: `devops/flake.nix` has no inputs of its own. nixpkgs **25.05** and rust-overlay are pinned in `devops/.tack` (tack). `nix flake update` cannot move them; `tack update <name>` does. The rust-overlay pin is the 2026-12-09 manifest update, which provides Rust **1.100.0**
 - **Cargo**: committed `Cargo.lock` pins crates.io; xezim, Surfer, vcd-anon, and wave2saif are vendored under `vendor/` so `cargo build` does not fetch their git repos
 - **Toolchain file**: `rust-toolchain.toml` selects 1.100.0 for rustup-based builds outside Nix. Vendored xezim requires Rust 1.100 or newer
 

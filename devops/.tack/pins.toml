@@ -2,7 +2,7 @@
 # nix reads pins.lock.json; this file drives tack update
 #
 # nixpkgs is NixOS 25.05, frozen at the revision this repo already locked.
-# rust-overlay is the same revision previously recorded in flake.lock.
+# rust-overlay is the 2026-12-09 manifest update, which includes Rust 1.100.0.
 # `tack update <name>` is required to move a pin. `nix flake update` cannot.
 #
 # Both pins are trees (`type = "fetch"`). The dev shell imports nixpkgs and the
@@ -14,6 +14,6 @@ frozen = "ac62194c3917d5f474c1a844b6fd6da2db95077d"
 type = "fetch"
 
 [inputs.rust-overlay]
-url = "github:oxalica/rust-overlay/d03cd474bd97389dcc2e8cd3b3bb6b8c6e346b1a"
-frozen = "d03cd474bd97389dcc2e8cd3b3bb6b8c6e346b1a"
+url = "github:oxalica/rust-overlay/0e754f122e4ba67a11066ca5e6c469e421a083cc"
+frozen = "0e754f122e4ba67a11066ca5e6c469e421a083cc"
 type = "fetch"

@@ -1,7 +1,7 @@
 {
   "$declared": {
     "nixpkgs": "github:NixOS/nixpkgs/nixos-25.05",
-    "rust-overlay": "github:oxalica/rust-overlay/d03cd474bd97389dcc2e8cd3b3bb6b8c6e346b1a"
+    "rust-overlay": "github:oxalica/rust-overlay/0e754f122e4ba67a11066ca5e6c469e421a083cc"
   },
   "nixpkgs": {
     "type": "github",
@@ -15,8 +15,8 @@
     "type": "github",
     "owner": "oxalica",
     "repo": "rust-overlay",
-    "rev": "d03cd474bd97389dcc2e8cd3b3bb6b8c6e346b1a",
-    "narHash": "sha256-en4IoUeCqvq9F66YhwOrUFw1nc70OBhrJwrzfalezvY=",
-    "lastModified": 1788165049
+    "rev": "0e754f122e4ba67a11066ca5e6c469e421a083cc",
+    "narHash": "sha256-YDaJSc5ZB3oIet8ib5qS0VUgVzPXY9R96CQ+pA+VtP0=",
+    "lastModified": 1796826847
   }
 }
