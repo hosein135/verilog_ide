@@ -8,6 +8,7 @@ use crate::project::{
 };
 use crate::sim::{self, SimResult};
 use crate::templates;
+use crate::verilog_highlighter;
 use crate::vhdl_sim;
 use crate::wave_tools::{self, WaveToolKind, WaveToolOutput};
 use crate::waveform::{self, ViewMode, WaveNav, WaveView};

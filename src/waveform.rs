@@ -432,6 +432,111 @@ fn draw_trace(
     }
 }
 
+fn format_timescale(ts: Option<wellen::Timescale>) -> String {
+    let Some(ts) = ts else {
+        return "ticks".into();
+    };
+    let unit = match ts.unit {
+        wellen::TimescaleUnit::ZeptoSeconds => "zs",
+        wellen::TimescaleUnit::AttoSeconds => "as",
+        wellen::TimescaleUnit::FemtoSeconds => "fs",
+        wellen::TimescaleUnit::PicoSeconds => "ps",
+        wellen::TimescaleUnit::NanoSeconds => "ns",
+        wellen::TimescaleUnit::MicroSeconds => "us",
+        wellen::TimescaleUnit::MilliSeconds => "ms",
+        wellen::TimescaleUnit::Seconds => "s",
+        wellen::TimescaleUnit::Unknown => return "ticks".into(),
+    };
+    format!("{}{unit}", ts.factor.max(1))
+}
+
+fn format_ticks(ticks: u64, timescale: &str) -> String {
+    let Some((factor, unit)) = split_timescale(timescale) else {
+        return ticks.to_string();
+    };
+    const UNITS: [&str; 8] = ["zs", "as", "fs", "ps", "ns", "us", "ms", "s"];
+    let Some(mut idx) = UNITS.iter().position(|name| *name == unit) else {
+        return format!("{ticks}{timescale}");
+    };
+    let mut value = u128::from(ticks) * u128::from(factor.max(1));
+    while value >= 1000 && value.is_multiple_of(1000) && idx + 1 < UNITS.len() {
+        value /= 1000;
+        idx += 1;
+    }
+    format!("{value}{}", UNITS[idx])
+}
+
+fn split_timescale(timescale: &str) -> Option<(u64, &'static str)> {
+    const UNITS: [&str; 8] = ["zs", "as", "fs", "ps", "ns", "us", "ms", "s"];
+    let text = timescale.trim();
+    let unit = UNITS.into_iter().find(|unit| text.ends_with(unit))?;
+    let factor = text[..text.len() - unit.len()].trim().parse().ok()?;
+    Some((factor, unit))
+}
+
+fn decode_value(
+    value: wellen::SignalValueRef<'_>,
+    width: u32,
+    is_bit: bool,
+    time: u64,
+) -> Change {
+    match value {
+        wellen::SignalValueRef::BitVec(bits) => {
+            let text = bits.bit_string();
+            if is_bit || width <= 1 {
+                Change {
+                    time,
+                    level: bit_level(text.chars().next()),
+                    label: text,
+                }
+            } else {
+                Change {
+                    time,
+                    level: Level::Bus,
+                    label: bus_label(&text),
+                }
+            }
+        }
+        wellen::SignalValueRef::Real(value) => Change {
+            time,
+            level: Level::Bus,
+            label: format!("{value}"),
+        },
+        wellen::SignalValueRef::String(value) => Change {
+            time,
+            level: Level::Bus,
+            label: value.to_string(),
+        },
+        wellen::SignalValueRef::Event => Change {
+            time,
+            level: Level::Unknown,
+            label: "event".into(),
+        },
+    }
+}
+
+fn bit_level(bit: Option<char>) -> Level {
+    match bit {
+        Some('1' | 'h' | 'H') => Level::High,
+        Some('0' | 'l' | 'L') => Level::Low,
+        _ => Level::Unknown,
+    }
+}
+
+fn bus_label(bits: &str) -> String {
+    if bits.is_empty()
+        || bits.len() > 128
+        || !bits.bytes().all(|byte| byte == b'0' || byte == b'1')
+    {
+        return bits.to_string();
+    }
+    let mut value: u128 = 0;
+    for byte in bits.bytes() {
+        value = (value << 1) | u128::from(byte == b'1');
+    }
+    format!("{value:#x}")
+}
+
 fn time_to_x(t: f64, t0: f64, span: f64, wave_x: f32, wave_w: f32) -> f32 {
     wave_x + (((t - t0) / span).clamp(0.0, 1.0) as f32) * wave_w
 }
