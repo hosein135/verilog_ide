@@ -80,7 +80,6 @@ enum PaletteKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BottomTab {
     Problems,
     Console,
