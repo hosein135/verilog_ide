@@ -109,7 +109,7 @@ pub enum Gesture {
     None,
     /// `word` is the word the drag started in, after a double click.
     Text {
-        word: Option<Range<usize>>,
+        word: Option<(usize, usize)>,
     },
     Lines {
         origin: usize,
@@ -289,8 +289,9 @@ pub fn edit(
                 let at = ime
                     .preedit_cursor()
                     .map(|range| range.start)
-                    .unwrap_or(preedit.len());
-                (preedit, at.min(preedit.len()))
+                    .unwrap_or(preedit.len())
+                    .min(preedit.len());
+                (preedit, at)
             }
             None => (String::new(), 0),
         }
@@ -891,13 +892,13 @@ fn pointer(
             Gesture::Text { word } => {
                 autoscroll(session, bars, local);
                 let pos = hit(ui, font, file, session, bars, local);
-                if let Some(origin) = word {
+                if let Some((start, end)) = word {
                     let at = word_at(&file.content, pos);
-                    if at.start < origin.start {
-                        session.anchor = origin.end;
+                    if at.start < start {
+                        session.anchor = end;
                         file.cursor = at.start;
                     } else {
-                        session.anchor = origin.start;
+                        session.anchor = start;
                         file.cursor = at.end;
                     }
                 } else {
@@ -949,7 +950,9 @@ fn pointer(
             let word = word_at(&file.content, pos);
             session.anchor = word.start;
             file.cursor = word.end;
-            *gesture = Gesture::Text { word: Some(word) };
+            *gesture = Gesture::Text {
+                word: Some((word.start, word.end)),
+            };
         }
     }
     if !down {
@@ -1749,7 +1752,7 @@ fn normalize(text: &str) -> Cow<'_, str> {
 }
 
 fn max_width(content: &str, starts: &[usize], cell: f32) -> f32 {
-    let mut max = 0.0;
+    let mut max: f32 = 0.0;
     for line in 0..starts.len() {
         max = max.max(approx_width(line_body(content, starts, line), cell));
     }
