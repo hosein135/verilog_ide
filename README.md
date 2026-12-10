@@ -6,13 +6,13 @@ Desktop IDE for **Verilog** and **VHDL**, written in Rust with [CPUI](https://gi
 
 - Welcome window on startup: load a sample, create a Verilog or VHDL project, or open a folder as the project. Recent folders are listed there and under **File**
 - Activity bar for Explorer, Search, and Run, plus a command palette, Go to File, Go to Line, and search across the folder
-- Explorer tree with indent guides, file-type icons, and a context menu to create, rename, delete, and copy a path
+- Explorer tree with indent guides, file-type icons, and a context menu to create, rename, delete, and copy a path. Ctrl-click and Shift-click select more than one file
 - Dark theme by default, with Light under **View → Appearance**
 - Multi-tab editor with syntax highlighting for Verilog and VHDL. The status bar shows the caret line and column
 - New design / testbench templates for the project's language
 - **Samples** menu: Verilog half adder (`samples/half_adder`) and VHDL half adder (`samples/half_adder_vhdl`)
 - **Run** (F5): Verilog and VHDL both use [xezim](https://github.com/aionhw/xezim) (`vhd` branch) and write a `.vcd`
-- **Text / Wave** for the active `.vcd`, `.fst`, or `.ghw` sits on the right of the tab bar. Traces are drawn with [wellen](https://github.com/ekiwi/wellen) from [Surfer](https://gitlab.com/surfer-project/surfer), with Surfer-style zoom, pan, markers, measure, and value formats
+- **Text / Wave** for the active `.vcd`, `.fst`, or `.ghw` sits at the top of the text editor and the waveform viewer. Traces are drawn with [wellen](https://github.com/ekiwi/wellen) from [Surfer](https://gitlab.com/surfer-project/surfer), with Surfer-style zoom, pan, markers, measure, and value formats
 - **Anon VCD**: flatten and rename the open `.vcd` with [vcd-anon](https://gitlab.com/surfer-project/vcd-anon). Writes `name.anon.vcd` and `name.anon.mapping.txt`
 - **To SAIF**: convert a `.vcd` / `.fst` / `.ghw` dump to a switching-activity `.saif` with [wave2saif](https://gitlab.com/surfer-project/wave2saif)
 - Console + problems panel, find, save shortcuts
@@ -64,7 +64,7 @@ Verilog and VHDL projects simulate with the bundled [xezim](https://github.com/a
 
 [Surfer](https://gitlab.com/surfer-project/surfer) is vendored at `vendor/surfer` (`v0.7.0`). Its parser, [wellen](https://github.com/ekiwi/wellen), is a Cargo dependency and is compiled with the rest of the crate.
 
-Open a `.vcd`, `.fst`, or `.ghw` file, then use **Text** or **Wave** beside the tab bar (or **View**). Wave draws traces in the editor pane. **Run** opens the new `.vcd` as a waveform.
+Open a `.vcd`, `.fst`, or `.ghw` file, then use **Text** or **Wave** at the top of the editor or the waveform (or **View**). Wave draws traces in the editor pane. **Run** opens the new `.vcd` as a waveform.
 
 The viewer follows Surfer's controls:
 
@@ -79,7 +79,7 @@ Right-click the waves for the same commands. **Go to time** accepts a number of 
 
 ## VCD tools
 
-**Anon VCD** and **To SAIF** sit in the menu bar, under **Run**, and on the waveform toolbar. Each one uses the active waveform when it matches, otherwise an open waveform tab, otherwise the newest dump in the folder.
+**Anonymize VCD** and **Convert to SAIF** sit in the menu bar and in the Run side panel. Each one uses the active waveform when it matches, otherwise an open waveform tab, otherwise the newest dump in the folder.
 
 | Button | Tool | Result |
 |--------|------|--------|

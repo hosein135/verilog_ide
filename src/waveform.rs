@@ -764,12 +764,10 @@ impl WaveView {
                 Key::Up if input.command => self.move_selected(false),
                 Key::Down if input.command => self.move_selected(true),
                 Key::Up => {
-                    self.select_step(-1);
-                    self.ensure_selected_visible();
+                    let _ = self.apply(WaveCmd::Select(-1));
                 }
                 Key::Down => {
-                    self.select_step(1);
-                    self.ensure_selected_visible();
+                    let _ = self.apply(WaveCmd::Select(1));
                 }
                 Key::PageUp => self.scroll_y -= self.body_h * 0.9,
                 Key::PageDown => self.scroll_y += self.body_h * 0.9,
@@ -798,7 +796,7 @@ impl WaveView {
             };
             if mods.ctrl || mods.cmd {
                 if let Some(digit) = ch.to_digit(10) {
-                    if let Some(notice) = self.set_marker(digit as u8) {
+                    if let Some(notice) = self.apply(WaveCmd::SetMarker(digit as u8)) {
                         notices.push(notice);
                     }
                 }
@@ -836,7 +834,7 @@ impl WaveView {
                 'r' => notices.push(WaveNotice::Reload),
                 '0'..='9' => {
                     if let Some(digit) = ch.to_digit(10) {
-                        if let Some(notice) = self.goto_marker(digit as u8) {
+                        if let Some(notice) = self.apply(WaveCmd::GotoMarker(digit as u8)) {
                             notices.push(notice);
                         }
                     }
@@ -1844,6 +1842,10 @@ pub fn paint(painter: &mut Painter, view: &WaveView) {
 
     if geo.overview_h > 0.0 {
         draw_overview(painter, view, &geo, bg, muted, grid, accent, cursor_color);
+    }
+    if let Some(Preview::Reorder { y }) = view.preview {
+        let y = y.clamp(RULER_H, geo.overview_y);
+        painter.line((geo.scope_w, y), (w, y), 2.0, accent);
     }
     if let Some(Preview::Gesture { origin, at }) = view.preview {
         draw_gesture(painter, origin, at, fg, muted, accent);

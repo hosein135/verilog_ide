@@ -695,16 +695,6 @@ fn walk_workspace(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Collect all directory paths in a tree (for expand-all in explorer).
-pub fn collect_dir_paths(node: &TreeNode, out: &mut Vec<PathBuf>) {
-    if node.is_dir {
-        out.push(node.path.clone());
-        for child in &node.children {
-            collect_dir_paths(child, out);
-        }
-    }
-}
-
 fn should_skip(name: &str) -> bool {
     matches!(
         name,

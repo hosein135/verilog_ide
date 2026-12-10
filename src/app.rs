@@ -4,8 +4,8 @@ use crate::editor::{self, cursor_line_col};
 use crate::icons::entry_icon;
 use crate::language::ProjectLanguage;
 use crate::project::{
-    self, initial_editor_files, is_vcd_path, is_wave_path, load_file, save_file, FileView,
-    IdeProject, LoadError, OpenFile, TreeNode,
+    self, initial_editor_files, is_wave_path, load_file, save_file, FileView, IdeProject,
+    LoadError, OpenFile, TreeNode,
 };
 use crate::sim::{self, SimResult};
 use crate::templates;
@@ -80,9 +80,10 @@ enum PaletteKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BottomTab {
-    Console,
     Problems,
+    Console,
 }
 
 #[derive(Clone)]
@@ -98,7 +99,7 @@ enum Dialog {
         name: String,
     },
     DeleteFile {
-        path: PathBuf,
+        paths: Vec<PathBuf>,
     },
     Find {
         query: String,
@@ -140,6 +141,8 @@ struct ExplorerAct {
     rename: Option<PathBuf>,
     delete: Option<PathBuf>,
     copy: Option<String>,
+    copy_path: Option<PathBuf>,
+    copy_relative: bool,
     new_file_at: Option<PathBuf>,
     new_folder_at: Option<PathBuf>,
 }
@@ -165,6 +168,7 @@ enum WaveStatus {
 struct VerilogIde {
     project: Option<IdeProject>,
     explorer_sel: Option<PathBuf>,
+    explorer_multi: BTreeSet<PathBuf>,
     tree: Option<TreeNode>,
     expanded: BTreeSet<PathBuf>,
     side: SideView,
@@ -231,6 +235,7 @@ impl VerilogIde {
         Self {
             project: None,
             explorer_sel: None,
+            explorer_multi: BTreeSet::new(),
             tree: None,
             expanded: BTreeSet::new(),
             side: SideView::Explorer,
@@ -401,8 +406,8 @@ impl VerilogIde {
         ui.set_action_enabled(Cmd::SaveAll, has_project);
         ui.set_action_enabled(Cmd::NewFile, has_project);
         ui.set_action_enabled(Cmd::NewFolder, has_project);
-        ui.set_action_enabled(Cmd::Rename, self.file_target().is_some());
-        ui.set_action_enabled(Cmd::Delete, self.file_target().is_some());
+        ui.set_action_enabled(Cmd::Rename, self.single_file_target().is_some());
+        ui.set_action_enabled(Cmd::Delete, !self.selected_files().is_empty());
         ui.set_action_enabled(Cmd::CloseProject, has_project);
         ui.set_action_enabled(Cmd::Refresh, has_project);
         ui.set_action_enabled(Cmd::Find, editing);
@@ -580,17 +585,33 @@ impl VerilogIde {
     }
 
     fn copy_selected_path(&mut self, ui: &mut Ui<'_>) {
-        let path = self
-            .file_target()
-            .or_else(|| self.explorer_sel.clone())
-            .or_else(|| self.active_path().cloned());
-        match path {
-            Some(path) => {
-                ui.copy_text(path.display().to_string());
-                self.status = "Copied path".into();
-            }
-            None => self.status = "Select a file to copy its path.".into(),
+        let paths = if self.explorer_multi.len() > 1 {
+            let mut paths: Vec<_> = self.explorer_multi.iter().cloned().collect();
+            paths.sort();
+            paths
+        } else {
+            self.file_target()
+                .or_else(|| self.explorer_sel.clone())
+                .or_else(|| self.active_path().cloned())
+                .into_iter()
+                .collect()
+        };
+        if paths.is_empty() {
+            self.status = "Select a file to copy its path.".into();
+            return;
         }
+        ui.copy_text(
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        self.status = if paths.len() == 1 {
+            "Copied path".into()
+        } else {
+            format!("Copied {} paths", paths.len())
+        };
     }
 
     fn reveal_active(&mut self) {
@@ -600,7 +621,7 @@ impl VerilogIde {
         };
         self.side = SideView::Explorer;
         self.sidebar_visible = true;
-        self.explorer_sel = Some(path.clone());
+        self.note_explorer(path.clone());
         self.expand_to(&path);
     }
 
@@ -949,10 +970,12 @@ impl VerilogIde {
                 let VerilogIde {
                     tree,
                     explorer_sel,
+                    explorer_multi,
                     expanded,
                     ..
                 } = &mut *self;
                 ui.tree(explorer_sel)
+                    .selection(explorer_multi)
                     .expanded(expanded)
                     .children(|tree_ui| {
                         if let Some(root) = tree.as_ref() {
@@ -967,27 +990,54 @@ impl VerilogIde {
     }
 
     fn apply_explorer(&mut self, ui: &mut Ui<'_>, act: ExplorerAct) {
-        if let Some(text) = act.copy {
+        if let Some(path) = act.copy_path {
+            let root = self.project_root();
+            let paths = self.selection_touching(&path);
+            let text = paths
+                .iter()
+                .map(|item| {
+                    if act.copy_relative {
+                        root.as_ref()
+                            .map(|root| project::relative_display(root, item))
+                            .unwrap_or_else(|| item.display().to_string())
+                    } else {
+                        item.display().to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.copy_text(text);
+            self.status = if paths.len() == 1 {
+                "Copied path".into()
+            } else {
+                format!("Copied {} paths", paths.len())
+            };
+        } else if let Some(text) = act.copy {
             ui.copy_text(text);
             self.status = "Copied path".into();
         }
         if let Some(path) = act.new_file_at {
-            self.explorer_sel = Some(containing_dir(&path));
+            self.note_explorer(containing_dir(&path));
             self.show_new_file();
         }
         if let Some(path) = act.new_folder_at {
-            self.explorer_sel = Some(containing_dir(&path));
+            self.note_explorer(containing_dir(&path));
             self.dialog = Some(Dialog::NewFolder {
                 name: "new_folder".into(),
             });
         }
         if let Some(path) = act.rename {
-            self.explorer_sel = Some(path);
+            self.explorer_multi.clear();
+            self.note_explorer(path);
             self.show_rename();
         }
         if let Some(path) = act.delete {
-            self.explorer_sel = Some(path);
-            self.show_delete();
+            let paths = self.files_touching(&path);
+            if paths.is_empty() {
+                self.log_err("Select a file to delete.");
+            } else {
+                self.dialog = Some(Dialog::DeleteFile { paths });
+            }
         }
         if let Some(path) = act.open {
             self.open_path(ui, &path);
@@ -1112,9 +1162,7 @@ impl VerilogIde {
     }
 
     fn tab_bar(&mut self, ui: &mut Ui<'_>) {
-        let has_project = self.project.is_some();
-        let running = self.sim_running;
-        if self.open.is_empty() && !has_project {
+        if self.open.is_empty() {
             return;
         }
         let labels: Vec<(usize, String)> = self
@@ -1140,28 +1188,15 @@ impl VerilogIde {
             selected = 0;
         }
         let mut closed = None;
-        let show_tabs = !self.open.is_empty();
         ui.row().gap(4).items_center().children(|ui| {
-            if show_tabs {
-                ui.tabs(&mut selected, &labels).closable(&mut closed).line();
-                self.view_switch(ui);
-            }
-            ui.spacer();
-            if has_project {
-                ui.button("Run")
-                    .icon(IconName::Play)
-                    .small()
-                    .primary()
-                    .loading(running)
-                    .action(Cmd::Run);
-            }
+            ui.tabs(&mut selected, &labels).closable(&mut closed).line();
         });
         if let Some(index) = closed {
             self.close_tab(index);
-        } else if show_tabs && self.open.get(selected).is_some() && self.active != Some(selected) {
+        } else if self.open.get(selected).is_some() && self.active != Some(selected) {
             self.active = Some(selected);
             let path = self.open[selected].path.clone();
-            self.explorer_sel = Some(path.clone());
+            self.note_explorer(path.clone());
             self.expand_to(&path);
             if self.open[selected].view != FileView::Waveform {
                 self.editor_focus = true;
@@ -1220,6 +1255,17 @@ impl VerilogIde {
             self.waveform_body(ui);
         } else if let Some(index) = self.active {
             let path = self.open[index].path.clone();
+            if is_wave_path(&path) {
+                ui.row()
+                    .w_fill()
+                    .px(8)
+                    .py(4)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        self.view_switch(ui);
+                    });
+            }
             ui.key(&path, |ui| self.editor_field(ui, index));
         }
     }
@@ -1295,7 +1341,7 @@ impl VerilogIde {
         if let Some(path) = clicked {
             self.side = SideView::Explorer;
             self.sidebar_visible = true;
-            self.explorer_sel = Some(path.clone());
+            self.note_explorer(path);
             self.expand_to(&path);
         }
     }
@@ -1331,34 +1377,21 @@ impl VerilogIde {
         let Some(path) = self.active_path().cloned() else {
             return;
         };
-        let tools_ok = !self.sim_running && !self.tool_running;
-        let vcd = is_vcd_path(&path);
         let file_label = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("waveform")
             .to_string();
-        let mut launch = None;
-        ui.row().gap(8).children(|ui| {
-            let anon = ui.button("Anon VCD").small().outline();
-            let anon = if tools_ok && vcd {
-                anon
-            } else {
-                anon.disabled(true)
-            };
-            if anon.clicked() {
-                launch = Some(WaveToolKind::Anonymize);
-            }
-            let saif = ui.button("To SAIF").small().outline();
-            let saif = if tools_ok { saif } else { saif.disabled(true) };
-            if saif.clicked() {
-                launch = Some(WaveToolKind::ToSaif);
-            }
-            ui.text(file_label).muted();
-        });
-        if let Some(kind) = launch {
-            self.start_wave_tool(ui, kind);
-        }
+        ui.row()
+            .w_fill()
+            .px(8)
+            .py(4)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                self.view_switch(ui);
+                ui.text(file_label).muted().truncate();
+            });
 
         let error = match self.waveforms.get(&path) {
             Some(WaveStatus::Error(message)) => Some(message.clone()),
@@ -1461,38 +1494,61 @@ impl VerilogIde {
     }
 
     fn bottom_panel(&mut self, ui: &mut Ui<'_>) {
-        let problems = format!("Problems ({})", self.problems.len());
-        ui.column().fill().p(8).gap(6).children(|ui| {
-            self.bottom_toolbar(ui, &problems);
-            self.bottom_body(ui);
+        ui.column().fill().children(|ui| {
+            self.panel_header(ui);
+            ui.column().fill().px(12).py(6).children(|ui| {
+                self.bottom_body(ui);
+            });
         });
     }
 
-    fn bottom_toolbar(&mut self, ui: &mut Ui<'_>, problems: &str) {
-        ui.row().gap(8).children(|ui| {
-            ui.segmented(&mut self.bottom).children(|group| {
-                group
-                    .item(BottomTab::Console, "Output")
-                    .icon(IconName::Terminal);
-                group
-                    .item(BottomTab::Problems, problems)
-                    .icon(IconName::Warning);
-            });
-            if ui
-                .button("Hide")
-                .icon(IconName::CollapseDown)
-                .ghost()
-                .small()
-                .clicked()
-            {
-                self.bottom_visible = false;
-            }
-            if ui.button("Clear").ghost().small().clicked() {
-                match self.bottom {
-                    BottomTab::Console => self.console.clear(),
-                    BottomTab::Problems => self.problems.clear(),
-                }
-            }
+    fn panel_header(&mut self, ui: &mut Ui<'_>) {
+        let problems = if self.problems.is_empty() {
+            "Problems".to_string()
+        } else {
+            format!("Problems {}", self.problems.len())
+        };
+        let tabs = [
+            (BottomTab::Problems, problems),
+            (BottomTab::Console, "Output".to_string()),
+        ];
+        ui.column().w_fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(4)
+                .gap(2)
+                .items_center()
+                .bg_muted()
+                .children(|ui| {
+                    ui.tabs(&mut self.bottom, &tabs).line();
+                    ui.spacer();
+                    if ui
+                        .button("Clear")
+                        .icon(IconName::ClearResults)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("Clear")
+                        .clicked()
+                    {
+                        match self.bottom {
+                            BottomTab::Console => self.console.clear(),
+                            BottomTab::Problems => self.problems.clear(),
+                        }
+                    }
+                    if ui
+                        .button("Hide Panel")
+                        .icon(IconName::ChevronDown)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip("Hide Panel")
+                        .clicked()
+                    {
+                        self.bottom_visible = false;
+                    }
+                });
+            ui.separator();
         });
     }
 
@@ -1506,7 +1562,7 @@ impl VerilogIde {
             }
             BottomTab::Problems => {
                 if self.problems.is_empty() {
-                    ui.text("No problems detected.").muted();
+                    ui.text("No problems have been detected.").muted();
                 } else {
                     let problems = self.problems.clone();
                     ui.scroll().fill().children(|ui| {
@@ -1893,7 +1949,11 @@ impl VerilogIde {
             Dialog::NewFile { name } => self.create_file(ui, &name),
             Dialog::NewFolder { name } => self.create_folder(&name),
             Dialog::RenameFile { from, name } => self.rename_selected(&from, &name),
-            Dialog::DeleteFile { path } => self.delete_selected(&path),
+            Dialog::DeleteFile { paths } => {
+                for path in paths {
+                    self.delete_selected(&path);
+                }
+            }
             Dialog::Find { query } => {
                 self.search_query = query;
                 self.find_next();
@@ -2261,7 +2321,8 @@ impl VerilogIde {
         let tree = project.build_tree();
         self.expanded.clear();
         self.tree = Some(tree);
-        self.explorer_sel = Some(project.root.clone());
+        self.explorer_multi.clear();
+        self.note_explorer(project.root.clone());
         let language = project.language;
         let root = project.root.clone();
         self.project = Some(project);
@@ -2307,6 +2368,7 @@ impl VerilogIde {
         self.project = None;
         self.tree = None;
         self.explorer_sel = None;
+        self.explorer_multi.clear();
         self.expanded.clear();
         self.open.clear();
         self.sessions.clear();
@@ -2380,7 +2442,7 @@ impl VerilogIde {
 
     fn open_in(&mut self, ui: &Ui<'_>, path: &Path, mode: OpenMode) {
         self.expand_to(path);
-        self.explorer_sel = Some(path.to_path_buf());
+        self.note_explorer(path.to_path_buf());
         let existing = self.open.iter().position(|file| file.path == path);
         let want_wave = match mode {
             OpenMode::Wave => true,
@@ -2559,8 +2621,62 @@ impl VerilogIde {
         self.active_path().filter(|path| path.is_file()).cloned()
     }
 
+    /// Files in the explorer selection. A lone selected file is included when the set is empty.
+    fn selected_files(&self) -> Vec<PathBuf> {
+        if !self.explorer_multi.is_empty() {
+            let mut paths: Vec<_> = self
+                .explorer_multi
+                .iter()
+                .filter(|path| path.is_file())
+                .cloned()
+                .collect();
+            paths.sort();
+            return paths;
+        }
+        self.file_target().into_iter().collect()
+    }
+
+    fn single_file_target(&self) -> Option<PathBuf> {
+        let files = self.selected_files();
+        if files.len() == 1 {
+            Some(files[0].clone())
+        } else {
+            None
+        }
+    }
+
+    /// Every selected path when `path` is one of them, otherwise just `path`.
+    fn selection_touching(&self, path: &Path) -> Vec<PathBuf> {
+        if self.explorer_multi.contains(path) && self.explorer_multi.len() > 1 {
+            let mut paths: Vec<_> = self.explorer_multi.iter().cloned().collect();
+            paths.sort();
+            paths
+        } else {
+            vec![path.to_path_buf()]
+        }
+    }
+
+    /// Selected files when `path` is part of that selection, otherwise `path` if it is a file.
+    fn files_touching(&self, path: &Path) -> Vec<PathBuf> {
+        if self.explorer_multi.contains(path) && self.explorer_multi.len() > 1 {
+            self.selected_files()
+        } else if path.is_file() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn note_explorer(&mut self, path: PathBuf) {
+        if !self.explorer_multi.contains(&path) {
+            self.explorer_multi.clear();
+            self.explorer_multi.insert(path.clone());
+        }
+        self.explorer_sel = Some(path);
+    }
+
     fn show_rename(&mut self) {
-        match self.file_target() {
+        match self.single_file_target() {
             Some(path) => {
                 let name = path
                     .file_name()
@@ -2568,14 +2684,22 @@ impl VerilogIde {
                     .unwrap_or_default();
                 self.dialog = Some(Dialog::RenameFile { from: path, name });
             }
-            None => self.log_err("Select a file to rename."),
+            None => {
+                if self.selected_files().len() > 1 {
+                    self.log_err("Select a single file to rename.");
+                } else {
+                    self.log_err("Select a file to rename.");
+                }
+            }
         }
     }
 
     fn show_delete(&mut self) {
-        match self.file_target() {
-            Some(path) => self.dialog = Some(Dialog::DeleteFile { path }),
-            None => self.log_err("Select a file to delete."),
+        let paths = self.selected_files();
+        if paths.is_empty() {
+            self.log_err("Select a file to delete.");
+        } else {
+            self.dialog = Some(Dialog::DeleteFile { paths });
         }
     }
 
@@ -2588,7 +2712,8 @@ impl VerilogIde {
                 if let Some(wave) = self.waveforms.remove(from) {
                     self.waveforms.insert(dest.clone(), wave);
                 }
-                self.explorer_sel = Some(dest.clone());
+                self.explorer_multi.remove(from);
+                self.note_explorer(dest.clone());
                 self.refresh_tree();
                 self.log(&format!("Renamed to {}\n", dest.display()));
                 self.status = format!("Renamed {}", dest.display());
@@ -2601,8 +2726,9 @@ impl VerilogIde {
         match project::delete_file(path) {
             Ok(()) => {
                 self.drop_open_path(path);
+                self.explorer_multi.remove(path);
                 if self.explorer_sel.as_deref() == Some(path) {
-                    self.explorer_sel = None;
+                    self.explorer_sel = self.explorer_multi.iter().next().cloned();
                 }
                 self.refresh_tree();
                 self.log(&format!("Deleted {}\n", path.display()));
@@ -2661,7 +2787,7 @@ impl VerilogIde {
             return;
         }
         self.expanded.insert(path.clone());
-        self.explorer_sel = Some(path.clone());
+        self.note_explorer(path.clone());
         self.refresh_tree();
         self.log(&format!("Created folder {}\n", path.display()));
     }
@@ -2766,7 +2892,7 @@ fn show_entry(
     } else {
         item.show()
     };
-    if !node.is_dir && (response.clicked() || response.submitted()) {
+    if !node.is_dir && (response.double_clicked() || response.submitted()) {
         act.open = Some(node.path.clone());
     }
     let path = node.path.clone();
@@ -2777,6 +2903,8 @@ fn show_entry(
         }
         if ui.menu_item("Copy Path").icon(IconName::Copy).clicked() {
             act.copy = Some(path.display().to_string());
+            act.copy_path = Some(path.clone());
+            act.copy_relative = false;
         }
         if ui
             .menu_item("Copy Relative Path")
@@ -2784,6 +2912,8 @@ fn show_entry(
             .clicked()
         {
             act.copy = Some(project::relative_display(root, &path));
+            act.copy_path = Some(path.clone());
+            act.copy_relative = true;
         }
         ui.menu_separator();
         if ui.menu_item("New File…").icon(IconName::FilePlus).clicked() {
@@ -2833,105 +2963,110 @@ fn wave_toolbar(ui: &mut Ui<'_>, wave: &mut WaveView) -> Vec<WaveNotice> {
     let move_up = format!("Move up ({})", welcome::shortcut_text("mod-up"));
     let move_down = format!("Move down ({})", welcome::shortcut_text("mod-down"));
     let mut cmd = None;
-    ui.row().gap(2).children(|ui| {
-        if wave_icon(ui, "Zoom in (+)", IconName::ZoomIn, true, false) {
-            cmd = Some(WaveCmd::ZoomIn);
-        }
-        if wave_icon(ui, "Zoom out (-)", IconName::ZoomOut, true, false) {
-            cmd = Some(WaveCmd::ZoomOut);
-        }
-        if wave_icon(ui, "Zoom to fit (Shift+F)", IconName::Expand, true, false) {
-            cmd = Some(WaveCmd::Fit);
-        }
-        if wave_icon(
-            ui,
-            "Zoom to measure (Ctrl-drag a range)",
-            IconName::Crop,
-            measure,
-            false,
-        ) {
-            cmd = Some(WaveCmd::ZoomMeasure);
-        }
-        if wave_icon(ui, "Go to start (S)", IconName::SkipBack, true, false) {
-            cmd = Some(WaveCmd::GoStart);
-        }
-        if wave_icon(ui, "Page left", IconName::ChevronsLeft, true, false) {
-            cmd = Some(WaveCmd::Pan(-4));
-        }
-        if wave_icon(ui, "Step left", IconName::ChevronLeft, true, false) {
-            cmd = Some(WaveCmd::Pan(-1));
-        }
-        if wave_icon(ui, "Step right", IconName::ChevronRight, true, false) {
-            cmd = Some(WaveCmd::Pan(1));
-        }
-        if wave_icon(ui, "Page right", IconName::ChevronsRight, true, false) {
-            cmd = Some(WaveCmd::Pan(4));
-        }
-        if wave_icon(ui, "Go to end (E)", IconName::SkipForward, true, false) {
-            cmd = Some(WaveCmd::GoEnd);
-        }
-        if wave_icon(ui, "Center cursor (Space)", IconName::Locate, true, false) {
-            cmd = Some(WaveCmd::Center);
-        }
-        if wave_icon(ui, "Previous edge (H)", IconName::Rewind, true, false) {
-            cmd = Some(WaveCmd::Edge {
-                next: false,
-                skip_zero: false,
-            });
-        }
-        if wave_icon(ui, "Next edge (L)", IconName::FastForward, true, false) {
-            cmd = Some(WaveCmd::Edge {
-                next: true,
-                skip_zero: false,
-            });
-        }
-    });
-    ui.row().gap(2).children(|ui| {
-        if wave_icon(ui, "Add marker (M)", IconName::Flag, true, false) {
-            cmd = Some(WaveCmd::Marker);
-        }
-        if wave_icon(ui, "Clear markers", IconName::Trash, true, false) {
-            cmd = Some(WaveCmd::ClearMarkers);
-        }
-        if wave_text(
-            ui,
-            &radix,
-            "Cycle value format. Double-click a name, too.",
-            selected,
-        ) {
-            cmd = Some(WaveCmd::CycleRadix);
-        }
-        if wave_text(ui, &height, "Trace height", selected) {
-            cmd = Some(WaveCmd::CycleHeight);
-        }
-        if wave_icon(ui, &move_up, IconName::ChevronUp, selected, false) {
-            cmd = Some(WaveCmd::Move(false));
-        }
-        if wave_icon(ui, &move_down, IconName::ChevronDown, selected, false) {
-            cmd = Some(WaveCmd::Move(true));
-        }
-        if wave_icon(
-            ui,
-            "Hide signal (Delete)",
-            IconName::EyeOff,
-            selected,
-            false,
-        ) {
-            cmd = Some(WaveCmd::Hide);
-        }
-        if wave_icon(ui, "Show all signals", IconName::Eye, true, false) {
-            cmd = Some(WaveCmd::ShowAll);
-        }
-        if wave_icon(ui, "Add divider (D)", IconName::Divider, true, false) {
-            cmd = Some(WaveCmd::Divider);
-        }
-        if wave_icon(ui, "Scopes", IconName::ListTree, true, scopes) {
-            cmd = Some(WaveCmd::ToggleScopes);
-        }
-        if wave_icon(ui, "Reload waveform (R)", IconName::Refresh, true, false) {
-            cmd = Some(WaveCmd::Reload);
-        }
-    });
+    ui.scroll()
+        .flex_row()
+        .h(40)
+        .w_fill()
+        .items_center()
+        .gap(2)
+        .px(6)
+        .children(|ui| {
+            if wave_icon(ui, "Zoom in (+)", IconName::ZoomIn, true, false) {
+                cmd = Some(WaveCmd::ZoomIn);
+            }
+            if wave_icon(ui, "Zoom out (-)", IconName::ZoomOut, true, false) {
+                cmd = Some(WaveCmd::ZoomOut);
+            }
+            if wave_icon(ui, "Zoom to fit (Shift+F)", IconName::Expand, true, false) {
+                cmd = Some(WaveCmd::Fit);
+            }
+            if wave_icon(
+                ui,
+                "Zoom to measure (Ctrl-drag a range)",
+                IconName::Crop,
+                measure,
+                false,
+            ) {
+                cmd = Some(WaveCmd::ZoomMeasure);
+            }
+            if wave_icon(ui, "Go to start (S)", IconName::SkipBack, true, false) {
+                cmd = Some(WaveCmd::GoStart);
+            }
+            if wave_icon(ui, "Page left", IconName::ChevronsLeft, true, false) {
+                cmd = Some(WaveCmd::Pan(-4));
+            }
+            if wave_icon(ui, "Step left", IconName::ChevronLeft, true, false) {
+                cmd = Some(WaveCmd::Pan(-1));
+            }
+            if wave_icon(ui, "Step right", IconName::ChevronRight, true, false) {
+                cmd = Some(WaveCmd::Pan(1));
+            }
+            if wave_icon(ui, "Page right", IconName::ChevronsRight, true, false) {
+                cmd = Some(WaveCmd::Pan(4));
+            }
+            if wave_icon(ui, "Go to end (E)", IconName::SkipForward, true, false) {
+                cmd = Some(WaveCmd::GoEnd);
+            }
+            if wave_icon(ui, "Center cursor (Space)", IconName::Locate, true, false) {
+                cmd = Some(WaveCmd::Center);
+            }
+            if wave_icon(ui, "Previous edge (H)", IconName::Rewind, true, false) {
+                cmd = Some(WaveCmd::Edge {
+                    next: false,
+                    skip_zero: false,
+                });
+            }
+            if wave_icon(ui, "Next edge (L)", IconName::FastForward, true, false) {
+                cmd = Some(WaveCmd::Edge {
+                    next: true,
+                    skip_zero: false,
+                });
+            }
+            if wave_icon(ui, "Add marker (M)", IconName::Flag, true, false) {
+                cmd = Some(WaveCmd::Marker);
+            }
+            if wave_icon(ui, "Clear markers", IconName::Trash, true, false) {
+                cmd = Some(WaveCmd::ClearMarkers);
+            }
+            if wave_text(
+                ui,
+                &radix,
+                "Cycle value format. Double-click a name, too.",
+                selected,
+            ) {
+                cmd = Some(WaveCmd::CycleRadix);
+            }
+            if wave_text(ui, &height, "Trace height", selected) {
+                cmd = Some(WaveCmd::CycleHeight);
+            }
+            if wave_icon(ui, &move_up, IconName::ChevronUp, selected, false) {
+                cmd = Some(WaveCmd::Move(false));
+            }
+            if wave_icon(ui, &move_down, IconName::ChevronDown, selected, false) {
+                cmd = Some(WaveCmd::Move(true));
+            }
+            if wave_icon(
+                ui,
+                "Hide signal (Delete)",
+                IconName::EyeOff,
+                selected,
+                false,
+            ) {
+                cmd = Some(WaveCmd::Hide);
+            }
+            if wave_icon(ui, "Show all signals", IconName::Eye, true, false) {
+                cmd = Some(WaveCmd::ShowAll);
+            }
+            if wave_icon(ui, "Add divider (D)", IconName::Divider, true, false) {
+                cmd = Some(WaveCmd::Divider);
+            }
+            if wave_icon(ui, "Scopes", IconName::ListTree, true, scopes) {
+                cmd = Some(WaveCmd::ToggleScopes);
+            }
+            if wave_icon(ui, "Reload waveform (R)", IconName::Refresh, true, false) {
+                cmd = Some(WaveCmd::Reload);
+            }
+        });
     if let Some(cmd) = cmd {
         if let Some(notice) = wave.apply(cmd) {
             notices.push(notice);
@@ -3337,6 +3472,7 @@ fn dialog_title(dialog: &Dialog) -> String {
         Dialog::NewFile { .. } => "New file".into(),
         Dialog::NewFolder { .. } => "New folder".into(),
         Dialog::RenameFile { .. } => "Rename".into(),
+        Dialog::DeleteFile { paths } if paths.len() > 1 => "Delete files".into(),
         Dialog::DeleteFile { .. } => "Delete file".into(),
         Dialog::Find { .. } => "Find".into(),
         Dialog::About => "About Verilog IDE".into(),
@@ -3369,12 +3505,26 @@ fn fill_dialog(ui: &mut Ui<'_>, dialog: &mut Dialog, action: &mut DialogAction) 
                 }
             }
         }
-        Dialog::DeleteFile { path } => {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("this file");
-            ui.text(format!("{name} will be removed from disk."));
+        Dialog::DeleteFile { paths } => {
+            if paths.len() == 1 {
+                let name = paths[0]
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("this file");
+                ui.text(format!("{name} will be removed from disk."));
+            } else {
+                ui.text(format!("{} files will be removed from disk.", paths.len()));
+                for path in paths.iter().take(8) {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("file");
+                    ui.text(name).muted();
+                }
+                if paths.len() > 8 {
+                    ui.text(format!("and {} more", paths.len() - 8)).muted();
+                }
+            }
             ui.row().gap(8).children(|ui| {
                 if ui.button("Delete").danger().clicked() {
                     *action = DialogAction::Confirm;
