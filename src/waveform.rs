@@ -1460,7 +1460,9 @@ impl WaveView {
         }
         if scope_w + name_w > w {
             scope_w = 0.0;
-            name_w = (w * 0.42).clamp(72.0, w);
+            // The canvas can be 0 wide on the frame a run opens the waveform.
+            // `clamp` panics when its lower bound is above its upper bound.
+            name_w = clamp_range(w * 0.42, 72.0, w);
         }
         let wave_x = scope_w + name_w;
         let wave_w = (w - wave_x).max(1.0);
@@ -2827,6 +2829,17 @@ fn nice_ticks(start: f64, end: f64, target: usize) -> Vec<f64> {
     out
 }
 
+/// `clamp` panics when `min > max`. A just-opened waveform canvas can be 0 wide.
+fn clamp_range(value: f32, min: f32, max: f32) -> f32 {
+    let max = if max.is_finite() { max.max(0.0) } else { 0.0 };
+    let min = if min.is_finite() { min.min(max) } else { 0.0 };
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        min
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2932,6 +2945,16 @@ mod tests {
         assert_eq!(view.cursor, Some(10.0));
         view.step_edge(false, false);
         assert_eq!(view.cursor, Some(0.0));
+    }
+
+    #[test]
+    fn layout_survives_a_zero_size_canvas() {
+        let view = sample();
+        for (w, h) in [(0.0, 0.0), (40.0, 20.0), (800.0, 500.0)] {
+            let geo = view.geo(w, h);
+            assert!(geo.scope_w >= 0.0 && geo.name_w >= 0.0 && geo.wave_w >= 1.0);
+            assert!(geo.scope_w + geo.name_w <= w.max(0.0) + 0.5);
+        }
     }
 
     #[test]
