@@ -1,6 +1,6 @@
 //! Verilog / VHDL IDE shell, drawn with CPUI.
 
-use crate::editor::cursor_line_col;
+use crate::editor::{self, cursor_line_col};
 use crate::language::ProjectLanguage;
 use crate::project::{
     self, collect_dir_paths, initial_editor_files, is_vcd_path, is_wave_path, load_file,
@@ -8,11 +8,10 @@ use crate::project::{
 };
 use crate::sim::{self, SimResult};
 use crate::templates;
-use crate::verilog_highlighter;
 use crate::vhdl_sim;
 use crate::wave_tools::{self, WaveToolKind, WaveToolOutput};
 use crate::waveform::{self, ViewMode, WaveNav, WaveView};
-use cpui::{App, Appearance, FileDialog, Keymap, Options, Sizing, Ui};
+use cpui::{App, Appearance, FileDialog, Frame, Keymap, Options, Rect, Sizing, Ui};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -117,6 +116,10 @@ struct VerilogIde {
     sidebar_w: f32,
     bottom_h: f32,
     wave_drag_x: Option<f32>,
+    sessions: HashMap<PathBuf, editor::Session>,
+    gesture: editor::Gesture,
+    editor_view: Option<editor::FrameView>,
+    editor_focus: bool,
 }
 
 pub fn run() -> Result<(), cpui::Error> {
@@ -162,6 +165,10 @@ impl VerilogIde {
             sidebar_w: 280.0,
             bottom_h: 180.0,
             wave_drag_x: None,
+            sessions: HashMap::new(),
+            gesture: editor::Gesture::None,
+            editor_view: None,
+            editor_focus: false,
         }
     }
 
@@ -190,6 +197,35 @@ impl App for VerilogIde {
         self.dialogs(ui);
         ui.set_title(self.window_title());
         self.shell(ui);
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if tag != editor::TAG {
+            return;
+        }
+        let VerilogIde {
+            open,
+            sessions,
+            editor_view,
+            active,
+            ..
+        } = self;
+        let Some(view) = editor_view.as_ref() else {
+            return;
+        };
+        let Some(index) = *active else {
+            return;
+        };
+        let Some(file) = open.get(index) else {
+            return;
+        };
+        if file.view == FileView::Waveform {
+            return;
+        }
+        let Some(session) = sessions.get(&file.path) else {
+            return;
+        };
+        editor::paint(frame, rect, &file.content, file.cursor, session, view);
     }
 }
 
@@ -553,6 +589,9 @@ impl VerilogIde {
             self.close_tab(index);
         } else if self.open.get(selected).is_some() && self.active != Some(selected) {
             self.active = Some(selected);
+            if self.open[selected].view != FileView::Waveform {
+                self.editor_focus = true;
+            }
         }
     }
 
@@ -612,32 +651,30 @@ impl VerilogIde {
     }
 
     fn editor_field(&mut self, ui: &mut Ui<'_>, index: usize) {
-        let vhdl = verilog_highlighter::vhdl_syntax_for_path(&self.open[index].path);
-        let enabled = verilog_highlighter::syntax_enabled_for_path(&self.open[index].path);
-        let spans = if enabled && self.open[index].content.len() <= 400_000 {
-            verilog_highlighter::highlight_spans(&self.open[index].content, vhdl)
-        } else {
-            Vec::new()
-        };
-        let mut field = ui
-            .textarea(&mut self.open[index].content)
-            .mono()
-            .no_wrap()
-            .h_fill();
-        for (range, color) in spans {
-            field = field.highlight(range, color);
+        let path = self.open[index].path.clone();
+        let pending = self.pending_select.take();
+        let dialog = self.dialog.is_some();
+        let grab = self.editor_focus && !dialog;
+        if grab {
+            self.editor_focus = false;
         }
-        let response = field.response();
-        if response.changed() {
-            self.open[index].dirty = true;
-        }
-        if let Some(range) = self.pending_select.take() {
-            ui.select_text(&response, range.clone());
-            self.open[index].cursor = range.start;
-        }
-        if let Some(selection) = ui.text_selection(&response) {
-            self.open[index].cursor = selection.caret;
-        }
+        let VerilogIde {
+            open,
+            sessions,
+            gesture,
+            editor_view,
+            ..
+        } = self;
+        editor::edit(
+            ui,
+            &mut open[index],
+            sessions.entry(path).or_default(),
+            gesture,
+            editor_view,
+            pending,
+            grab,
+            dialog,
+        );
     }
 
     fn waveform_body(&mut self, ui: &mut Ui<'_>) {
@@ -1268,6 +1305,9 @@ impl VerilogIde {
         self.project = Some(project);
         project::remember_project(self.project.as_ref().unwrap());
         self.open.clear();
+        self.sessions.clear();
+        self.gesture = editor::Gesture::None;
+        self.editor_view = None;
         self.active = None;
         self.waveforms.clear();
         self.pending_select = None;
@@ -1294,6 +1334,9 @@ impl VerilogIde {
         self.explorer_sel = None;
         self.expanded.clear();
         self.open.clear();
+        self.sessions.clear();
+        self.gesture = editor::Gesture::None;
+        self.editor_view = None;
         self.active = None;
         self.waveforms.clear();
         self.pending_select = None;
@@ -1380,6 +1423,8 @@ impl VerilogIde {
             }
             if want_wave {
                 self.ensure_wave_loaded(ui, path);
+            } else {
+                self.editor_focus = true;
             }
             return;
         }
@@ -1408,6 +1453,8 @@ impl VerilogIde {
         self.status = format!("Opened {}", path.display());
         if want_wave {
             self.ensure_wave_loaded(ui, path);
+        } else {
+            self.editor_focus = true;
         }
     }
 
@@ -1447,8 +1494,10 @@ impl VerilogIde {
         }
         if let Some(file) = self.open.get(index) {
             self.waveforms.remove(&file.path);
+            self.sessions.remove(&file.path);
         }
         self.open.remove(index);
+        self.gesture = editor::Gesture::None;
         self.active = if self.open.is_empty() {
             None
         } else {
@@ -1457,6 +1506,13 @@ impl VerilogIde {
         if self.active.is_some_and(|active| active >= self.open.len()) {
             self.active = None;
         }
+        if self.active.is_some_and(|index| {
+            self.open
+                .get(index)
+                .is_some_and(|file| file.view != FileView::Waveform)
+        }) {
+            self.editor_focus = true;
+        }
     }
 
     fn drop_open_path(&mut self, path: &Path) {
@@ -1464,6 +1520,8 @@ impl VerilogIde {
             return;
         };
         self.waveforms.remove(path);
+        self.sessions.remove(path);
+        self.gesture = editor::Gesture::None;
         self.open.remove(index);
         self.active = match self.active {
             Some(active) if active == index => None,

@@ -107,7 +107,7 @@ impl WaveView {
 
     /// Wheel over the name column. `view_h` is the canvas height.
     pub fn scroll_by(&mut self, delta: f32, view_h: f32) {
-        let traces_h = self.traces.len().max(1) as f32 * TRACE_HEIGHT;
+        let traces_h = (self.content_height() - RULER_HEIGHT).max(0.0);
         let visible = (view_h - RULER_HEIGHT).max(1.0);
         let max = (traces_h - visible).max(0.0);
         self.scroll_y = (self.scroll_y + delta).clamp(0.0, max);

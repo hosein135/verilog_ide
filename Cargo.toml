@@ -8,7 +8,6 @@ license = "MIT"
 authors = ["Verilog IDE"]
 
 [dependencies]
-anyhow = "1"
 # Vendored at vendor/xezim (https://github.com/aionhw/xezim vhd @ 2c126ca6).
 # VHDL lives on that branch; main does not include it. Paired core is 5c78c90a.
 xezim = { path = "vendor/xezim" }
@@ -24,7 +23,6 @@ wave2saif = { path = "vendor/wave2saif" }
 cpui = "0.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-walkdir = "2"
 
 [workspace]
 resolver = "2"
