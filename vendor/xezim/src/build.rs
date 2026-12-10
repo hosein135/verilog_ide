@@ -24,11 +24,7 @@ fn main() {
                 .ok()
                 .map(|o| !o.stdout.is_empty())
                 .unwrap_or(false);
-            if dirty {
-                format!("{}-dirty", h)
-            } else {
-                h
-            }
+            if dirty { format!("{}-dirty", h) } else { h }
         })
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=XEZIM_GIT_HASH={}", git_hash);
@@ -59,10 +55,52 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=XEZIM_GIT_TAG={}", git_tag);
     // HEAD ref + index changes should retrigger the build script so the hash
-    // does not go stale between commits.
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
-    println!("cargo:rerun-if-changed=.git/refs/tags");
+    // does not go stale between commits. Ask git for the paths: in a linked
+    // worktree `.git` is a file, and a watched path that does not exist makes
+    // cargo rerun the script (and rebuild the crate) on every invocation.
+    for p in ["HEAD", "index", "refs/tags"] {
+        let path = Command::new("git")
+            .args(["rev-parse", "--git-path", p])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).exists());
+        if let Some(path) = path {
+            println!("cargo:rerun-if-changed={}", path);
+        }
+    }
+
+    // UVM checkout for the UVM integration tests
+    // (tests/classes/uvm_integration_tests.rs): a single
+    // https://github.com/nitronis/UVM clone carries the four UVM releases as
+    // subdirectories. Fetched at build time so `cargo test` needs no manual
+    // setup. Best-effort: an existing checkout (XEZIM_UVM_DIR or a ../UVM
+    // sibling) or an offline build skips it — the tests' own locator clones
+    // on demand as a fallback.
+    println!("cargo:rerun-if-env-changed=XEZIM_UVM_DIR");
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let uvm_dest = manifest.join("target/uvm-checkout");
+    let uvm_present = std::env::var_os("XEZIM_UVM_DIR").is_some()
+        || manifest.join("../UVM/1.2/src/uvm_pkg.sv").exists()
+        || uvm_dest.join("1.2/src/uvm_pkg.sv").exists();
+    if !uvm_present {
+        let _ = std::fs::create_dir_all(manifest.join("target"));
+        let cloned = Command::new("git")
+            .args(["clone", "--depth", "1", "https://github.com/nitronis/UVM"])
+            .arg(&uvm_dest)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !cloned {
+            // A partial tree would satisfy the exists() probe next build and
+            // poison every later attempt — leave no trace on failure.
+            let _ = std::fs::remove_dir_all(&uvm_dest);
+            println!(
+                "cargo:warning=could not clone https://github.com/nitronis/UVM (offline?) — UVM tests will fetch it on demand"
+            );
+        }
+    }
 
     // VPI symbols must be resolvable by dlopen'd DPI/VPI modules.
     //
@@ -86,29 +124,45 @@ fn main() {
 
     // vpi_printf and friends are C-variadic, which Rust cannot define on
     // stable (`c_variadic` is unstable). Compile a small C shim and link it
-    // in. Invoked through `cc` directly rather than via the `cc` crate so
+    // in. Invoked through Clang directly rather than via the `cc` crate so
     // this adds no build dependency.
-    let src = "src/vpi_printf_shim.c";
-    println!("cargo:rerun-if-changed={}", src);
+    // svdpi_shim.c holds the IEEE 1800 Annex H DPI-C utilities that work on
+    // C memory (open arrays, bit/part selects, user data) — several of them
+    // C-variadic too.
+    let srcs = ["src/vpi_printf_shim.c", "src/svdpi_shim.c"];
+    for src in srcs {
+        println!("cargo:rerun-if-changed={}", src);
+    }
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let obj = out_dir.join("vpi_printf_shim.o");
     let lib = out_dir.join("libvpishim.a");
 
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let status = Command::new(&cc)
-        .args(["-c", "-fPIC", "-O2", src, "-o"])
-        .arg(&obj)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run {}: {}", cc, e));
-    assert!(status.success(), "{} failed on {}", cc, src);
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=AR");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+    let mut objs = Vec::new();
+    for src in srcs {
+        let stem = std::path::Path::new(src)
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let obj = out_dir.join(format!("{}.o", stem));
+        let status = Command::new(&cc)
+            .args(["-c", "-fPIC", "-O2", src, "-o"])
+            .arg(&obj)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {}", cc, e));
+        assert!(status.success(), "{} failed on {}", cc, src);
+        objs.push(obj);
+    }
 
-    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let ar = std::env::var("AR").unwrap_or_else(|_| "llvm-ar".to_string());
     let _ = std::fs::remove_file(&lib);
     let status = Command::new(&ar)
         .arg("crs")
         .arg(&lib)
-        .arg(&obj)
+        .args(&objs)
         .status()
         .unwrap_or_else(|e| panic!("failed to run {}: {}", ar, e));
     assert!(status.success(), "{} failed", ar);

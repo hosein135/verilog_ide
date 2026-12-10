@@ -1,4 +1,0 @@
-entity e is
-  port (
-    a : in bit;
-end entity;

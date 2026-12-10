@@ -1,0 +1,1556 @@
+//! Simulator clocking.
+
+use super::*;
+#[allow(unused_imports)]
+use crate::{log_eprintln as eprintln, log_println as println};
+
+impl Simulator {
+    /// §9.4.2, Table 9-2: edges use the clock's least significant bit,
+    /// including transitions to and from X/Z. An unqualified event observes
+    /// either change between the four scalar states.
+    fn clocking_transition(edge: EdgeKind, prev: u8, cur: u8) -> bool {
+        match edge {
+            EdgeKind::Posedge => (prev == 0 && cur != 0) || (prev >= 2 && cur == 1),
+            EdgeKind::Negedge => (prev == 1 && cur != 1) || (prev >= 2 && cur == 0),
+            _ => prev != cur,
+        }
+    }
+
+    fn clocking_level(value: &Value) -> u8 {
+        match value.get_bit(0) {
+            LogicBit::Zero => 0,
+            LogicBit::One => 1,
+            LogicBit::X => 2,
+            LogicBit::Z => 3,
+        }
+    }
+    /// §14.16: commit a clocking drive of a SELECT of an output clockvar
+    /// (`cb.v[2] <= 1`, `cb.u[1] <= 1`) after `skew` ticks, as a nonblocking
+    /// update of just the selected bits or element. `target` is the net with
+    /// the drive's indices frozen when it executed.
+    pub(super) fn drive_clocking_select(&mut self, target: &Expression, val: Value, skew: u64) {
+        let span = target.span;
+        // §14.16.2: drives of one output that mature together take effect
+        // in the order they were issued. A whole drive of the output issued
+        // before this one and maturing with it waits in `delayed_updates`,
+        // which commits apart from the nonblocking updates (after them, at
+        // the current time), so it moves into the nonblocking queue ahead of
+        // this drive. This drive is recorded so a whole drive issued after
+        // it queues behind it (`schedule_clocking_update`).
+        let mut again = false;
+        if let Some(id) = self.clocking_select_signal(target) {
+            let when = self.time.saturating_add(skew);
+            for value in self.take_clocking_whole_drives(id, when) {
+                self.queue_clocking_whole_nba(id, value, skew);
+            }
+            let now = self.time;
+            self.clocking_select_due.retain(|&(t, _)| t >= now);
+            again = self.clocking_select_due.contains(&(when, id));
+            self.clocking_select_due.push((when, id));
+        }
+        let rvalue = self.make_intra_saved_expr(val, span);
+        let delay = (skew > 0).then(|| {
+            Expression::new(
+                ExprKind::Number(NumberLiteral::Integer {
+                    size: Some(64),
+                    signed: false,
+                    base: NumberBase::Decimal,
+                    value: skew.to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                }),
+                span,
+            )
+        });
+        self.exec_statement(&Statement::new(
+            StatementKind::NonblockingAssign {
+                lvalue: target.clone(),
+                delay: delay.map(Box::new),
+                rvalue,
+            },
+            span,
+        ));
+        if again {
+            self.supersede_clocking_selects(target, skew);
+        }
+    }
+
+    /// §14.16.2: when synchronous drives of one output mature in the same
+    /// time step, "the last value is the only value driven". Each select
+    /// drive is a nonblocking update of its bits, so two drives of the same
+    /// bits (`cb.e[0] <= 1; cb.e[0] <= 0;`) changed them twice in that step
+    /// and woke `@(e)` with the value unchanged. The earlier updates of the
+    /// same bits that mature with this one (the last one queued) take its
+    /// value, so the bits change at most once. Only reached when another
+    /// select drive of the output is due at the same time.
+    fn supersede_clocking_selects(&mut self, target: &Expression, skew: u64) {
+        let Some(range) = self.delayed_lhs_select_range(target) else {
+            return;
+        };
+        let when = self.time.saturating_add(skew);
+        let base = Self::select_chain_base(target).and_then(Self::member_path_head);
+        // The queued updates of this time whose target has the same base
+        // name: a cheap filter before the select ranges are evaluated.
+        let same_base = |e: &NbaEntry| {
+            e.lhs.as_ref().is_some_and(|l| {
+                Self::select_chain_base(l).and_then(Self::member_path_head) == base
+            })
+        };
+        // Indices only: the targets stay in the queue and are lent to
+        // `queued_select_range` (a drive runs this on every clock edge).
+        let picked: Vec<usize> = if skew == 0 {
+            self.nba_queue
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| same_base(e))
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            self.delayed_nba_queue
+                .iter()
+                .enumerate()
+                .filter(|(_, (t, e))| *t == when && same_base(e))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let Some((&last, earlier)) = picked.split_last() else {
+            return;
+        };
+        if earlier.is_empty() || self.queued_select_range(last, skew > 0) != Some(range) {
+            return;
+        }
+        let value = if skew == 0 {
+            self.nba_queue[last].value.clone()
+        } else {
+            self.delayed_nba_queue[last].1.value.clone()
+        };
+        for &i in earlier {
+            if self.queued_select_range(i, skew > 0) != Some(range) {
+                continue;
+            }
+            if skew == 0 {
+                self.nba_queue[i].value = value.clone();
+            } else {
+                self.delayed_nba_queue[i].1.value = value.clone();
+            }
+        }
+    }
+
+    /// `delayed_lhs_select_range` of the target of queued update `i` (of
+    /// `delayed_nba_queue` when `delayed`), read in place: the target is
+    /// taken out of the entry for the call and put back.
+    fn queued_select_range(&mut self, i: usize, delayed: bool) -> Option<(usize, u32, u32)> {
+        let lhs = if delayed {
+            self.delayed_nba_queue[i].1.lhs.take()
+        } else {
+            self.nba_queue[i].lhs.take()
+        };
+        let range = lhs.as_ref().and_then(|l| self.delayed_lhs_select_range(l));
+        if delayed {
+            self.delayed_nba_queue[i].1.lhs = lhs;
+        } else {
+            self.nba_queue[i].lhs = lhs;
+        }
+        range
+    }
+
+    /// §14.3: the element signals (`net[i]`, with `i`) of clockvar net `net`
+    /// when it is a one-dimensional unpacked array, which has no signal under
+    /// its own name; `None` for any other net.
+    pub(super) fn clocking_array_elems(&self, net: &str) -> Option<Vec<(i64, String)>> {
+        if self.signal_name_to_id.contains_key(net) {
+            return None;
+        }
+        let &(lo, hi, _) = self.module.arrays.get(net)?;
+        Some((lo..=hi).map(|i| (i, format!("{}[{}]", net, i))).collect())
+    }
+
+    /// The edge and post-edge delay of a §14.3 edge output skew
+    /// (`output negedge`, `output negedge #d`) for `net` of block `cb`, or
+    /// None when its skew is a plain delay. `raw` is the clocking-visible name.
+    pub(super) fn clocking_drive_edge(
+        &self,
+        cb: &str,
+        raw: &str,
+        net: &str,
+    ) -> Option<(EdgeKind, u64)> {
+        // §14.4: aliases of one net may declare different skews. Pending
+        // drives retain their original clockvar, rather than recovering an
+        // arbitrary alias from the shared physical net.
+        let per_sig = |m: &HashMap<String, u64>| m.get(raw).or_else(|| m.get(net)).copied();
+        if let Some(e) = self
+            .clocking_sig_out_edge
+            .get(cb)
+            .and_then(|m| m.get(raw).or_else(|| m.get(net)))
+        {
+            let d = self.clocking_sig_out_skew.get(cb).and_then(per_sig);
+            return e.map(|e| (e, d.unwrap_or(0)));
+        }
+        let e = self.clocking_out_edge.get(cb).copied()?;
+        Some((e, self.clocking_out_skew.get(cb).copied().unwrap_or(0)))
+    }
+
+    /// Assign a clocking output's net now, with the width and signedness
+    /// handling of a procedural assignment.
+    fn drive_clocking_net(&mut self, net: &str, val: &Value) {
+        let lval = Expression::new(
+            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                root: None,
+                path: vec![crate::ast::expr::HierPathSegment {
+                    name: crate::ast::Identifier {
+                        name: net.to_string(),
+                        span: crate::ast::Span::dummy(),
+                    },
+                    selects: Vec::new(),
+                }],
+                span: crate::ast::Span::dummy(),
+                cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                cached_resolved_name: crate::ast::cache::NameCache::new(),
+                bound: crate::ast::binding::Bound::UNSET,
+            }),
+            crate::ast::Span::dummy(),
+        );
+        self.assign_value(&lval, val);
+    }
+
+    /// `val` at the width of signal `id`, with X/Z bits zeroed when the
+    /// signal is two-state, as an assignment stores it.
+    fn fit_clocking_value(&self, id: usize, val: &Value) -> Value {
+        let v = val.resize(self.signal_widths[id]);
+        if v.has_xz() && self.signal_two_state.get(id).copied().unwrap_or(false) {
+            return v.to_two_state();
+        }
+        v
+    }
+
+    /// §14.16.2: only synchronous drives of one output that mature in the
+    /// same time step replace each other. Different skews remain pending;
+    /// the inertial gate-delay queue would cancel the earlier drive. A select
+    /// drive of the output due at the same time commits as a nonblocking
+    /// update, so the whole drive queues behind it there and the later drive
+    /// wins.
+    pub(super) fn schedule_clocking_update(&mut self, id: usize, val: &Value, delay: u64) {
+        let when = self.time.saturating_add(delay);
+        let value = self.fit_clocking_value(id, val);
+        self.delayed_updates
+            .retain(|(t, sid, _, _)| *sid != id || *t != when);
+        if self
+            .clocking_select_due
+            .iter()
+            .any(|&(t, sid)| t == when && sid == id)
+        {
+            self.queue_clocking_whole_nba(id, value, delay);
+            return;
+        }
+        self.delayed_updates.push((when, id, value, None));
+    }
+
+    /// The whole drives of signal `id` waiting in `delayed_updates` to
+    /// mature at `when`, removed from it in the order they were scheduled.
+    fn take_clocking_whole_drives(&mut self, id: usize, when: u64) -> Vec<Value> {
+        let mut taken = Vec::new();
+        if self.delayed_updates.is_empty() {
+            return taken;
+        }
+        self.delayed_updates.retain(|(t, sid, v, mask)| {
+            let due = *sid == id && *t == when && mask.is_none();
+            if due {
+                taken.push(v.clone());
+            }
+            !due
+        });
+        taken
+    }
+
+    /// Queue a whole drive of signal `id` as a nonblocking update `delay`
+    /// ticks from now, behind the updates already queued for that time. A
+    /// later select of the signal in this time step merges into it.
+    fn queue_clocking_whole_nba(&mut self, id: usize, value: Value, delay: u64) {
+        if delay == 0 && !self.nba_behind_queued_partial(id) {
+            self.nba_fast_index.insert(id, self.nba_fast.len());
+            self.nba_fast.push(NbaFast {
+                block_index: 0,
+                signal_id: id,
+                value,
+            });
+            return;
+        }
+        self.enqueue_context_nba(
+            NbaEntry {
+                elements: None,
+                lhs: None,
+                value,
+                resolved_id: Some(id),
+                static_key: None,
+                static_slice: None,
+                this_handle: None,
+                root_frame: None,
+            },
+            delay,
+        );
+    }
+
+    /// §14.3: an output with an edge skew is driven on that edge of the
+    /// block's clock. Of the drives of `cb` waiting for this transition, only
+    /// the last one issued on each output is applied (§14.16.2), so an earlier
+    /// value never reaches the net.
+    fn mature_edge_skew_drives(&mut self, cb: &str, prev: u8, cur: u8) {
+        let Some(pend) = self.clocking_edge_out_pending.remove(cb) else {
+            return;
+        };
+        let mut keep = Vec::new();
+        let mut due: Vec<(String, Value, u64, Option<Expression>)> = Vec::new();
+        for (net, val, edge, delay, target) in pend {
+            let hit = Self::clocking_transition(edge, prev, cur);
+            if !hit {
+                keep.push((net, val, edge, delay, target));
+                continue;
+            }
+            // A whole-net drive replaces the earlier drives of the net that land at the same time.
+            if target.is_none() {
+                due.retain(|(n, _, d, _)| *n != net || *d != delay);
+            }
+            due.push((net, val, delay, target));
+        }
+        for (net, val, delay, target) in due {
+            if let Some(t) = target {
+                self.drive_clocking_select(&t, val, delay);
+            } else if delay > 0
+                && let Some(&id) = self.signal_name_to_id.get(net.as_str())
+            {
+                // Drives maturing at different times each reach the net, so
+                // this does not replace the net's pending update.
+                self.schedule_clocking_update(id, &val, delay);
+            } else {
+                self.drive_clocking_net(&net, &val);
+                self.clocking_edge_drive_dirty = true;
+            }
+        }
+        if !keep.is_empty() {
+            self.clocking_edge_out_pending.insert(cb.to_string(), keep);
+        }
+    }
+
+    /// LRM §14.3 clocking-block input snapshot. Each registered cb
+    /// has a clock signal; on every posedge transition of that clock
+    /// we snapshot the current values of input-direction signals. The
+    /// snapshot is the value `cb.<sig>` returns for reads until the
+    /// next posedge updates it — this is the `#1step` input-skew
+    /// behavior (IEEE 1800-2023 §14.13 / §14.16) that lets clocking block
+    /// monitors sample stable pre-edge state.
+    /// §14.4: the per-signal output skew of the clockvar bound to `net`.
+    /// The skew map is keyed by the clockvar's own name; a renamed clockvar
+    /// (`output #2 q = q_drv;`) queues its drive under the bound net, so the
+    /// alias map is consulted the other way round (#824).
+    /// §14.5: `sel` (`bus[3:0]`, `mem[2][7:4]`) applied to `base`, the
+    /// sampled value of the net under the selects: the base is swapped for
+    /// the saved value and the select chain evaluated as usual.
+    fn apply_bound_select(&mut self, sel: &Expression, base: Value) -> Value {
+        fn swap_base(e: &mut Expression, saved: Expression) {
+            match &mut e.kind {
+                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. }
+                    if Simulator::select_chain_base(expr).is_some() =>
+                {
+                    swap_base(expr, saved)
+                }
+                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                    **expr = saved;
+                }
+                _ => *e = saved,
+            }
+        }
+        let saved = self.make_intra_saved_expr(base, sel.span);
+        let mut e = sel.clone();
+        swap_base(&mut e, saved);
+        self.eval_expr(&e)
+    }
+
+    /// §14.5: the signals an expression bound to a clocking input reads, in
+    /// first-use order. A name that is not a signal (a parameter folded
+    /// away, a function) is left to the expression.
+    pub(super) fn clocking_expr_operands(e: &Expression, ids: &NameMap, out: &mut Vec<String>) {
+        if let Some(segs) = Self::flatten_member_path(e) {
+            let net = segs.join(".");
+            if ids.contains_key(net.as_str()) && !out.contains(&net) {
+                out.push(net);
+            }
+            return;
+        }
+        let mut walk = |x: &Expression| Self::clocking_expr_operands(x, ids, out);
+        match &e.kind {
+            ExprKind::Unary { operand, .. } => walk(operand),
+            ExprKind::Binary { left, right, .. } => {
+                walk(left);
+                walk(right);
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                walk(condition);
+                walk(then_expr);
+                walk(else_expr);
+            }
+            ExprKind::Paren(x) => walk(x),
+            ExprKind::Concatenation(parts) => parts.iter().for_each(walk),
+            ExprKind::Replication { count, exprs } => {
+                walk(count);
+                exprs.iter().for_each(walk);
+            }
+            ExprKind::Index { expr, index } => {
+                walk(expr);
+                walk(index);
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                walk(expr);
+                walk(left);
+                walk(right);
+            }
+            ExprKind::Call { args, .. } | ExprKind::SystemCall { args, .. } => {
+                args.iter().for_each(walk)
+            }
+            ExprKind::Inside { expr, ranges } => {
+                walk(expr);
+                ranges.iter().for_each(walk);
+            }
+            _ => {}
+        }
+    }
+
+    /// §14.5: `e` with each operand in `ops` replaced by its sample in
+    /// `snap`, kept in `intra_saved` under the slots pushed to `slots`.
+    fn clocking_expr_over_samples(
+        &mut self,
+        e: &mut Expression,
+        ops: &[(String, String)],
+        snap: &HashMap<String, Value>,
+        slots: &mut Vec<u64>,
+    ) {
+        if let Some(segs) = Self::flatten_member_path(e) {
+            let net = segs.join(".");
+            if let Some((_, hidden)) = ops.iter().find(|(n, _)| *n == net)
+                && let Some(v) = snap.get(hidden)
+            {
+                let idx = self.intra_saved_next;
+                self.intra_saved_next += 1;
+                self.intra_saved.insert(idx, v.clone());
+                slots.push(idx);
+                *e = Expression::new(
+                    ExprKind::SystemCall {
+                        name: INTRA_KEPT_MARKER.to_string(),
+                        args: vec![Self::intra_slot_literal(idx, e.span)],
+                    },
+                    e.span,
+                );
+            }
+            return;
+        }
+        let mut subs: Vec<&mut Expression> = Vec::new();
+        match &mut e.kind {
+            ExprKind::Unary { operand, .. } => subs.push(operand),
+            ExprKind::Binary { left, right, .. } => {
+                subs.push(left);
+                subs.push(right);
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                subs.push(condition);
+                subs.push(then_expr);
+                subs.push(else_expr);
+            }
+            ExprKind::Paren(x) => subs.push(x),
+            ExprKind::Concatenation(parts) => subs.extend(parts.iter_mut()),
+            ExprKind::Replication { count, exprs } => {
+                subs.push(count);
+                subs.extend(exprs.iter_mut());
+            }
+            ExprKind::Index { expr, index } => {
+                subs.push(expr);
+                subs.push(index);
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                subs.push(expr);
+                subs.push(left);
+                subs.push(right);
+            }
+            ExprKind::Call { args, .. } | ExprKind::SystemCall { args, .. } => {
+                subs.extend(args.iter_mut())
+            }
+            ExprKind::Inside { expr, ranges } => {
+                subs.push(expr);
+                subs.extend(ranges.iter_mut());
+            }
+            _ => {}
+        }
+        for x in subs {
+            self.clocking_expr_over_samples(x, ops, snap, slots);
+        }
+    }
+
+    pub(super) fn tick_clocking_blocks(&mut self) {
+        if self.clocking_meta.is_empty() {
+            return;
+        }
+        // This runs after EVERY tick. The poll table resolves each block's
+        // clock to a signal-table id once and keeps the previous level, so a
+        // quiet tick costs one indexed read per block instead of cloning the
+        // block's signal list and resolving its clock by name. Rebuilt when a
+        // block is registered (the map only ever grows); iteration order is
+        // the map's, exactly as before.
+        if self.clocking_tick_cache.len() != self.clocking_meta.len() {
+            let names: Vec<String> = self.clocking_meta.keys().cloned().collect();
+            self.clocking_tick_cache = names
+                .into_iter()
+                .map(|cb| {
+                    let clk = self.clocking_meta[&cb].0.clone();
+                    let id = self.signal_name_to_id.get(clk.as_str()).copied();
+                    let edge = self
+                        .clocking_edge
+                        .get(&cb)
+                        .copied()
+                        .unwrap_or(EdgeKind::Posedge);
+                    let prev = self.clocking_prev_clock.get(&cb).copied().unwrap_or(2);
+                    ClockingTick {
+                        cb,
+                        clk,
+                        id,
+                        edge,
+                        prev,
+                    }
+                })
+                .collect();
+        }
+        let mut cache = std::mem::take(&mut self.clocking_tick_cache);
+        for ent in cache.iter_mut() {
+            let cur = match ent.id {
+                Some(id) => Self::clocking_level(&self.signal_table[id]),
+                None => self
+                    .get_signal_value_by_name(&ent.clk)
+                    .map(|v| Self::clocking_level(&v))
+                    .unwrap_or(2),
+            };
+            let prev = ent.prev;
+            ent.prev = cur;
+            if !self.clocking_edge_out_pending.is_empty() && prev != cur {
+                self.mature_edge_skew_drives(&ent.cb, prev, cur);
+            }
+            // §14.3: advance on the block's declared clock edge (posedge by
+            // default; negedge / any-edge when so declared).
+            let fired = Self::clocking_transition(ent.edge, prev, cur);
+            if !fired {
+                continue;
+            }
+            let cb = ent.cb.clone();
+            let sigs: Vec<(String, bool)> = self
+                .clocking_meta
+                .get(&cb)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            // §14.16.1: record the edge time — a drive executed AT this time
+            // matures at edge + output skew instead of waiting a full cycle.
+            self.clocking_last_edge.insert(cb.clone(), self.time);
+            // §14.16 `##N` drives: one clocking event elapsed — mature any
+            // whose countdown hits zero (honoring output skew), keep the rest.
+            if let Some(mut pend) = self.clocking_cycle_pending.remove(&cb) {
+                let dskew = self.clocking_out_skew.get(&cb).copied().unwrap_or(0);
+                let mut keep = Vec::new();
+                for (n, raw, net, val, target) in pend.drain(..) {
+                    if n <= 1 {
+                        if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw, &net) {
+                            self.clocking_edge_out_pending
+                                .entry(cb.clone())
+                                .or_default()
+                                .push((net, val, edge, d, target));
+                            continue;
+                        }
+                        let skew = self
+                            .clocking_sig_out_skew
+                            .get(&cb)
+                            .and_then(|m| m.get(&raw))
+                            .copied()
+                            .unwrap_or(dskew);
+                        if let Some(t) = target {
+                            self.drive_clocking_select(&t, val, skew);
+                        } else if let Some(&id) = self.signal_name_to_id.get(net.as_str()) {
+                            self.schedule_clocking_update(id, &val, skew);
+                        }
+                    } else {
+                        keep.push((n - 1, raw, net, val, target));
+                    }
+                }
+                if !keep.is_empty() {
+                    self.clocking_cycle_pending.insert(cb.clone(), keep);
+                }
+            }
+            // LRM §14.4 output skew: apply any pending output drives
+            // queued by `cb.<out_sig> <= val` since the last edge.
+            // Route through `assign_value` (with a synthesised Ident
+            // lvalue) so width/signedness handling matches a normal
+            // procedural assignment.
+            // NOTE: Drive outputs BEFORE sampling inputs so that @(cb) waiters
+            // see the new output values when they run in the Reactive region.
+            if let Some(pending) = self.clocking_output_pending.remove(&cb) {
+                let dskew = self.clocking_out_skew.get(&cb).copied().unwrap_or(0);
+                for (raw, sig, val, target) in pending {
+                    if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw, &sig) {
+                        self.clocking_edge_out_pending
+                            .entry(cb.clone())
+                            .or_default()
+                            .push((sig, val, edge, d, target));
+                        continue;
+                    }
+                    // §14.4 output skew for drives maturing at THIS edge. A
+                    // `#0` drive on the plain net is scheduled like one made at
+                    // this event so a later drive in the same time step replaces
+                    // it (§14.16.2).
+                    let skew = self
+                        .clocking_sig_out_skew
+                        .get(&cb)
+                        .and_then(|m| m.get(&raw))
+                        .copied()
+                        .unwrap_or(dskew);
+                    // §14.16.2: a select drive commits as a nonblocking
+                    // update at any skew, `#0` included, so it takes its
+                    // place among the other drives of the output that
+                    // mature in this time step (`drive_clocking_select`).
+                    if let Some(t) = target {
+                        self.drive_clocking_select(&t, val, skew);
+                        continue;
+                    }
+                    if let Some(&id) = self.signal_name_to_id.get(sig.as_str()) {
+                        self.schedule_clocking_update(id, &val, skew);
+                        continue;
+                    }
+                    let lval = Expression::new(
+                        ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                            root: None,
+                            path: vec![crate::ast::expr::HierPathSegment {
+                                name: crate::ast::Identifier {
+                                    name: sig.clone(),
+                                    span: crate::ast::Span::dummy(),
+                                },
+                                selects: Vec::new(),
+                            }],
+                            span: crate::ast::Span::dummy(),
+                            cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                            cached_resolved_name: crate::ast::cache::NameCache::new(),
+                            bound: crate::ast::binding::Bound::UNSET,
+                        }),
+                        crate::ast::Span::dummy(),
+                    );
+                    self.assign_value(&lval, &val);
+                }
+            }
+            // Refresh the input samples. IEEE 1800-2023 §14.4 input skew:
+            // - `#1step` (also the §14.3 default): the Preponed value, before
+            //   this edge's updates;
+            // - `#0`: the Observed-region value, after this edge's NBAs;
+            // - `#N`: the value N time units before the edge (`ClockingHist`).
+            // A per-signal skew overrides the block default. The `##N` /
+            // default-clocking aliases share the named block's skews.
+            let skey: String = if cb.starts_with("__xz_default_clocking") {
+                self.default_clocking_cb
+                    .clone()
+                    .unwrap_or_else(|| cb.clone())
+            } else {
+                cb.clone()
+            };
+            let skey = skey.as_str();
+            let in_dskew = self
+                .clocking_in_skew
+                .get(skey)
+                .copied()
+                .unwrap_or(CB_SKEW_1STEP);
+            let vis_list: Vec<String> = self.clocking_vis.get(skey).cloned().unwrap_or_default();
+            let mut snap = HashMap::default();
+            for (i, (sig, is_input)) in sigs.iter().enumerate() {
+                if *is_input {
+                    let vis = vis_list.get(i).unwrap_or(sig);
+                    let skew = self
+                        .clocking_sig_in_skew
+                        .get(skey)
+                        .and_then(|m| m.get(vis))
+                        .copied()
+                        .unwrap_or(in_dskew);
+                    // §14.3: an unpacked-array clockvar samples each element,
+                    // published as `vis[i]` for `cb.sig[i]` reads.
+                    if let Some(elems) = self.clocking_array_elems(sig) {
+                        let leaf = vis.rsplit('.').next().unwrap_or(vis);
+                        if !self.clocking_array_leaves.contains(leaf) {
+                            self.clocking_array_leaves.insert(leaf.to_string());
+                        }
+                        for (idx, e) in elems {
+                            let v = if skew == CB_SKEW_1STEP {
+                                self.clocking_preponed.get(&e).cloned()
+                            } else if skew == 0 {
+                                None
+                            } else {
+                                self.clocking_hist_value(&e, self.time.saturating_sub(skew))
+                            }
+                            .or_else(|| self.get_signal_value_by_name(&e));
+                            if let Some(v) = v {
+                                snap.insert(format!("{}[{}]", vis, idx), v);
+                            }
+                        }
+                        continue;
+                    }
+                    let v = if skew == CB_SKEW_1STEP {
+                        self.clocking_preponed
+                            .get(sig)
+                            .cloned()
+                            .or_else(|| self.get_signal_value_by_name(sig))
+                    } else if skew == 0 {
+                        self.get_signal_value_by_name(sig)
+                    } else {
+                        self.clocking_hist_value(sig, self.time.saturating_sub(skew))
+                            .or_else(|| self.get_signal_value_by_name(sig))
+                    };
+                    // §14.5: a clockvar bound to a select samples that select
+                    // of the base net's sample (#823).
+                    let bound_sel = self
+                        .clocking_sig_bound_sel
+                        .get(skey)
+                        .and_then(|m| m.get(vis))
+                        .cloned();
+                    let v = match (v, bound_sel) {
+                        (Some(v), Some(sel)) => Some(self.apply_bound_select(&sel, v)),
+                        (v, _) => v,
+                    };
+                    if let Some(v) = v {
+                        snap.insert(vis.clone(), v);
+                    }
+                }
+            }
+            // §14.5: an expression-bound input samples the expression over
+            // its operands' samples, taken above under their hidden names.
+            if !self.clocking_sig_bound_expr.is_empty()
+                && let Some(exprs) = self.clocking_sig_bound_expr.remove(skey)
+            {
+                for (vis, (e, ops)) in &exprs {
+                    let mut x = e.clone();
+                    let mut slots = Vec::new();
+                    self.clocking_expr_over_samples(&mut x, ops, &snap, &mut slots);
+                    let v = self.eval_expr(&x);
+                    for idx in slots {
+                        self.intra_saved.remove(&idx);
+                    }
+                    for (_, hidden) in ops {
+                        snap.remove(hidden);
+                    }
+                    snap.insert(vis.clone(), v);
+                }
+                self.clocking_sig_bound_expr.insert(skey.to_string(), exprs);
+            }
+            // §14.13: publish each fresh sample to its hidden mirror signal so
+            // `@(cb.sig)` fires at THIS edge, and only on an actual change.
+            let mirror: Vec<(String, Value)> = snap
+                .iter()
+                .map(|(vis, v)| (vis.clone(), v.clone()))
+                .collect();
+            for (vis, v) in mirror {
+                let hidden = format!("{}{}.{}", CB_SAMPLE_PREFIX, cb, vis);
+                if let Some(&id) = self.signal_name_to_id.get(hidden.as_str()) {
+                    let w = self.signal_widths[id];
+                    let nv = v.resize(w);
+                    if self.signal_table[id] != nv {
+                        write_sig!(self, id, nv);
+                        self.mark_dirty_id(id);
+                        self.table_modified = true;
+                        self.clocking_mirror_dirty = true;
+                    }
+                }
+            }
+            self.clocking_snapshots.insert(cb.clone(), snap);
+        }
+        self.clocking_tick_cache = cache;
+    }
+
+    /// §9.4.2.3/§14.13: judge the `iff` guards of the clocking-event waiters
+    /// whose edge fired this slot (held by `drain_triggered_event_waiters`).
+    /// The clocking event occurs after the block samples, so the guard reads
+    /// this edge's clockvars (and post-NBA design state). A true guard
+    /// resumes the waiter with the other clocking continuations; a false one
+    /// re-arms it for the block's next clocking event.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resolve_deferred_clocking_guards(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_clocking_guarded);
+        for (mut waiter, g) in pending {
+            // A prior guard can call a function that kills another waiter
+            // already extracted into this batch. Do not evaluate or re-arm it.
+            if self.killed_pids.contains(&waiter.pid) {
+                continue;
+            }
+            let saved_hint = waiter
+                .value_ctx
+                .as_ref()
+                .map(|c| self.name_resolve_hint.replace(c.scope.clone()));
+            let ok = if !self.process_contexts.contains_key(&waiter.pid)
+                && self.process_context_is_default()
+            {
+                self.eval_expr(&g).is_true()
+            } else {
+                self.eval_waiter_condition(waiter.pid, &g)
+            };
+            if self.killed_pids.contains(&waiter.pid) {
+                if let Some(h) = saved_hint {
+                    *self.name_resolve_hint.borrow_mut() = h;
+                }
+                continue;
+            }
+            if ok && waiter.remaining_events <= 1 {
+                let cont = std::mem::replace(&mut waiter.continuation, ProcCont::empty());
+                self.deferred_clocking_conts.push((waiter.pid, cont));
+            } else {
+                if ok {
+                    waiter.remaining_events -= 1;
+                }
+                // Re-arm from the current levels: the edge just consumed
+                // must not fire again.
+                for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
+                    waiter.captured_prev[i] = self.term_raw_bits(sid.signal_id);
+                    if let Some(v) = self.term_wide_value(sid.signal_id) {
+                        waiter.captured_prev_wide[i] = Some(v);
+                    }
+                }
+                if waiter.value_ctx.is_some() {
+                    self.rebase_value_terms(&mut waiter);
+                }
+                self.park_event_waiter(waiter);
+            }
+            if let Some(h) = saved_hint {
+                *self.name_resolve_hint.borrow_mut() = h;
+            }
+        }
+    }
+
+    /// The guard of term `ix` decides whether this clocking edge counts: the
+    /// waiter (with its continuation and event count) moves aside until
+    /// `resolve_deferred_clocking_guards` judges it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hold_clocking_guard(&mut self, waiter: &mut EventWaiter, ix: usize) {
+        let Some(g) = waiter.resolved_sensitivities[ix].iff.clone() else {
+            return;
+        };
+        let cont = std::mem::replace(&mut waiter.continuation, ProcCont::empty());
+        let mut held = waiter.clone();
+        held.continuation = cont;
+        self.deferred_clocking_guarded.push((held, g));
+    }
+
+    /// A clocking-event wait reached after its block's edge in the same
+    /// slot (`clocking_event_due_now`): resume with this slot's clocking
+    /// waiters, judging an `iff` guard after the block samples.
+    pub(super) fn defer_due_clocking_wait(
+        &mut self,
+        pid: usize,
+        terms: Vec<SensitivityId>,
+        cont: ProcCont,
+    ) {
+        if terms.iter().any(|t| t.iff.is_some()) {
+            let w = self.make_event_waiter_resolved(pid, terms, cont, true);
+            self.park_clocking_guard(w);
+        } else {
+            self.deferred_clocking_conts.push((pid, cont));
+        }
+    }
+
+    /// Hold `w` for `resolve_deferred_clocking_guards` under its first
+    /// term's `iff` guard.
+    #[cold]
+    pub(super) fn park_clocking_guard(&mut self, w: EventWaiter) {
+        match w.resolved_sensitivities.iter().find_map(|t| t.iff.clone()) {
+            Some(g) => self.deferred_clocking_guarded.push((w, g)),
+            None => self.park_event_waiter(w),
+        }
+    }
+
+    /// Resume the clocking-event waiters (`@(cb)` / `##N`) that fired this slot,
+    /// held aside by `drain_triggered_event_waiters` and run here in the
+    /// Reactive region — after `apply_nba` + `tick_clocking_blocks` — so their
+    /// continuations read post-edge design state and this cycle's `cb.<in>`
+    /// samples (§14.13). Mirrors the Active-region waiter run loop.
+    pub(super) fn drain_deferred_clocking_conts(&mut self) {
+        if !self.deferred_clocking_guarded.is_empty() {
+            self.resolve_deferred_clocking_guards();
+        }
+        if self.deferred_clocking_conts.is_empty() {
+            return;
+        }
+        let table_mod_before = self.table_modified;
+        self.table_modified = false;
+        let store_writes_before = STORE_WRITE_MASK.with(|m| m.get());
+        let mut guard = 0u32;
+        let mut guard_state = 0;
+        let mut ran_any = false;
+        while !self.deferred_clocking_conts.is_empty() {
+            let conts = std::mem::take(&mut self.deferred_clocking_conts);
+            for (pid, stmts) in conts {
+                if self.finished {
+                    break;
+                }
+                // A prior continuation may kill a sibling in this batch.
+                // Dispatch already rejects killed pids; skip completion too.
+                if self.killed_pids.contains(&pid) {
+                    continue;
+                }
+                ran_any = true;
+                self.run_scheduled_process(pid, &stmts);
+                if !self.killed_pids.contains(&pid) && !self.is_pid_suspended(pid) {
+                    self.child_finished(pid);
+                }
+                self.break_flag = false;
+                self.continue_flag = false;
+                self.return_flag = false;
+            }
+            guard += 1;
+            if self.finished
+                || (guard > 10_000
+                    && !self.fixpoint_window_progressed(&mut guard, &mut guard_state))
+            {
+                break;
+            }
+        }
+        let wrote_signals =
+            self.table_modified || self.dirty_any || !self.changed_edge_pos.is_empty();
+        self.table_modified |= table_mod_before;
+        // These continuations run after the tick's edge pass. A named event
+        // or signal they write (`##2; -> ev;`) had no pass left to wake its
+        // `@(ev)` / `@(sig)` waiters, which then resumed one tick late
+        // (a clocking-synchronised trigger was seen a clock toggle after
+        // it fired). Give their writes the same edge pass the clocking
+        // mirror gets above.
+        if ran_any
+            && !self.finished
+            && (wrote_signals || !self.dirty_edge || self.dirty_edge_shadow)
+        {
+            self.settle_combinatorial();
+            let saved = self.edge_dispatch_phase;
+            self.edge_dispatch_phase = "clocking-conts";
+            self.check_edges();
+            self.edge_dispatch_phase = saved;
+            let limit = self.cascade_limit;
+            let _ = self.drain_edge_cascade(limit);
+        }
+        if ran_any
+            && (wrote_signals
+                || STORE_WRITE_MASK.with(|m| m.get()) != store_writes_before
+                || !self.nba_fast.is_empty()
+                || !self.nba_queue.is_empty()
+                || !self.pending_nba_triggers.is_empty()
+                || !self.packed_nba.is_empty()
+                || !self.pending_nba_instance_triggers.is_empty()
+                || !self.ready_condition_waiters.is_empty()
+                || !self.nba_region_waiters.is_empty()
+                || !self.pending_reactive.is_empty()
+                || !self.reactive_conts.is_empty()
+                || self.event_queue.next_time() == Some(self.time)
+                || !self.inactive_queue.is_empty())
+        {
+            self.late_resume_epoch += 1;
+        }
+    }
+
+    /// §16.4: queue a deferred assertion's report; its action block runs
+    /// when the report matures. Arguments of a subroutine-call action are
+    /// evaluated now, as §16.4 requires. The outcome is counted only when
+    /// the report matures (`mature_deferred_asserts`): a report flushed
+    /// because its process resumed in the same time slot (§16.4.2), or
+    /// superseded by a re-execution of its `always_comb`, is no attempt.
+    pub(super) fn queue_deferred_assert(
+        &mut self,
+        a: &crate::ast::stmt::AssertionStatement,
+        kind: crate::ast::stmt::DeferredAssertion,
+        passed: bool,
+        label: Option<&str>,
+    ) {
+        let kind_tag: u8 = match a.kind {
+            crate::ast::stmt::AssertionKind::Assert => 0,
+            crate::ast::stmt::AssertionKind::Assume => 1,
+            crate::ast::stmt::AssertionKind::Cover => 2,
+        };
+        let src = self.current_src_file();
+        let stat_key = Self::assert_stat_key(a.span.start, src);
+        self.note_assert_label(stat_key, label);
+        // An `always_comb` / `always @*` the settle runs as a comb entry is
+        // not the process that happens to be current (whose resumption, a
+        // §16.4.2 flush point, would drop the report): its reports belong to
+        // no process, keyed by the scope `%m` names instead. The copies of a
+        // generate loop share the statement, and can share the settle's
+        // name hint, but each has its own `%m` path.
+        let (pid, comb_scope) = if self.settling || self.comb_direct_eval {
+            (usize::MAX, Some(self.m_path()))
+        } else {
+            (self.current_pid, None)
+        };
+        // A re-executed assertion of the same activation (an always_comb
+        // evaluated twice in one slot) supersedes its earlier report.
+        self.deferred_asserts
+            .retain(|d| !(d.pid == pid && d.span == a.span && d.comb_scope == comb_scope));
+        let action = if passed { &a.action } else { &a.else_action };
+        let action = action.as_deref().map(|st| self.capture_deferred_action(st));
+        // §16.3: a failure without an `else` clause calls `$error` (a cover
+        // has no failure action).
+        let default_error_scope =
+            (action.is_none() && !passed && kind_tag != 2).then(|| self.m_path());
+        // A report with no action still matures, to be counted then.
+        let ctl = self.imm_assert_ident(a);
+        self.deferred_asserts.push(DeferredReport {
+            pid,
+            kind,
+            span: a.span,
+            passed,
+            action,
+            default_error_scope,
+            comb_scope,
+            this_handle: self.this_stack.last().copied().flatten(),
+            class_context: self.class_context_stack.last().cloned().flatten(),
+            ctl,
+            stat_key,
+            stat_kind: kind_tag,
+            stat_loc: (src, a.span.start),
+        });
+    }
+
+    /// A deferred action with the arguments of its subroutine call fixed at
+    /// their current values (literals stay, so a format string still reads
+    /// as one).
+    pub(super) fn capture_deferred_action(&mut self, st: &Statement) -> Statement {
+        let StatementKind::Expr(e) = &st.kind else {
+            return st.clone();
+        };
+        let fix = |sim: &mut Self, args: &[Expression]| -> Vec<Expression> {
+            args.iter()
+                .map(|a| match &a.kind {
+                    ExprKind::StringLiteral(_) | ExprKind::Number(_) => a.clone(),
+                    _ => {
+                        let v = sim.eval_expr(a);
+                        sim.make_intra_saved_expr(v, a.span)
+                    }
+                })
+                .collect()
+        };
+        let kind = match &e.kind {
+            ExprKind::SystemCall { name, args } => ExprKind::SystemCall {
+                name: name.clone(),
+                args: fix(self, args),
+            },
+            ExprKind::Call { func, args } => ExprKind::Call {
+                func: func.clone(),
+                args: fix(self, args),
+            },
+            _ => return st.clone(),
+        };
+        Statement::new(StatementKind::Expr(Expression::new(kind, e.span)), st.span)
+    }
+
+    /// §16.4.2 flush point: process `pid` resumed, dropping its pending
+    /// deferred reports.
+    #[inline]
+    pub(super) fn flush_deferred_asserts(&mut self, pid: usize) {
+        if !self.deferred_asserts.is_empty() {
+            self.deferred_asserts.retain(|d| d.pid != pid);
+        }
+        // §16.14.6.2: a flush point drops the process's pending procedural
+        // concurrent assertion instances too.
+        if !self.sva_proc_pending.is_empty() {
+            self.sva_proc_pending.retain(|p| p.1 != pid);
+        }
+    }
+
+    /// Mature the pending deferred reports at the end of the time slot:
+    /// `#0` ones (Observed region) first, then `final` ones (Postponed).
+    /// After `$finish` the action blocks do not run; a failure is noted.
+    pub(super) fn mature_deferred_asserts(&mut self) {
+        let mut pending = std::mem::take(&mut self.deferred_asserts);
+        pending.sort_by_key(|d| d.kind == crate::ast::stmt::DeferredAssertion::Final);
+        // §16.4: the `#0` reports mature together in the Observed region and
+        // the `final` ones in the Postponed region, before any of their
+        // actions run, so each group is counted on reaching its region and a
+        // `$finish` in one report's action leaves the others counted. A
+        // region a `$finish` kept the slot from reaching matures nothing.
+        let at = pending
+            .iter()
+            .position(|d| d.kind == crate::ast::stmt::DeferredAssertion::Final)
+            .unwrap_or(pending.len());
+        let finals = pending.split_off(at);
+        for group in [pending, finals] {
+            if !self.finished {
+                for d in &group {
+                    self.count_deferred_report(d);
+                }
+            }
+            self.run_deferred_actions(group);
+        }
+    }
+
+    /// Count one matured deferred report in its statement's `assertion_stats`
+    /// entry (§16.4.2).
+    fn count_deferred_report(&mut self, d: &DeferredReport) {
+        let entry = self.assertion_stats.entry(d.stat_key).or_insert(AssertionStat {
+            kind: d.stat_kind,
+            loc: Some(d.stat_loc),
+            pass_count: 0,
+            fail_count: 0,
+        });
+        if d.passed {
+            entry.pass_count += 1;
+        } else {
+            entry.fail_count += 1;
+        }
+    }
+
+    /// The actions of matured deferred reports (see `mature_deferred_asserts`).
+    fn run_deferred_actions(&mut self, group: Vec<DeferredReport>) {
+        for d in group {
+            if self.finished {
+                // Only a report with a failure action left to run is noted:
+                // a cover that did not match has none (§16.14.3).
+                if !d.passed && (d.action.is_some() || d.default_error_scope.is_some()) {
+                    let loc = self
+                        .span_file_line_in(d.span, None)
+                        .unwrap_or_else(|| "?".to_string());
+                    eprintln!(
+                        "[xezim] note: deferred assertion at {} failed at time {}; \
+                         its action block did not run before $finish",
+                        loc, self.time
+                    );
+                }
+                continue;
+            }
+            // §20.12 PassOff/FailOff as the report matures.
+            if self.assert_ctl_on {
+                let st = self.assert_ctl_state(&d.ctl);
+                if !(if d.passed {
+                    st.pass_action(false)
+                } else {
+                    st.fail_action()
+                }) {
+                    continue;
+                }
+            }
+            let Some(action) = d.action else {
+                if let Some(scope) = d.default_error_scope {
+                    self.emit_severity_text_in("Error", ASSERT_DEFAULT_ERROR, &scope);
+                }
+                continue;
+            };
+            let saved_pid = self.current_pid;
+            self.current_pid = d.pid;
+            self.this_stack.push(d.this_handle);
+            self.class_context_stack.push(d.class_context);
+            self.exec_statement(&action);
+            self.class_context_stack.pop();
+            self.this_stack.pop();
+            self.current_pid = saved_pid;
+        }
+    }
+
+    pub(super) fn drain_observed_region(&mut self) {
+        if self.pending_observed.is_empty() {
+            return;
+        }
+        let probes = std::mem::take(&mut self.pending_observed);
+        for probe in probes {
+            // Push `this` so member references in the predicate resolve
+            // against the property's owning class instance (if any).
+            self.this_stack.push(probe.this_handle);
+            let outcome = self.eval_expr(&probe.predicate).is_true();
+            self.this_stack.pop();
+            // Fold into assertion_stats so the coverage DB reflects
+            // concurrent-property hits without a separate channel, on the
+            // site's own entry: it was keyed by a hash of a synthetic name,
+            // tagged `cover` whatever its kind, and had no location.
+            let stat = self
+                .assertion_stats
+                .entry(probe.stat_key)
+                .or_insert_with(|| AssertionStat {
+                    kind: probe.kind,
+                    loc: Some(probe.loc),
+                    pass_count: 0,
+                    fail_count: 0,
+                });
+            if outcome {
+                stat.pass_count += 1;
+            } else {
+                stat.fail_count += 1;
+            }
+        }
+    }
+
+    /// A `$monitor`/`$fmonitor` argument that must NOT drive re-printing:
+    /// `$time`, `$stime`, `$realtime` change every step (LRM §21.2.3).
+    pub(super) fn is_monitor_time_arg(e: &Expression) -> bool {
+        matches!(&e.kind, ExprKind::SystemCall { name, .. }
+        if matches!(
+            name.as_str(),
+            "$time"
+                | "$stime"
+                | "$realtime"
+                | "$__xz_time_at"
+                | "$__xz_stime_at"
+                | "$__xz_realtime_at"
+        ))
+    }
+
+    /// The design root is the synthetic multi-top wrapper (§23.3.3): its
+    /// children are the real tops, and it never appears in a printed path.
+    pub fn root_is_multi_top(&self) -> bool {
+        self.module.name == xezim_core::MULTI_TOP_WRAPPER
+    }
+
+    /// Printed hierarchical path of an instance scope in signal-key form
+    /// (`u_a.u_b`; empty = the root): `<top>.u_a.u_b`. Under the multi-top
+    /// wrapper the scope already starts with its own top.
+    pub fn hier_path(&self, scope: &str) -> String {
+        if scope.is_empty() {
+            self.module.name.clone()
+        } else if self.root_is_multi_top() {
+            scope.to_string()
+        } else {
+            format!("{}.{}", self.module.name, scope)
+        }
+    }
+
+    /// The instance scope currently executing — the same precedence `%m` uses:
+    /// a sensitivity-driven block records `m_block_scope`, a procedural process
+    /// records `current_scope`.
+    /// Strip the top module's name from a `%m`-form scope (`tb.u_w` ->
+    /// `u_w`; `tb` -> ``), giving the instance path signal keys use.
+    pub(super) fn instance_relative_scope(&self, scope: &str) -> String {
+        let top = self.module.name.as_str();
+        if scope == top {
+            return String::new();
+        }
+        match scope.strip_prefix(top) {
+            Some(rest) if rest.starts_with('.') => rest[1..].to_string(),
+            _ => scope.to_string(),
+        }
+    }
+
+    /// The module a class (or an ancestor of it) is declared inside, if any.
+    pub(super) fn class_enclosing_module(&self, handle: usize) -> Option<String> {
+        let class_name = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_ref())
+            .map(|i| i.class_name.as_str())?;
+        if let Some(hit) = self.class_enclosing_cache.borrow().get(class_name) {
+            return hit.clone();
+        }
+        let v = self.class_enclosing_module_walk(class_name);
+        self.class_enclosing_cache
+            .borrow_mut()
+            .insert(class_name.to_string(), v.clone());
+        v
+    }
+
+    /// §8/§23.9: the instance whose class an object of a class declared
+    /// inside a module (not the top) belongs to — the instance holding the
+    /// object's creation scope, or the module's only instance. None
+    /// otherwise. Callers check `any_modclass` first.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn modclass_instance(&self, handle: usize) -> Option<String> {
+        let enc = self.class_enclosing_module(handle)?;
+        if enc == self.module.name {
+            return None;
+        }
+        let paths: Vec<&str> = self
+            .module
+            .instances
+            .iter()
+            .filter(|i| i.def_name == enc)
+            .map(|i| i.path.as_str())
+            .collect();
+        if let [only] = paths[..] {
+            return Some(only.to_string());
+        }
+        let birth = self.heap.get(handle)?.as_ref()?.creation_scope.as_str();
+        let birth = self.instance_relative_scope(birth);
+        paths
+            .into_iter()
+            .filter(|p| birth == *p || birth.strip_prefix(*p).is_some_and(|r| r.starts_with('.')))
+            .max_by_key(|p| p.len())
+            .map(str::to_string)
+    }
+
+    /// §8/§23.9: the instance whose copy of class `cname` runs here, when
+    /// `cname` is declared inside a (non-top) module with several instances:
+    /// the instance a module-class method runs in, else the one holding the
+    /// executing process. Instance-qualified class keys already own their
+    /// storage and need no extra instance suffix.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn modclass_static_inst(&self, cname: &str) -> Option<String> {
+        let cached = self.modclass_insts.borrow().get(cname).cloned();
+        let insts = match cached {
+            Some(v) => v,
+            None => {
+                let top = self.module.name.as_str();
+                let paths = self.module.classes.get(cname).and_then(|cd| {
+                    let enc = cd.declaring_module.as_deref().filter(|m| *m != top)?;
+                    let paths = self
+                        .module
+                        .instances
+                        .iter()
+                        .filter(|i| i.def_name == enc)
+                        .map(|i| i.path.clone())
+                        .collect::<Vec<_>>();
+                    // §8.3 / §23.6: canonical module-class names already
+                    // include their owner. Adding it again made reads miss
+                    // the initialized cell and execute its initializer twice.
+                    if cd.name == cname
+                        && paths.iter().any(|owner| {
+                            cname
+                                .strip_prefix(owner.as_str())
+                                .is_some_and(|rest| rest.starts_with('.'))
+                        })
+                    {
+                        return None;
+                    }
+                    (paths.len() > 1).then(|| std::rc::Rc::new(paths))
+                });
+                self.modclass_insts
+                    .borrow_mut()
+                    .insert(cname.to_string(), paths.clone());
+                paths
+            }
+        }?;
+        let scope = {
+            let a = self.activation_scope.borrow();
+            match a.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => s.to_string(),
+                None => self.name_resolve_hint.borrow().clone().unwrap_or_default(),
+            }
+        };
+        let scope = self.instance_relative_scope(&scope);
+        insts
+            .iter()
+            .filter(|p| {
+                scope == **p
+                    || scope
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|r| r.starts_with('.'))
+            })
+            .max_by_key(|p| p.len())
+            .cloned()
+    }
+
+    /// `inst.name` when, in a method of a class declared inside a module,
+    /// the bare `name` is an item (unpacked struct, variable) of the instance
+    /// `inst` the method runs in — not a local or a property of `this`.
+    pub(super) fn modclass_item(&self, name: &str) -> Option<String> {
+        if self
+            .local_stack
+            .last()
+            .is_some_and(|l| l.contains_key(name))
+        {
+            return None;
+        }
+        if let Some(th) = self.this_stack.last().copied().flatten()
+            && self
+                .heap
+                .get(th)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|i| i.properties.contains_key(name))
+        {
+            return None;
+        }
+        let q = self.modclass_scoped(name)?;
+        (self.module.struct_members.contains_key(&q)
+            || self.module.var_decl_types.contains_key(&q)
+            || self.signal_name_to_id.contains_key(q.as_str())
+            || self.signals.contains_key(&q))
+        .then_some(q)
+    }
+
+    /// Is any class declared inside a module with several instances
+    /// (computed once)? Only then do statics key per instance.
+    #[inline]
+    pub(super) fn any_multi_modclass(&self) -> bool {
+        if !self.any_modclass() {
+            return false;
+        }
+        *self.multi_modclass.get_or_init(|| {
+            let top = self.module.name.as_str();
+            self.module.classes.values().any(|c| {
+                c.declaring_module.as_deref().is_some_and(|m| {
+                    m != top
+                        && self
+                            .module
+                            .instances
+                            .iter()
+                            .filter(|i| i.def_name == m)
+                            .nth(1)
+                            .is_some()
+                })
+            })
+        })
+    }
+
+    /// `C::p` / `C#sig::p` -> the instance `inst`'s own cell (`C#@inst::p`,
+    /// `C#sig@inst::p`); the head before `#` still names the class.
+    pub(super) fn per_instance_static_key(key: &str, prop: &str, inst: &str) -> String {
+        let head = key
+            .strip_suffix(prop)
+            .and_then(|h| h.strip_suffix("::"))
+            .unwrap_or(key);
+        let sep = if head.contains('#') { "@" } else { "#@" };
+        format!("{}{}{}::{}", head, sep, inst, prop)
+    }
+
+    /// `inst.name` while a method of a class declared inside a module runs
+    /// in instance `inst` (see `modclass_depth`); None otherwise.
+    pub(super) fn modclass_scoped(&self, name: &str) -> Option<String> {
+        if self.modclass_depth.get() == 0 {
+            return None;
+        }
+        let inst = self.activation_scope.borrow();
+        let inst = inst.as_deref().filter(|i| !i.is_empty())?;
+        Some(format!("{}.{}", inst, name))
+    }
+
+    /// Enter the collections instance `inst` declares into the innermost
+    /// rename frame as `name -> inst.name`, ahead of the frame's formals and
+    /// locals (they shadow them), except names the object's class declares.
+    pub(super) fn modclass_rename_frame(&mut self, handle: usize, cname: &str, inst: &str) {
+        let cached = self.modclass_colls.borrow().get(inst).cloned();
+        let names = match cached {
+            Some(n) => n,
+            None => {
+                let pre = format!("{}.", inst);
+                let m = &self.module;
+                let mut v: Vec<String> = m
+                    .arrays
+                    .keys()
+                    .chain(m.arrays_2d.keys())
+                    .chain(m.arrays_nd.keys())
+                    .chain(m.associative_arrays.keys())
+                    .chain(m.dynamic_arrays.iter())
+                    .chain(m.queue_vars.iter())
+                    .chain(m.struct_members.keys())
+                    .chain(m.instances.iter().map(|i| &i.path))
+                    .filter_map(|k| k.strip_prefix(pre.as_str()))
+                    .filter(|r| !r.contains('.') && !r.contains('['))
+                    .map(str::to_string)
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                let n = std::rc::Rc::new(v);
+                self.modclass_colls
+                    .borrow_mut()
+                    .insert(inst.to_string(), n.clone());
+                n
+            }
+        };
+        if names.is_empty() {
+            return;
+        }
+        let props = self.class_coll_member_names(cname);
+        let own = self.heap.get(handle).and_then(|o| o.as_ref());
+        let entries: Vec<(String, String)> = names
+            .iter()
+            .filter(|n| !props.contains(*n) && !own.is_some_and(|i| i.properties.contains_key(*n)))
+            .map(|n| (n.clone(), format!("{}.{}", inst, n)))
+            .collect();
+        if let Some(frame) = self.local_dyn.last_mut() {
+            frame.splice(0..0, entries);
+        }
+    }
+
+    pub(super) fn class_enclosing_module_walk(&self, class_name: &str) -> Option<String> {
+        let mut cur: Option<String> = Some(class_name.to_string());
+        let mut hops = 0;
+        while let Some(cn) = cur {
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            let cd = self.module.classes.get(&cn)?;
+            if let Some(m) = &cd.declaring_module {
+                return Some(m.clone());
+            }
+            if let Some(enc) = &cd.enclosing {
+                return Some(enc.clone());
+            }
+            cur = cd.extends.clone();
+        }
+        None
+    }
+
+    pub(super) fn active_instance_scope(&self) -> String {
+        if !self.m_block_scope.is_empty() {
+            self.m_block_scope.clone()
+        } else {
+            self.current_scope.clone()
+        }
+    }
+
+    /// §21.2.1.7 `%m`: the hierarchical name of the scope holding the running
+    /// statement — instance path, then the process's block label and the
+    /// named-block chain. A subroutine or class method names its DECLARING
+    /// scope (`pk.f`, `tb.u.mf`, `pk.C.show`), not the caller's.
+    pub(super) fn m_path(&self) -> String {
+        if self.monitor_m_active {
+            // Slot-end $monitor / $strobe re-render: the path captured when
+            // the task executed.
+            return self.monitor_m_suffix.clone();
+        }
+        let first = self.m_scope_stack.first().map(|s| s.as_str());
+        // A subroutine declared in a package or another instance: its
+        // entry carries the absolute declaring path.
+        if let Some(root) = first.and_then(|f| f.strip_prefix(M_ROOT_MARK)) {
+            let mut out = root.to_string();
+            for sc in &self.m_scope_stack[1..] {
+                out.push('.');
+                out.push_str(sc.trim_start_matches(M_SUBR_MARK));
+            }
+            return out;
+        }
+        let in_subroutine = first.is_some_and(|f| f.starts_with(M_SUBR_MARK));
+        // A class method body (its entry clears the lexical chain, so any
+        // subroutine it calls shows up as a marked entry instead).
+        if !in_subroutine {
+            if let Some(Some(cname)) = self.class_context_stack.last() {
+                let mut out = self.class_m_root(cname);
+                if let Some((method, _)) = self.static_local_syncs.last() {
+                    out.push('.');
+                    out.push_str(method.rsplit("::").next().unwrap_or(method));
+                }
+                for sc in &self.m_scope_stack {
+                    out.push('.');
+                    out.push_str(sc);
+                }
+                return out;
+            }
+        }
+        // A comb/edge block names its own instance (empty = the root); a
+        // process names the scope `run_process` installed.
+        let inst = if self.m_block_active || self.current_scope.is_empty() {
+            self.m_block_scope.as_str()
+        } else {
+            self.current_scope.as_str()
+        };
+        let mut out = self.hier_path(inst);
+        if !self.m_block_active && !in_subroutine && self.func_call_stack.is_empty() {
+            if let Some(l) = self.process_m_label.get(&self.current_pid) {
+                out.push('.');
+                out.push_str(l);
+            }
+        }
+        for sc in &self.m_scope_stack {
+            out.push('.');
+            out.push_str(sc.trim_start_matches(M_SUBR_MARK));
+        }
+        out
+    }
+}

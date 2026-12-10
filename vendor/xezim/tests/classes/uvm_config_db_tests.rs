@@ -72,7 +72,6 @@ fn run_in_process(src: &str) -> Option<String> {
         None,
         None,
         false,
-        None,
     )
     .expect("simulation failed");
 
@@ -94,20 +93,20 @@ fn skip_no_uvm(test: &str) {
 
 /// Specific instance name: a `get` whose context/inst_name matches a prior `set`
 /// succeeds; a wildcard `set(null, "*", ...)` matches any getter.
-#[test]
-fn test_config_db_inst_name() {
+pub(super) fn test_config_db_inst_name() {
     const TEST_NAME: &str = "test_config_db_inst_name";
     let src = r#"
 `include "uvm_macros.svh"
 module top;
   import uvm_pkg::*;
   initial begin
+    uvm_component comp1;
+    int val;
     #1;
     uvm_config_db#(int)::set(null, "tc", "my_int", 42);
     #1;
-    uvm_component comp1 = new("tc");
+    comp1 = new("tc", null);
     #1;
-    int val;
     if (uvm_config_db#(int)::get(comp1, "tc", "my_int", val))
       $display("GET1_OK: %0d", val);
     else
@@ -136,26 +135,34 @@ endmodule
     // "tc.tc" (cntxt full name + "." + inst_name) — a MISS. The old
     // GET1_OK expectation pinned the unresolved-DPI always-match bug that
     // the built-in uvm_re_match replaced with real POSIX-ERE semantics.
-    assert!(out.contains("GET1_FAIL"), "cross-scope get must miss: {}", out);
-    assert!(out.contains("GET3_OK: 99"), "wildcard get should hit: {}", out);
+    assert!(
+        out.contains("GET1_FAIL"),
+        "cross-scope get must miss: {}",
+        out
+    );
+    assert!(
+        out.contains("GET3_OK: 99"),
+        "wildcard get should hit: {}",
+        out
+    );
 }
 
 /// A wildcard `set(null, "*", field, v)` is visible to any getter, and the
 /// retrieved value is the one that was set.
-#[test]
-fn test_config_db_wildcard() {
+pub(super) fn test_config_db_wildcard() {
     const TEST_NAME: &str = "test_config_db_wildcard";
     let src = r#"
 `include "uvm_macros.svh"
 module top;
   import uvm_pkg::*;
   initial begin
+    uvm_component comp;
+    int val;
     #1;
     uvm_config_db#(int)::set(null, "*", "my_int", 99);
     #1;
-    uvm_component comp = new("comp");
+    comp = new("comp", null);
     #1;
-    int val;
     if (uvm_config_db#(int)::get(comp, "any_path", "my_int", val)) begin
       if (val == 99)
         $display("TEST_PASS");
@@ -173,25 +180,29 @@ endmodule
         return;
     };
     println!("{}", out);
-    assert!(out.contains("TEST_PASS"), "wildcard value should round-trip: {}", out);
+    assert!(
+        out.contains("TEST_PASS"),
+        "wildcard value should round-trip: {}",
+        out
+    );
 }
 
 /// A specific-instance set hits its getter; a wildcard set hits any getter; a
 /// field that was never set misses.
-#[test]
-fn test_config_db_hit_wildcard_and_miss() {
+pub(super) fn test_config_db_hit_wildcard_and_miss() {
     const TEST_NAME: &str = "test_config_db_hit_wildcard_and_miss";
     let src = r#"
 `include "uvm_macros.svh"
 module top;
   import uvm_pkg::*;
   initial begin
+    uvm_component comp;
+    int val;
     #1;
     uvm_config_db#(int)::set(null, "tc", "my_int", 42);
     #1;
-    uvm_component comp = new("comp");
+    comp = new("comp", null);
     #1;
-    int val;
     if (uvm_config_db#(int)::get(comp, "tc", "my_int", val))
       $display("T1_GET: %0d", val);
     else
@@ -224,7 +235,69 @@ endmodule
     // "comp.tc", which /^tc$/ from set(null, "tc", ...) does not match —
     // the reference prints T1_FAIL. The old T1_GET expectation pinned the
     // unresolved-DPI always-match bug.
-    assert!(out.contains("T1_FAIL"), "cross-scope get must miss: {}", out);
+    assert!(
+        out.contains("T1_FAIL"),
+        "cross-scope get must miss: {}",
+        out
+    );
     assert!(out.contains("T2_GET: 77"), "wildcard get: {}", out);
     assert!(out.contains("T3_OK"), "unset field should miss: {}", out);
+}
+
+/// A value set via `uvm_config_db::set` is visible to `uvm_config_db::exists`
+/// at the same scope and through a `*` wildcard; a never-set field reports
+/// missing.
+/// Regression: the static `uvm_config_db#(T)::exists` (whose name collides
+/// with the collection `exists` builtin) was routed to the associative-array
+/// query and answered 0 without ever running the class method, so every
+/// `exists` reported false even when the matching resource was present.
+pub(super) fn test_config_db_exists_after_set() {
+    const TEST_NAME: &str = "test_config_db_exists_after_set";
+    let src = r#"
+`include "uvm_macros.svh"
+module top;
+  import uvm_pkg::*;
+  initial begin
+    #1;
+    // Same scope: set scope "uut" and look it up with a matching concrete
+    // scope that the resource's stored scope must satisfy.
+    #1;
+    uvm_config_db#(int)::set(null, "uut", "spec_int", 1);
+    #1;
+    if (uvm_config_db#(int)::exists(null, "uut", "spec_int"))
+      $display("E1_OK: specific exists");
+    else
+      $display("E1_FAIL: specific exists returned 0");
+
+    // Wildcard: a set with `*` inst_name is visible to exists at a deeper,
+    // concretely-named scope.
+    #1;
+    uvm_config_db#(int)::set(null, "*", "wild_int", 2);
+    #1;
+    if (uvm_config_db#(int)::exists(null, "deep/path", "wild_int"))
+      $display("E2_OK: wildcard exists");
+    else
+      $display("E2_FAIL: wildcard exists returned 0");
+
+    // A field never set must miss even against the wildcard.
+    #1;
+    if (uvm_config_db#(int)::exists(null, "any", "never_set"))
+      $display("E3_FAIL: unset field reported present");
+    else
+      $display("E3_OK: unset field missing");
+    $finish;
+  end
+endmodule
+"#;
+    let Some(out) = run_in_process(src) else {
+        skip_no_uvm(TEST_NAME);
+        return;
+    };
+    println!("{}", out);
+    // Reference-verified (2026-08-28, UVM 2020 src): a set visible to get is
+    // also visible to exists at the same scope and through a `*` wildcard,
+    // while a never-set field reports missing.
+    assert!(out.contains("E1_OK"), "specific exists: {}", out);
+    assert!(out.contains("E2_OK"), "wildcard exists: {}", out);
+    assert!(out.contains("E3_OK"), "unset field must miss: {}", out);
 }

@@ -17,14 +17,14 @@ use std::thread::JoinHandle;
 const BUF_CAPACITY: usize = 16 * 1024;
 const FLUSH_THRESHOLD: usize = 8 * 1024;
 
-/// Lines buffered between clock reads in the line-flush path. Reading the clock
-/// is cheap (vDSO) but not free, and 1-in-64 bounds the check's cost to noise
-/// while still catching the "simulation went quiet" case within 64 lines.
-const LINE_FLUSH_CHECK_EVERY: u32 = 64;
 /// Longest a completed line may sit in the producer buffer before it is handed
 /// to the writer thread. Bounds how stale a `$display` can look on a terminal;
 /// far below human perception, and long enough that a burst of output coalesces
-/// into whole-buffer dispatches instead of one channel send per line.
+/// into whole-buffer dispatches instead of one channel send per line. Checked
+/// on every completed line (one vDSO clock read) and, through
+/// `flush_if_stale`, whenever simulation time advances — so neither a
+/// testbench that prints rarely nor the tail of a burst followed by a quiet
+/// stretch waits for exit.
 const LINE_FLUSH_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 enum Mode {
@@ -35,8 +35,6 @@ enum Mode {
         /// Emptied buffers handed back by the worker, so a dispatch does not
         /// allocate a fresh `Vec` and grow it from zero every time.
         recycle: Receiver<Vec<u8>>,
-        /// Lines written since the last clock read (see `LINE_FLUSH_CHECK_EVERY`).
-        lines_since_check: u32,
         /// When the buffer was last handed to the worker.
         last_dispatch: std::time::Instant,
         handle: Option<JoinHandle<()>>,
@@ -153,30 +151,37 @@ fn encode_sim_bytes(s: &str) -> std::borrow::Cow<'_, [u8]> {
 
 impl StdoutSink {
     pub fn inline() -> Self {
-        StdoutSink { mode: Mode::Inline(BufWriter::with_capacity(BUF_CAPACITY, io::stdout())) }
+        StdoutSink {
+            mode: Mode::Inline(BufWriter::with_capacity(BUF_CAPACITY, io::stdout())),
+        }
     }
 
     pub fn threaded() -> Self {
+        Self::threaded_with_builder(std::thread::Builder::new().name("xezim-stdout".to_string()))
+    }
+
+    fn threaded_with_builder(builder: std::thread::Builder) -> Self {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (recycle_tx, recycle) = mpsc::channel::<Vec<u8>>();
-        let handle = std::thread::Builder::new()
-            .name("xezim-stdout".to_string())
-            .spawn(move || {
-                // Do NOT hold an exclusive `stdout.lock()` on the worker —
-                // it would deadlock anything on the main thread that
-                // touches stdout (e.g. `println!` after sim.run() returns).
-                // The unlocked `Stdout` handle acquires the lock per write
-                // and releases it between calls.
-                let w = BufWriter::with_capacity(BUF_CAPACITY, io::stdout());
-                run_threaded_writer(rx, w, Some(recycle_tx));
-            })
-            .expect("spawn xezim-stdout writer thread");
+        let handle = builder.spawn(move || {
+            // Do NOT hold an exclusive `stdout.lock()` on the worker —
+            // it would deadlock anything on the main thread that
+            // touches stdout (e.g. `println!` after sim.run() returns).
+            // The unlocked `Stdout` handle acquires the lock per write
+            // and releases it between calls.
+            let w = BufWriter::with_capacity(BUF_CAPACITY, io::stdout());
+            run_threaded_writer(rx, w, Some(recycle_tx));
+        });
+        // A worker may fit under RLIMIT_AS while a second stack does not.
+        // The synchronous sink preserves output when that reservation fails.
+        let Ok(handle) = handle else {
+            return Self::inline();
+        };
         StdoutSink {
             mode: Mode::Threaded {
                 buf: Vec::with_capacity(BUF_CAPACITY),
                 tx: Some(tx),
                 recycle,
-                lines_since_check: 0,
                 last_dispatch: std::time::Instant::now(),
                 handle: Some(handle),
             },
@@ -242,26 +247,24 @@ impl StdoutSink {
             Mode::Inline(w) => {
                 let _ = w.flush();
             }
-            Mode::Threaded { buf, tx: Some(tx), recycle, lines_since_check, last_dispatch, .. } => {
+            Mode::Threaded {
+                buf,
+                tx: Some(tx),
+                recycle,
+                last_dispatch,
+                ..
+            } => {
                 if buf.is_empty() {
                     return;
                 }
                 // A full buffer goes now regardless — `write_bytes` already
                 // dispatches at the threshold, so reaching here with a full
                 // buffer means this line completed it.
-                if buf.len() < FLUSH_THRESHOLD {
-                    *lines_since_check += 1;
-                    if *lines_since_check < LINE_FLUSH_CHECK_EVERY {
-                        return;
-                    }
-                    *lines_since_check = 0;
-                    if last_dispatch.elapsed() < LINE_FLUSH_MAX_DELAY {
-                        return;
-                    }
+                if buf.len() < FLUSH_THRESHOLD && last_dispatch.elapsed() < LINE_FLUSH_MAX_DELAY {
+                    return;
                 }
                 let chunk = std::mem::replace(buf, Self::fresh_buf(recycle));
                 let _ = tx.send(Msg::Chunk(chunk));
-                *lines_since_check = 0;
                 *last_dispatch = std::time::Instant::now();
             }
             _ => {}
@@ -270,13 +273,20 @@ impl StdoutSink {
 
     fn write_bytes(&mut self, data: &[u8]) {
         match &mut self.mode {
-            Mode::Inline(w) => { let _ = w.write_all(data); }
-            Mode::Threaded { buf, tx: Some(tx), recycle, lines_since_check, last_dispatch, .. } => {
+            Mode::Inline(w) => {
+                let _ = w.write_all(data);
+            }
+            Mode::Threaded {
+                buf,
+                tx: Some(tx),
+                recycle,
+                last_dispatch,
+                ..
+            } => {
                 buf.extend_from_slice(data);
                 if buf.len() >= FLUSH_THRESHOLD {
                     let chunk = std::mem::replace(buf, Self::fresh_buf(recycle));
                     let _ = tx.send(Msg::Chunk(chunk));
-                    *lines_since_check = 0;
                     *last_dispatch = std::time::Instant::now();
                 }
             }
@@ -289,15 +299,38 @@ impl StdoutSink {
     /// time-bounded `line_flush` instead.
     pub fn flush(&mut self) {
         match &mut self.mode {
-            Mode::Inline(w) => { let _ = w.flush(); }
-            Mode::Threaded { buf, tx: Some(tx), recycle, lines_since_check, last_dispatch, .. }
-                if !buf.is_empty() => {
-                    let chunk = std::mem::replace(buf, Self::fresh_buf(recycle));
-                    let _ = tx.send(Msg::Chunk(chunk));
-                    *lines_since_check = 0;
-                    *last_dispatch = std::time::Instant::now();
-                }
+            Mode::Inline(w) => {
+                let _ = w.flush();
+            }
+            Mode::Threaded {
+                buf,
+                tx: Some(tx),
+                recycle,
+                last_dispatch,
+                ..
+            } if !buf.is_empty() => {
+                let chunk = std::mem::replace(buf, Self::fresh_buf(recycle));
+                let _ = tx.send(Msg::Chunk(chunk));
+                *last_dispatch = std::time::Instant::now();
+            }
             _ => {}
+        }
+    }
+
+    /// Hand buffered output to the writer if it has waited `LINE_FLUSH_MAX_DELAY`.
+    /// The simulator calls this when time advances: the last lines of a burst
+    /// arrive within the delay of the previous dispatch and stay buffered, and
+    /// without a later line to release them they would wait for exit. Costs a
+    /// branch while the buffer is empty.
+    #[inline]
+    pub fn flush_if_stale(&mut self) {
+        if let Mode::Threaded {
+            buf, last_dispatch, ..
+        } = &self.mode
+        {
+            if !buf.is_empty() && last_dispatch.elapsed() >= LINE_FLUSH_MAX_DELAY {
+                self.flush();
+            }
         }
     }
 
@@ -323,6 +356,17 @@ impl StdoutSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn writer_thread_reservation_failure_keeps_an_inline_sink() {
+        // A PiB stack exceeds the Linux user address range without consuming
+        // resident memory. Exercise the real spawn error, not a mock writer.
+        let sink =
+            StdoutSink::threaded_with_builder(std::thread::Builder::new().stack_size(1usize << 50));
+        assert!(matches!(sink.mode, Mode::Inline(_)));
+    }
+
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -355,11 +399,44 @@ mod tests {
 
         // Both chunks are drained in one pass, then flushed once; the final
         // flush on loop exit is the second.
-        assert_eq!(*events.lock().unwrap(), ["write", "write", "flush", "flush"]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["write", "write", "flush", "flush"]
+        );
     }
 
     /// A chunk that arrives with nothing behind it is flushed immediately, so a
     /// `$display` in an otherwise-idle simulation is visible right away.
+    fn buffered_len(sink: &StdoutSink) -> usize {
+        match &sink.mode {
+            Mode::Threaded { buf, .. } => buf.len(),
+            Mode::Inline(_) => 0,
+        }
+    }
+
+    /// Core #49: a testbench that prints rarely must see each line released
+    /// once it has waited the delay, not after 64 lines or at exit.
+    #[test]
+    fn sparse_lines_are_released_after_the_delay() {
+        let mut sink = StdoutSink::threaded();
+        sink.writeln_str("");
+        std::thread::sleep(LINE_FLUSH_MAX_DELAY * 2);
+        sink.writeln_str("");
+        assert_eq!(buffered_len(&sink), 0);
+    }
+
+    /// The tail of a burst has no later line to release it; the simulator's
+    /// time-advance call does.
+    #[test]
+    fn stale_output_is_released_by_flush_if_stale() {
+        let mut sink = StdoutSink::threaded();
+        sink.write_str(" ");
+        assert_eq!(buffered_len(&sink), 1);
+        std::thread::sleep(LINE_FLUSH_MAX_DELAY * 2);
+        sink.flush_if_stale();
+        assert_eq!(buffered_len(&sink), 0);
+    }
+
     #[test]
     fn lone_chunk_is_flushed_immediately() {
         let events = Arc::new(Mutex::new(Vec::new()));

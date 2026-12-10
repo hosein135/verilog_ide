@@ -2,7 +2,7 @@ library ieee;
 use ieee.std_logic_1164.all;
 use std.env.all;
 
--- Directed test for half_adder. yavs writes half_adder.fst when you press Run.
+-- Directed test for half_adder. xezim writes half_adder.vcd when you press Run.
 entity half_adder_tb is
 end entity half_adder_tb;
 

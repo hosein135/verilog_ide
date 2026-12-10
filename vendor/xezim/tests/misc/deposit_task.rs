@@ -1,4 +1,4 @@
-//! `$deposit(target, value)` (Verilog-XL/VCS): set the target's value
+//! `$deposit(target, value)` (non-standard, from commercial simulators): set the target's value
 //! immediately WITHOUT a persistent driver — it holds until the next driver
 //! transaction overwrites it; on an undriven net it simply sticks. Previously
 //! an unknown task: the deposit silently did nothing and the target stayed X.
@@ -49,5 +49,9 @@ endmodule
 "#);
     assert!(o.contains("V=a"), "variable deposit:\n{}", o);
     assert!(o.contains("D=1"), "deposit on driven net visible:\n{}", o);
-    assert!(o.contains("O=0"), "driver must override the deposit:\n{}", o);
+    assert!(
+        o.contains("O=0"),
+        "driver must override the deposit:\n{}",
+        o
+    );
 }

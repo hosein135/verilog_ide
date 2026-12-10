@@ -6,26 +6,107 @@
 //!
 //! For ahead-of-time native compilation, use the `xezim-b` crate.
 
+#[macro_use]
+mod stdio;
+
+/// Internal engine chatter (`[PHASE]` timings, end-of-run `[PROF]`/`[FUSE]`
+/// counters, compile-time optimisation notes) goes through this instead of
+/// `eprintln!`: it prints only when [`verbose`] is on, so a default run shows
+/// just the design's output, warnings/errors and the final result line.
+macro_rules! chatter {
+    ($($arg:tt)*) => {
+        if $crate::verbose() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn internal engine chatter on or off (see `chatter!`). The CLI enables
+/// it for `--verbose`, `--profile`, `--sim-debug`, `XEZIM_VERBOSE=1` and the
+/// profiling switches `XEZIM_PROFILE_REPORT=1` / `XEZIM_PROFILE_TIMING=1`.
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether internal engine chatter is printed.
+pub fn verbose() -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `XEZIM_RSS_TRACE=1`: print the process's resident memory (current and
+/// high-water mark, from `/proc/self/status`) at a pipeline milestone. Peak
+/// RSS is a construction-time number on large designs, so attributing it
+/// needs the curve between phases, not just the final maximum.
+pub fn rss_trace(label: &str) {
+    xezim_core::oom_trace::checkpoint(label, &[]);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("XEZIM_RSS_TRACE").is_some()) {
+        return;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |key: &str| -> u64 {
+        status
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    eprintln!(
+        "[RSS] {:<40} cur={:>6} MB  peak={:>6} MB",
+        label,
+        field("VmRSS:") / 1024,
+        field("VmHWM:") / 1024
+    );
+}
+
 pub mod benchw;
 pub mod compiler;
+pub mod dpi_sources;
 pub mod env_vars;
+pub mod hier_ref_lint;
 pub mod intra_delay;
-pub mod multikernel;
 pub mod should_fail_lint;
+pub mod type_lint;
 
 use xezim_core::elaborate;
 
 // Re-export xezim-core surface so existing `xezim::...` paths keep working.
 pub use xezim_core::{
-    adopted_lib_files, ast, diagnostics, lexer, log_eprintln, log_println, parse, parse_and_elaborate_multi,
-    preprocess_adopted_lib,
-    parse_str, preprocessor, progress_clear, progress_status, read_compiled,
-    set_compile_verbose, set_implicit_net_warn, set_library_cli, set_strict_top,
-    set_module_timescale_cli, sv_parser,
-    LibraryCli,
-    tokenize_file, write_compiled, ModuleTimescaleCli, ParseResult, SourceDefinition,
-    XEZIM_BYTECODE_MAGIC,
+    LibraryCli, ModuleTimescaleCli, ParseResult, SourceDefinition, XEZIM_BYTECODE_MAGIC,
+    adopted_lib_files, ast, diagnostics, lexer, log_eprintln, log_println, parse,
+    parse_and_elaborate_multi, parse_str, preprocess_adopted_lib, preprocessor, progress_clear,
+    progress_status, read_compiled, render_parse_diagnostics, set_compile_verbose,
+    set_implicit_net_warn, set_library_cli, set_module_timescale_cli, set_strict_top, sv_parser,
+    tokenize_file, write_compiled,
 };
+
+static PREPROCESSED_STASH: std::sync::Mutex<Option<xezim_core::PreprocessedSources>> =
+    std::sync::Mutex::new(None);
+
+/// Hand a finished preprocessing pass over the design to the next
+/// `simulate_multi` call, which reuses it when its inputs match exactly
+/// (otherwise it preprocesses afresh).
+pub fn stash_preprocessed(pre: xezim_core::PreprocessedSources) {
+    if let Ok(mut slot) = PREPROCESSED_STASH.lock() {
+        *slot = Some(pre);
+    }
+}
+
+fn take_preprocessed(
+    sources: &[String],
+    source_paths: &[String],
+    include_dirs: &[String],
+    defines: &[(String, Option<String>)],
+) -> Option<xezim_core::PreprocessedSources> {
+    PREPROCESSED_STASH
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .filter(|p| p.matches(sources, source_paths, include_dirs, defines))
+}
 
 /// Content-addressed cache for elaborated designs. The payload uses the
 /// versioned `.xezbc` format, so cache hits skip parsing and elaboration while
@@ -101,12 +182,47 @@ fn design_cache_key(
     top_module_name: Option<&str>,
     include_dirs: &[String],
     defines: &[(String, Option<String>)],
-) -> (String, Vec<String>) {
+    pre: Option<&xezim_core::PreprocessedSources>,
+) -> (
+    String,
+    Vec<String>,
+    Vec<Option<sv_parser::source_map::LineMap>>,
+) {
     let mut hash = CacheHash::new();
     hash.bytes(XEZIM_BYTECODE_MAGIC);
+    // Re-elaborate designs validated before duplicate package/typedef/interface
+    // diagnostics (§3.13, §6.18, §25.3, §26.2) were added.
+    hash.text("qualified-package-array-storage-and-pr-validation-v4");
+    // §6.20.2, §27.5: preserve resolved parameter bounds and generated types.
+    hash.text("scoped-value-parameter-types-v2");
+    // §11.2.1/§27.5: validate folded indices in package parameter generate conditions.
+    hash.text("scoped-generate-constant-selects-v1");
+    // §6.8/§7.2.1: cached initial values include the state domain of packed members.
+    hash.text("packed-struct-member-array-defaults-v1");
+    // §6.10/§26.3: cached instance port connections retain their enum label binding.
+    hash.text("port-actual-enum-labels-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
+    // VHDL lowering changes the generated driver activity logic before SV elaboration.
+    hash.text("xezim-design-cache-vhd7");
     hash.text(&config.semantic_salt);
+    hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
     hash.text(top_module_name.unwrap_or(""));
+    // An elaboration with unobserved-port elision on leaves nets out, so it
+    // must not serve a run that may observe them.
+    hash.bytes(&[xezim_core::elaborate::port_elision_requested() as u8]);
+    hash.bytes(&[xezim_core::elaborate::vpi_net_drivers() as u8]);
+    // Prepared gate entries bake in the structural delay mode.
+    hash.bytes(&[compiler::simulator::delay_mode()]);
+    // A run that downgraded driver conflicts to warnings must not serve one
+    // that reports them as errors.
+    hash.bytes(&[xezim_core::elaborate::relax_driver_conflicts() as u8]);
+    // §6.21: the accepted initializer's lifetime changes elaboration.
+    hash.bytes(&[xezim_core::elaborate::relax_implicit_static() as u8]);
+    // An opt-in parser relaxation or keyword set accepts other source.
+    for f in sv_parser::relax_flags() {
+        hash.bytes(&[f.get() as u8]);
+    }
+    hash.bytes(&[sv_parser::lexer::scanner::default_keywords_key()]);
 
     // Invalidate after a local rebuild even when the package version did not
     // change, since the executable may contain elaboration fixes.
@@ -130,11 +246,14 @@ fn design_cache_key(
         hash.text(dir);
     }
     for (name, value) in defines {
-        pp.define(name.clone(), preprocessor::MacroDef {
-            name: name.clone(),
-            params: None,
-            body: value.clone().unwrap_or_default(),
-        });
+        pp.define(
+            name.clone(),
+            preprocessor::MacroDef {
+                name: name.clone(),
+                params: None,
+                body: value.clone().unwrap_or_default(),
+            },
+        );
         hash.text(name);
         hash.text(value.as_deref().unwrap_or(""));
     }
@@ -144,18 +263,37 @@ fn design_cache_key(
     // fresh parse would — the artifact itself skips the (large) texts.
     // `begin_top_level_file` matches the parse-time preprocessor state.
     let mut preprocessed_texts: Vec<String> = Vec::with_capacity(sources.len());
-    for (idx, source) in sources.iter().enumerate() {
-        let source_path = source_paths.get(idx).map(std::path::PathBuf::from);
-        hash.text(source_paths.get(idx).map_or("", String::as_str));
-        pp.begin_top_level_file();
-        let text = pp.preprocess_file(source, source_path.as_deref());
-        hash.text(&text);
-        preprocessed_texts.push(text);
+    let mut line_maps = Vec::with_capacity(sources.len());
+    if let Some(pre) = pre {
+        // Same text a fresh pass would produce (`matches` checked the
+        // inputs); the caller keeps ownership for elaboration.
+        for (idx, text) in pre.texts.iter().enumerate() {
+            hash.text(source_paths.get(idx).map_or("", String::as_str));
+            hash.text(text);
+        }
+    } else {
+        for (idx, source) in sources.iter().enumerate() {
+            let source_path = source_paths.get(idx).map(std::path::PathBuf::from);
+            hash.text(source_paths.get(idx).map_or("", String::as_str));
+            pp.begin_top_level_file();
+            let text = pp.preprocess_file(source, source_path.as_deref());
+            hash.text(&text);
+            preprocessed_texts.push(text);
+            line_maps.push(pp.take_line_map());
+        }
     }
 
     let mut dependencies = config.dependency_files.clone();
     dependencies.sort();
     dependencies.dedup();
+    if dependencies.is_empty() {
+        return (hash.finish(), preprocessed_texts, line_maps);
+    }
+    // A library can use macros that emitted no text in the primary files,
+    // including macros from a primary header and function-like definitions.
+    let inherited = pre
+        .map(|source| std::borrow::Cow::Borrowed(&source.macro_defines))
+        .unwrap_or_else(|| std::borrow::Cow::Owned(pp.snapshot_defines()));
     for path in dependencies {
         hash.text(&path.to_string_lossy());
         match std::fs::read(&path) {
@@ -165,30 +303,26 @@ fn design_cache_key(
                 for dir in include_dirs {
                     dep_pp.add_include_dir(std::path::PathBuf::from(dir));
                 }
-                for (name, value) in defines {
-                    dep_pp.define(name.clone(), preprocessor::MacroDef {
-                        name: name.clone(),
-                        params: None,
-                        body: value.clone().unwrap_or_default(),
-                    });
+                for (name, definition) in inherited.iter() {
+                    dep_pp.define(name.clone(), definition.clone());
                 }
                 hash.text(&dep_pp.preprocess_file(&source, Some(&path)));
             }
             Err(err) => hash.text(&format!("<unreadable:{:?}>", err.kind())),
         }
     }
-    (hash.finish(), preprocessed_texts)
+    (hash.finish(), preprocessed_texts, line_maps)
 }
 
 fn read_design_cache(config: &DesignCacheConfig, key: &str) -> Option<elaborate::ElaboratedModule> {
     let path = config.directory.join(format!("{}.xezbc", key));
     if !path.is_file() {
-        eprintln!("[CACHE] miss {}", key);
+        chatter!("[CACHE] miss {}", key);
         return None;
     }
     match read_compiled(path.to_string_lossy().as_ref()) {
         Ok(Some(elab)) => {
-            eprintln!("[CACHE] hit {} ({})", key, path.display());
+            chatter!("[CACHE] hit {} ({})", key, path.display());
             Some(elab)
         }
         Ok(None) => {
@@ -197,7 +331,11 @@ fn read_design_cache(config: &DesignCacheConfig, key: &str) -> Option<elaborate:
             None
         }
         Err(err) => {
-            eprintln!("[CACHE] cannot load {}: {}; rebuilding", path.display(), err);
+            eprintln!(
+                "[CACHE] cannot load {}: {}; rebuilding",
+                path.display(),
+                err
+            );
             let _ = std::fs::remove_file(path);
             None
         }
@@ -206,12 +344,17 @@ fn read_design_cache(config: &DesignCacheConfig, key: &str) -> Option<elaborate:
 
 fn write_design_cache(config: &DesignCacheConfig, key: &str, elab: &elaborate::ElaboratedModule) {
     if let Err(err) = std::fs::create_dir_all(&config.directory) {
-        eprintln!("[CACHE] cannot create {}: {}; continuing without cache",
-                  config.directory.display(), err);
+        eprintln!(
+            "[CACHE] cannot create {}: {}; continuing without cache",
+            config.directory.display(),
+            err
+        );
         return;
     }
     let final_path = config.directory.join(format!("{}.xezbc", key));
-    let temp_path = config.directory.join(format!(".{}.{}.tmp", key, std::process::id()));
+    let temp_path = config
+        .directory
+        .join(format!(".{}.{}.tmp", key, std::process::id()));
     if let Err(err) = write_compiled(elab, temp_path.to_string_lossy().as_ref()) {
         eprintln!("[CACHE] cannot write {}: {}", temp_path.display(), err);
         let _ = std::fs::remove_file(temp_path);
@@ -225,7 +368,7 @@ fn write_design_cache(config: &DesignCacheConfig, key: &str, elab: &elaborate::E
         let _ = std::fs::remove_file(temp_path);
         return;
     }
-    eprintln!("[CACHE] stored {} ({})", key, final_path.display());
+    chatter!("[CACHE] stored {} ({})", key, final_path.display());
 }
 
 #[cfg(test)]
@@ -240,6 +383,7 @@ mod design_cache_tests {
             top,
             &["include".to_string()],
             &[("FEATURE".to_string(), Some("1".to_string()))],
+            None,
         )
         .0
     }
@@ -251,23 +395,34 @@ mod design_cache_tests {
             semantic_salt: "sv2023=true;strict=true".to_string(),
             dependency_files: Vec::new(),
         };
-        assert_eq!(key(&base, "module top; endmodule", Some("top")),
-                   key(&base, "module top; endmodule", Some("top")));
-        assert_ne!(key(&base, "module top; endmodule", Some("top")),
-                   key(&base, "module top; wire x; endmodule", Some("top")));
-        assert_ne!(key(&base, "module top; endmodule", Some("top")),
-                   key(&base, "module top; endmodule", Some("other")));
+        assert_eq!(
+            key(&base, "module top; endmodule", Some("top")),
+            key(&base, "module top; endmodule", Some("top"))
+        );
+        assert_ne!(
+            key(&base, "module top; endmodule", Some("top")),
+            key(&base, "module top; wire x; endmodule", Some("top"))
+        );
+        assert_ne!(
+            key(&base, "module top; endmodule", Some("top")),
+            key(&base, "module top; endmodule", Some("other"))
+        );
 
         let mut different_mode = base.clone();
         different_mode.semantic_salt = "sv2023=false;strict=true".to_string();
-        assert_ne!(key(&base, "module top; endmodule", Some("top")),
-                   key(&different_mode, "module top; endmodule", Some("top")));
+        assert_ne!(
+            key(&base, "module top; endmodule", Some("top")),
+            key(&different_mode, "module top; endmodule", Some("top"))
+        );
     }
 
     #[test]
     fn design_cache_key_tracks_library_contents() {
-        let unique = format!("xezim-cache-key-{}-{:?}.sv", std::process::id(),
-                             std::thread::current().id());
+        let unique = format!(
+            "xezim-cache-key-{}-{:?}.sv",
+            std::process::id(),
+            std::thread::current().id()
+        );
         let path = std::env::temp_dir().join(unique);
         std::fs::write(&path, "module cell; endmodule\n").unwrap();
         let config = DesignCacheConfig {
@@ -283,9 +438,42 @@ mod design_cache_tests {
     }
 
     #[test]
+    fn design_cache_key_tracks_primary_macros_used_only_in_libraries() {
+        let dir = std::env::temp_dir().join(format!("xezim-library-header-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("settings.svh");
+        let lib = dir.join("leaf.sv");
+        std::fs::write(&lib, "module leaf; localparam N = `SIZE(1); endmodule\n").unwrap();
+        let sources = vec!["`include \"settings.svh\"\nmodule top; leaf u(); endmodule".to_string()];
+        let paths = vec![dir.join("top.sv").display().to_string()];
+        let config = DesignCacheConfig {
+            directory: dir.clone(),
+            semantic_salt: String::new(),
+            dependency_files: vec![lib],
+        };
+        let keys = || {
+            let pre = xezim_core::preprocess_design(&sources, &paths, &[], &[]);
+            [None, Some(&pre)].map(|prepared| {
+                design_cache_key(&config, &sources, &paths, Some("top"), &[], &[], prepared).0
+            })
+        };
+        std::fs::write(&header, "`define SIZE(x) ((x) + 4)\n").unwrap();
+        let before = keys();
+        std::fs::write(&header, "`define SIZE(x) ((x) + 8)\n").unwrap();
+        let after = keys();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(before[0], before[1]);
+        assert_eq!(after[0], after[1]);
+        assert_ne!(before[0], after[0]);
+    }
+
+    #[test]
     fn design_cache_key_tracks_included_contents() {
-        let unique = format!("xezim-cache-include-{}-{:?}", std::process::id(),
-                             std::thread::current().id());
+        let unique = format!(
+            "xezim-cache-include-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&dir).unwrap();
         let header = dir.join("defs.svh");
@@ -299,16 +487,26 @@ mod design_cache_tests {
         let source_path = dir.join("design.sv").to_string_lossy().into_owned();
         let include_dir = dir.to_string_lossy().into_owned();
         let before = design_cache_key(
-            &config, &[source.to_string()], &[source_path.clone()], Some("top"),
-            &[include_dir.clone()], &[],
+            &config,
+            &[source.to_string()],
+            &[source_path.clone()],
+            Some("top"),
+            &[include_dir.clone()],
+            &[],
+            None,
         );
         std::fs::write(&header, "`define WIDTH 16\n").unwrap();
         let after = design_cache_key(
-            &config, &[source.to_string()], &[source_path], Some("top"),
-            &[include_dir], &[],
+            &config,
+            &[source.to_string()],
+            &[source_path],
+            Some("top"),
+            &[include_dir],
+            &[],
+            None,
         );
         let _ = std::fs::remove_dir_all(dir);
-        assert_ne!(before, after);
+        assert_ne!((before.0, before.1), (after.0, after.1));
     }
 }
 
@@ -357,33 +555,19 @@ const ELAB_CONST_SYSFUNCS: &[&str] = &[
 /// Does the expression contain a system call that elaboration-time const-eval
 /// cannot actually evaluate (i.e. one that needs simulation-time state)?
 fn contains_simtime_syscall(e: &ast::expr::Expression) -> bool {
-    use ast::expr::ExprKind;
-    match &e.kind {
-        ExprKind::SystemCall { name, args } => {
-            !ELAB_CONST_SYSFUNCS.contains(&name.as_str())
-                || args.iter().any(contains_simtime_syscall)
+    let mut found = false;
+    type_lint::visit_expr(e, &mut |e| {
+        if let ast::expr::ExprKind::SystemCall { name, .. } = &e.kind
+            && !ELAB_CONST_SYSFUNCS.contains(&name.as_str())
+            && !matches!(
+                name.as_str(),
+                "$__xz_named_cast" | "$__xz_type_cast" | "$__xz_size_cast"
+            )
+        {
+            found = true;
         }
-        ExprKind::Unary { operand, .. } => contains_simtime_syscall(operand),
-        ExprKind::Binary { left, right, .. } => {
-            contains_simtime_syscall(left) || contains_simtime_syscall(right)
-        }
-        ExprKind::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            contains_simtime_syscall(condition)
-                || contains_simtime_syscall(then_expr)
-                || contains_simtime_syscall(else_expr)
-        }
-        ExprKind::Concatenation(parts) => parts.iter().any(contains_simtime_syscall),
-        ExprKind::Paren(inner) => contains_simtime_syscall(inner),
-        ExprKind::MemberAccess { expr, .. } => contains_simtime_syscall(expr),
-        ExprKind::Index { expr, index } => {
-            contains_simtime_syscall(expr) || contains_simtime_syscall(index)
-        }
-        _ => false,
-    }
+    });
+    found
 }
 
 /// Mirror of xezim-core's `is_const_expr` classification (elaborate.rs,
@@ -407,7 +591,11 @@ fn elab_classifies_const(
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
         ExprKind::Ident(hier) => {
             let last = hier.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
-            let base = hier.path.first().map(|s| s.name.name.as_str()).unwrap_or("");
+            let base = hier
+                .path
+                .first()
+                .map(|s| s.name.name.as_str())
+                .unwrap_or("");
             has_param(last) || (hier.path.len() > 1 && has_param(base))
         }
         ExprKind::Unary { operand, .. } => elab_classifies_const(operand, elab, scope),
@@ -453,85 +641,184 @@ fn make_bare_ident(name: &str, span: ast::Span) -> ast::expr::Expression {
                 selects: Vec::new(),
             }],
             span,
-            cached_signal_id: std::cell::Cell::new(None),
-            cached_resolved_name: std::cell::OnceCell::new(),
+            cached_signal_id: crate::ast::cache::SignalCache::new(None),
+            cached_resolved_name: crate::ast::cache::NameCache::new(),
+            bound: crate::ast::binding::Bound::UNSET,
         }),
         span,
     )
 }
 
-fn walk_module_static_inits(
-    items: &[ast::decl::ModuleItem],
-    defs: &xezim_core::hasher::HashMap<String, SourceDefinition>,
-    elab: &elaborate::ElaboratedModule,
-    scope: &str,
+/// Bare (single-segment, unselected) identifiers an expression READS.
+/// Hierarchical references (`u.x`, `pkg.y`) are deliberately not collected:
+/// they name another scope, and a declaration pulled in because of one would
+/// have its initializer run a second time for no benefit.
+fn collect_bare_reads(e: &ast::expr::Expression, out: &mut Vec<String>) {
+    type_lint::visit_expr(e, &mut |e| {
+        if let ast::expr::ExprKind::Ident(h) = &e.kind
+            && h.root.is_none()
+            && h.path.len() == 1
+        {
+            out.push(h.path[0].name.name.clone());
+        }
+    });
+}
+
+/// This scope's declarators that could be re-issued, in declaration order,
+/// skipping unpacked-array declarators (elaboration's assignment-pattern path
+/// makes those always procedural).  A `generate` region shares the enclosing
+/// scope, so its declarations are collected too.
+fn collect_static_init_candidates<'a>(
+    items: &'a [ast::decl::ModuleItem],
+    out: &mut Vec<(&'a ast::stmt::VarDeclarator, &'a ast::expr::Expression)>,
     depth: u32,
-    out: &mut Vec<elaborate::InitialBlock>,
 ) {
     use ast::decl::ModuleItem;
-    use ast::stmt::{Statement, StatementKind};
     if depth > 64 {
-        return; // defensive recursion cap
+        return;
     }
     for item in items {
-        match item {
-            ModuleItem::DataDeclaration(dd) => {
-                for d in &dd.declarators {
-                    // Unpacked-array declarators take elaboration's
-                    // assignment-pattern path (always procedural) — skip.
-                    if !d.dimensions.is_empty() {
-                        continue;
-                    }
-                    let Some(init) = &d.init else { continue };
-                    if contains_simtime_syscall(init) && elab_classifies_const(init, elab, scope)
-                    {
-                        out.push(elaborate::InitialBlock {
-                            stmt: Statement::new(
-                                StatementKind::BlockingAssign {
-                                    lvalue: make_bare_ident(&d.name.name, d.name.span),
-                                    rvalue: init.clone(),
-                                },
-                                d.name.span,
-                            ),
-                            scope: scope.to_string(),
-                        });
-                    }
+        if let ModuleItem::DataDeclaration(dd) = item {
+            for d in &dd.declarators {
+                if !d.dimensions.is_empty() {
+                    continue;
+                }
+                if let Some(init) = &d.init {
+                    out.push((d, init));
                 }
             }
-            // Unconditional `generate ... endgenerate` region — same scope.
-            ModuleItem::GenerateRegion(gr) => {
-                walk_module_static_inits(&gr.items, defs, elab, scope, depth + 1, out);
-            }
-            ModuleItem::ModuleInstantiation(mi) => {
-                if let Some(SourceDefinition::Module(child)) = defs.get(&mi.module_name.name) {
-                    for inst in &mi.instances {
-                        // Instance arrays get per-element scopes ("u[i]") —
-                        // out of scope here; leave elaboration behavior.
-                        if !inst.dimensions.is_empty() {
-                            continue;
-                        }
-                        let child_scope = if scope.is_empty() {
-                            inst.name.name.clone()
-                        } else {
-                            format!("{}.{}", scope, inst.name.name)
-                        };
-                        walk_module_static_inits(
-                            &child.items,
-                            defs,
-                            elab,
-                            &child_scope,
-                            depth + 1,
-                            out,
-                        );
-                    }
-                }
-            }
-            _ => {}
+        } else if let ModuleItem::GenerateRegion(gr) = item {
+            collect_static_init_candidates(&gr.items, out, depth + 1);
         }
     }
 }
 
-/// Re-issue module-scope static variable initializers that call
+fn walk_module_static_inits(
+    items: &[ast::decl::ModuleItem],
+    elab: &elaborate::ElaboratedModule,
+    scope: &str,
+    depth: u32,
+    out: &mut Vec<elaborate::InitialBlock>,
+    replaced: &mut xezim_core::hasher::HashSet<String>,
+) {
+    use ast::stmt::{Statement, StatementKind};
+    if depth > 64 {
+        return; // defensive recursion cap
+    }
+    // Gather the whole scope first (a `generate` region is the same scope):
+    // deciding what to re-issue is a property of the scope, not of one item.
+    let mut cand: Vec<(&ast::stmt::VarDeclarator, &ast::expr::Expression)> = Vec::new();
+    collect_static_init_candidates(items, &mut cand, depth);
+    if cand.is_empty() {
+        return;
+    }
+    // Seed: the initializer itself calls a simulation-time system function that
+    // elaboration folded to 0/"".
+    let is_seed = |init: &ast::expr::Expression| -> bool { contains_simtime_syscall(init) };
+    // §6.21 companion: a declaration that merely READS a re-issued declaration
+    // was folded while that name still held its placeholder, so it must be
+    // re-issued too — after it.  Take the readers to a fixpoint (`t2` reads
+    // `t1`, `t3` reads `t2`). Existing runtime assignments are removed when
+    // these replacements are installed, so calls still execute exactly once.
+    let mut reissue: Vec<String> = cand
+        .iter()
+        .filter(|(_, init)| is_seed(init))
+        .map(|(d, _)| d.name.name.clone())
+        .collect();
+    if reissue.is_empty() {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for (d, init) in &cand {
+            if reissue.iter().any(|r| r == &d.name.name) {
+                continue;
+            }
+            let mut reads = Vec::new();
+            collect_bare_reads(init, &mut reads);
+            if reads.iter().any(|n| reissue.iter().any(|r| r == n)) {
+                reissue.push(d.name.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (d, init) in &cand {
+        if !elab_classifies_const(init, elab, scope) && !reissue.iter().any(|r| r == &d.name.name) {
+            reissue.push(d.name.name.clone());
+        }
+    }
+    // §23.8: an instance's initializer calls its own subroutine. A bare
+    // callee can otherwise hit another instance's unqualified function alias.
+    fn scope_calls(
+        items: &[ast::decl::ModuleItem],
+        scope: &str,
+        depth: u32,
+        bindings: &mut xezim_core::hasher::HashMap<String, ast::expr::Expression>,
+    ) {
+        use ast::decl::ModuleItem;
+        if depth > 64 {
+            return;
+        }
+        for item in items {
+            let name = match item {
+                ModuleItem::FunctionDeclaration(f)
+                    if f.name.scopes.is_empty() && f.name.name.name != "new" =>
+                {
+                    Some(&f.name.name)
+                }
+                ModuleItem::TaskDeclaration(t) if t.name.scopes.is_empty() => Some(&t.name.name),
+                ModuleItem::GenerateRegion(g) => {
+                    scope_calls(&g.items, scope, depth + 1, bindings);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                bindings.insert(
+                    name.name.clone(),
+                    make_bare_ident(&format!("{scope}.{}", name.name), name.span),
+                );
+            }
+        }
+    }
+    let mut bindings = xezim_core::hasher::HashMap::default();
+    if !scope.is_empty() {
+        scope_calls(items, scope, 0, &mut bindings);
+    }
+    let locals = std::collections::HashSet::new();
+    let interfaces = xezim_core::hasher::HashMap::default();
+    // Emit in DECLARATION order, so every re-issued reader follows the names it
+    // reads (the blocks run in this order at time 0).
+    for (d, init) in &cand {
+        if !is_seed(init) && !reissue.iter().any(|r| r == &d.name.name) {
+            continue;
+        }
+        replaced.insert(if scope.is_empty() {
+            d.name.name.clone()
+        } else {
+            format!("{scope}.{}", d.name.name)
+        });
+        out.push(elaborate::InitialBlock {
+            stmt: Statement::new(
+                StatementKind::BlockingAssign {
+                    lvalue: make_bare_ident(&d.name.name, d.name.span),
+                    rvalue: if bindings.is_empty() {
+                        (*init).clone()
+                    } else {
+                        elaborate::rewrite_expr(init, "", &bindings, &locals, &interfaces)
+                    },
+                },
+                d.name.span,
+            ),
+            scope: scope.to_string(),
+        });
+    }
+}
+
+/// Re-issue module/interface-scope static variable initializers that call
 /// simulation-time system functions (which elaboration const-folded to
 /// 0/"") as time-0 `static_init_blocks` assignments — IEEE 1800-2017 §6.21.
 pub fn defer_static_syscall_inits(
@@ -539,10 +826,205 @@ pub fn defer_static_syscall_inits(
     elab: &mut elaborate::ElaboratedModule,
 ) {
     let mut out: Vec<elaborate::InitialBlock> = Vec::new();
-    if let Some(SourceDefinition::Module(top)) = defs.get(&elab.name) {
-        walk_module_static_inits(&top.items, defs, elab, "", 0, &mut out);
+    let mut replaced = xezim_core::hasher::HashSet::default();
+    // The top module/interface/program is not listed in `elab.instances`
+    // (instance paths are relative to it), so walk it separately at "".
+    if let Some(top) = defs.get(&elab.name) {
+        let top_items = match top {
+            SourceDefinition::Module(m) => Some(&m.items),
+            SourceDefinition::Interface(i) => Some(&i.items),
+            SourceDefinition::Program(p) => Some(&p.items),
+            _ => None,
+        };
+        if let Some(items) = top_items {
+            walk_module_static_inits(items, elab, "", 0, &mut out, &mut replaced);
+        }
     }
-    elab.static_init_blocks.extend(out);
+    // §6.21 / §23.11 / §24 / §26.5: walk every ELABORATED instance rather than
+    // the AST instantiation tree. `ElabInstance::path` is exactly the scope
+    // `%m` needs, so this reaches what an AST walk cannot:
+    //   * instances inside `generate for` / `generate if` bodies (`g[0].u`) —
+    //     the AST has no trip count or taken branch without redoing
+    //     elaboration, and inactive branches must NOT be emitted;
+    //   * instance-array elements (`u[0]`, `u[1]`), which the AST walk skipped
+    //     whenever `inst.dimensions` was nonempty;
+    //   * `bind`-inserted instances (§23.11) and everything below them — a bind
+    //     is not an AST item in its host, so an AST walk never sees them;
+    //   * `program` instances (§24), which are not `SourceDefinition::Module`.
+    for inst in &elab.instances {
+        let items = match defs.get(&inst.def_name) {
+            Some(SourceDefinition::Module(m)) => &m.items,
+            Some(SourceDefinition::Interface(i)) => &i.items,
+            Some(SourceDefinition::Program(p)) => &p.items,
+            _ => continue,
+        };
+        walk_module_static_inits(items, elab, &inst.path, 0, &mut out, &mut replaced);
+    }
+    // Package-scope variables too (`string n = $sformatf("%m.notifier")` in
+    // UVM's polling package). The assignment runs inside a block named with
+    // the package as its absolute `%m` root, so `%m` reads `pkg`.
+    let mut pkgs: Vec<&std::rc::Rc<ast::module::PackageDeclaration>> = defs
+        .values()
+        .filter_map(|d| match d {
+            SourceDefinition::Package(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    pkgs.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+    // Match the runtime's package storage: unique exports use the bare
+    // cell; only contested names get a separate qualified signal (§26.3).
+    let mut owners: xezim_core::hasher::HashMap<&str, usize> = Default::default();
+    for name in elab.pkg_var_decls.keys() {
+        if let Some((_, leaf)) = name.split_once("::") {
+            *owners.entry(leaf).or_default() += 1;
+        }
+    }
+    let contested: xezim_core::hasher::HashSet<&str> = owners
+        .into_iter()
+        .filter(|(name, count)| {
+            *count >= 2
+                || elab.wildcard_shadowed.contains(*name)
+                || elab.foreign_displaced.contains(*name)
+        })
+        .map(|(name, _)| name)
+        .collect();
+    let mut package_out = Vec::new();
+    for p in pkgs {
+        let items: Vec<_> = p
+            .items
+            .iter()
+            .filter_map(|i| {
+                if let ast::decl::PackageItem::Data(d) = i {
+                    Some(ast::decl::ModuleItem::DataDeclaration(d.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        let mut names = xezim_core::hasher::HashSet::default();
+        walk_module_static_inits(&items, elab, "", 0, &mut blocks, &mut names);
+        for name in names {
+            replaced.insert(format!("{}::{name}", p.name.name));
+        }
+        let mut bindings = xezim_core::hasher::HashMap::default();
+        let qualify = |name: &ast::Identifier| {
+            ast::expr::Expression::new(
+                ast::expr::ExprKind::MemberAccess {
+                    expr: Box::new(make_bare_ident(&p.name.name, name.span)),
+                    member: name.clone(),
+                },
+                name.span,
+            )
+        };
+        for item in &p.items {
+            match item {
+                ast::decl::PackageItem::Data(d) => {
+                    for decl in &d.declarators {
+                        let storage = if contested.contains(decl.name.name.as_str()) {
+                            format!("{}::{}", p.name.name, decl.name.name)
+                        } else {
+                            decl.name.name.clone()
+                        };
+                        bindings.insert(
+                            decl.name.name.clone(),
+                            make_bare_ident(&storage, decl.name.span),
+                        );
+                    }
+                }
+                ast::decl::PackageItem::Function(f)
+                    if f.name.scopes.is_empty() && f.name.name.name != "new" =>
+                {
+                    bindings.insert(f.name.name.name.clone(), qualify(&f.name.name));
+                }
+                ast::decl::PackageItem::Task(t) if t.name.scopes.is_empty() => {
+                    bindings.insert(t.name.name.name.clone(), qualify(&t.name.name));
+                }
+                _ => {}
+            }
+        }
+        for mut block in blocks {
+            use ast::stmt::{Statement, StatementKind};
+            if let StatementKind::BlockingAssign { lvalue, rvalue } = &mut block.stmt.kind {
+                let locals = std::collections::HashSet::new();
+                let interfaces = xezim_core::hasher::HashMap::default();
+                *lvalue = elaborate::rewrite_expr(lvalue, "", &bindings, &locals, &interfaces);
+                *rvalue = elaborate::rewrite_expr(rvalue, "", &bindings, &locals, &interfaces);
+            }
+            let span = block.stmt.span;
+            let scoped = Statement::new(
+                StatementKind::SeqBlock {
+                    name: Some(ast::Identifier {
+                        name: format!("{}{}", compiler::simulator::M_ROOT_MARK, p.name.name),
+                        span,
+                    }),
+                    stmts: vec![block.stmt].into(),
+                },
+                span,
+            );
+            // Static scheduling unwraps the outer block; retain the named one.
+            block.stmt = Statement::new(
+                StatementKind::SeqBlock {
+                    name: None,
+                    stmts: vec![scoped].into(),
+                },
+                span,
+            );
+            package_out.push(block);
+        }
+    }
+    package_out.append(&mut out);
+    out = package_out;
+    // §6.21: replace an already scheduled initializer, rather than running
+    // it again. Preserve unrelated statements in shared initialization blocks.
+    fn remove_replaced(
+        stmt: &mut ast::stmt::Statement,
+        scope: &str,
+        replaced: &xezim_core::hasher::HashSet<String>,
+    ) -> bool {
+        use ast::{expr::ExprKind, stmt::StatementKind};
+        match &mut stmt.kind {
+            StatementKind::BlockingAssign { lvalue, .. } => {
+                if let ExprKind::Ident(h) = &lvalue.kind {
+                    let name = h
+                        .path
+                        .iter()
+                        .map(|s| s.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    return !replaced.contains(&name)
+                        && (scope.is_empty() || !replaced.contains(&format!("{scope}.{name}")));
+                }
+                true
+            }
+            StatementKind::SeqBlock { stmts, .. } => {
+                stmts.retain_mut(|s| remove_replaced(s, scope, replaced));
+                !stmts.is_empty()
+            }
+            _ => true,
+        }
+    }
+    // Package initializer indices refer to the old list. Retain their owner
+    // identity while pruning/reordering; a module homonym is a different target.
+    let package_inits: xezim_core::hasher::HashMap<usize, String> =
+        elab.pkg_var_init_blocks.drain(..).collect();
+    for (idx, mut block) in std::mem::take(&mut elab.static_init_blocks)
+        .into_iter()
+        .enumerate()
+    {
+        let keep = if let Some(owner) = package_inits.get(&idx) {
+            !replaced.contains(owner)
+        } else {
+            remove_replaced(&mut block.stmt, &block.scope, &replaced)
+        };
+        if keep {
+            if let Some(owner) = package_inits.get(&idx) {
+                elab.pkg_var_init_blocks.push((out.len(), owner.clone()));
+            }
+            out.push(block);
+        }
+    }
+    elab.static_init_blocks = out;
 }
 
 /// IEEE 1800-2017 §18.5.1 — re-install out-of-class constraint bodies
@@ -601,6 +1083,7 @@ fn reinstall_ooc_constraint_bodies(
         let tokens = lexer::Lexer::new(&pre).tokenize();
         let mut parser = sv_parser::parse::Parser::new(tokens);
         let src_ast = parser.parse_source_text();
+        drop(parser);
         for d in &src_ast.descriptions {
             let ast::Description::OutOfClassConstraint {
                 class_name,
@@ -617,14 +1100,81 @@ fn reinstall_ooc_constraint_bodies(
             {
                 continue;
             }
-            if let Some(cd) = elab.classes.get_mut(class_name).map(std::sync::Arc::make_mut) {
+            if let Some(cd) = elab
+                .classes
+                .get_mut(class_name)
+                .map(std::sync::Arc::make_mut)
+            {
                 if let Some(con) = cd.constraints.get_mut(constraint_name) {
+                    // The prototype may be shared with other copies of the
+                    // class; the body belongs to this one.
+                    let con = std::sync::Arc::make_mut(con);
                     con.items = items.clone();
                     con.has_body = true;
                 }
             }
         }
     }
+}
+
+/// The encoded size of a value in the artifact format, for the memory
+/// diagnostics: counted through a sink, never buffered.
+pub(crate) fn serialized_len<T: serde::Serialize>(v: &T) -> usize {
+    bincode::serde::encode_into_std_write(v, &mut std::io::sink(), xezim_core::xez_bincode_config())
+        .unwrap_or(0)
+}
+
+/// `XEZIM_MEM_CENSUS`: the elaborated design as elaboration hands it over —
+/// serialized size per field (a stand-in for heap size that ranks them) and
+/// the sizes of the AST node types that make up most of it.
+fn elab_census(elab: &elaborate::ElaboratedModule) {
+    fn ser<T: serde::Serialize>(v: &T) -> usize {
+        serialized_len(v)
+    }
+    let mut rows: Vec<(&str, usize)> = vec![
+        ("signals", ser(&elab.signals)),
+        ("always_blocks", ser(&elab.always_blocks)),
+        ("initial_blocks", ser(&elab.initial_blocks)),
+        ("continuous_assigns", ser(&elab.continuous_assigns)),
+        ("functions", ser(&elab.functions)),
+        ("tasks", ser(&elab.tasks)),
+        ("classes", ser(&elab.classes)),
+        ("var_decl_types", ser(&elab.var_decl_types)),
+        ("parameters", ser(&elab.parameters)),
+        ("instances", ser(&elab.instances)),
+        ("nets", ser(&elab.nets)),
+        ("port_aliases", ser(&elab.port_aliases)),
+        ("decl_sites", ser(&elab.decl_sites)),
+        ("source_texts", ser(&elab.source_texts)),
+        ("arrays", ser(&elab.arrays)),
+        ("two_state_signals", ser(&elab.two_state_signals)),
+    ];
+    rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+    eprintln!(
+        "[MEM-CENSUS] === elaborated design (serialized MB) — {} signals, {} always, {} pending always, {} pending initial, {} pending CA ===",
+        elab.signals.len(),
+        elab.always_blocks.len(),
+        elab.pending_always.len(),
+        elab.pending_initial.len(),
+        elab.pending_cont_assign.len()
+    );
+    for (name, b) in rows.iter().take(12) {
+        eprintln!("[MEM-CENSUS] {:>9.1} MB  {}", *b as f64 / 1048576.0, name);
+    }
+    use std::mem::size_of;
+    eprintln!(
+        "[MEM-CENSUS] node sizes: Expression={} ExprKind={} HierarchicalIdentifier={} HierPathSegment={} Identifier={} Statement={} StatementKind={} Span={} Signal={} Value={}",
+        size_of::<ast::expr::Expression>(),
+        size_of::<ast::expr::ExprKind>(),
+        size_of::<ast::expr::HierarchicalIdentifier>(),
+        size_of::<ast::expr::HierPathSegment>(),
+        size_of::<ast::Identifier>(),
+        size_of::<ast::stmt::Statement>(),
+        size_of::<ast::stmt::StatementKind>(),
+        size_of::<ast::Span>(),
+        size_of::<elaborate::Signal>(),
+        size_of::<xezim_core::Value>(),
+    );
 }
 
 /// Simulate a single source string.
@@ -675,17 +1225,27 @@ pub fn simulate(source: &str, max_time: u64) -> Result<compiler::Simulator, Stri
         None,
         None,
         false,
-        None,
     )
 }
+
+/// Name of the large-stack worker thread the `xezim` binary runs on. A
+/// `simulate_multi` call made on it runs there instead of on a second worker.
+pub const CLI_WORKER_THREAD: &str = "xezim-main";
+
+/// The CLI exhausted its worker stack choices and must stay on the current
+/// thread. This process-local choice must not alter children's environment.
+#[doc(hidden)]
+pub static CLI_CURRENT_THREAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Public entry point: runs the whole compile+simulate on a worker thread
 /// with a LARGE stack. The parser, elaborator, and statement interpreter are
 /// all deeply recursive; an embedder's thread (a 2 MiB `cargo test` thread,
 /// a debug build's frames) otherwise overflows on real designs — CI's debug
-/// UVM suites aborted with "fatal runtime error: stack overflow". Same
-/// policy as the binary's `main()`: XEZIM_STACK_MB overrides (0 = run on
-/// the caller's thread); the memory is virtual, committed only as used.
+/// UVM suites aborted with "fatal runtime error: stack overflow".
+/// XEZIM_STACK_MB overrides (0 = run on the caller's thread); the memory is
+/// virtual, committed only as used. Unlike the binary's `main()`, this does
+/// not retry smaller stacks when the worker cannot be spawned.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate_multi(
     sources: &[String],
@@ -710,19 +1270,45 @@ pub fn simulate_multi(
     write_profile: Option<&str>,
     profile_input: Option<&str>,
     collapse_islands: bool,
-    multikernel_scope: Option<&str>,
 ) -> Result<compiler::Simulator, String> {
     let stack_mb: usize = std::env::var("XEZIM_STACK_MB")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1024);
-    if stack_mb == 0 {
+    // The command line already runs on its selected worker
+    // (`CLI_WORKER_THREAD`), and calls this with nothing else on it.
+    // A second worker reserved the address range
+    // again: two 1 GiB stacks are half of a 4 GiB address-space limit, and
+    // the allocation that failed first under one was the design's, not a
+    // stack's.
+    let on_cli_worker = std::thread::current().name() == Some(CLI_WORKER_THREAD);
+    if stack_mb == 0
+        || on_cli_worker
+        || CLI_CURRENT_THREAD.load(std::sync::atomic::Ordering::Relaxed)
+    {
         return simulate_multi_inner(
-            sources, max_time, top_module_name, include_dirs, source_paths,
-            settle_limit, activity_mon, sdf_file, sdf_select, defines, plusargs,
-            xtrace_file, xtrace_scopes, xtrace_from_ns, xtrace_to_ns,
-            fst_file, fst_scopes, emit_hypergraph, load_partition, write_profile,
-            profile_input, collapse_islands, multikernel_scope,
+            sources,
+            max_time,
+            top_module_name,
+            include_dirs,
+            source_paths,
+            settle_limit,
+            activity_mon,
+            sdf_file,
+            sdf_select,
+            defines,
+            plusargs,
+            xtrace_file,
+            xtrace_scopes,
+            xtrace_from_ns,
+            xtrace_to_ns,
+            fst_file,
+            fst_scopes,
+            emit_hypergraph,
+            load_partition,
+            write_profile,
+            profile_input,
+            collapse_islands,
         );
     }
     // `Simulator` is not auto-`Send`: it carries raw pointers into its OWN
@@ -740,12 +1326,28 @@ pub fn simulate_multi(
             .stack_size(stack_mb * 1024 * 1024)
             .spawn_scoped(scope, || {
                 SendResult(simulate_multi_inner(
-                    sources, max_time, top_module_name, include_dirs, source_paths,
-                    settle_limit, activity_mon, sdf_file, sdf_select, defines,
-                    plusargs, xtrace_file, xtrace_scopes, xtrace_from_ns,
-                    xtrace_to_ns, fst_file, fst_scopes, emit_hypergraph,
-                    load_partition, write_profile, profile_input, collapse_islands,
-                    multikernel_scope,
+                    sources,
+                    max_time,
+                    top_module_name,
+                    include_dirs,
+                    source_paths,
+                    settle_limit,
+                    activity_mon,
+                    sdf_file,
+                    sdf_select,
+                    defines,
+                    plusargs,
+                    xtrace_file,
+                    xtrace_scopes,
+                    xtrace_from_ns,
+                    xtrace_to_ns,
+                    fst_file,
+                    fst_scopes,
+                    emit_hypergraph,
+                    load_partition,
+                    write_profile,
+                    profile_input,
+                    collapse_islands,
                 ))
             })
             .expect("spawn simulation worker")
@@ -779,23 +1381,62 @@ fn simulate_multi_inner(
     write_profile: Option<&str>,
     profile_input: Option<&str>,
     collapse_islands: bool,
-    multikernel_scope: Option<&str>,
 ) -> Result<compiler::Simulator, String> {
+    xezim_core::elaborate::set_vpi_net_drivers(compiler::simulator::foreign_libraries_configured());
+    let _oom_trace = xezim_core::oom_trace::session();
     let total_start = WallTimer::now();
     let compilation_start = WallTimer::now();
+    rss_trace("start");
     // IEEE 1800-2017 §9.4.5: the parser discards intra-assignment delays
     // (`lhs = #d rhs`); canonicalize them into a marker call the simulator
     // implements (see `intra_delay`) before parsing.
+    let raw_sources = sources;
     let sources: Vec<String> = sources
         .iter()
         .map(|s| intra_delay::rewrite_intra_assignment_delays(s))
         .collect();
+    // The driver's own preprocessing pass (main.rs), reusable when the
+    // rewrite above left every source untouched.
+    let mut pre = take_preprocessed(raw_sources, source_paths, include_dirs, defines)
+        .filter(|_| sources.as_slice() == raw_sources);
     let cache = design_cache_config();
+    if pre.is_none() {
+        // One pass serves the cache key, the intra-assignment delay rewrite
+        // below and (on a miss) elaboration.
+        pre = Some(xezim_core::preprocess_design(
+            &sources,
+            source_paths,
+            include_dirs,
+            defines,
+        ));
+    }
+    // §9.4.5 / §22.4 (#567): text spliced in by `include or by a macro
+    // exists only after preprocessing, so the pre-parse rewrite above never
+    // saw a delay written there. Rewrite the preprocessed texts too; the
+    // pass keeps every byte of whitespace, so the line maps stay valid, and
+    // a delay already rewritten is left alone.
+    if let Some(p) = pre.as_mut() {
+        for t in p.texts.iter_mut() {
+            let rewritten = intra_delay::rewrite_intra_assignment_delays(t);
+            if rewritten != *t {
+                *t = rewritten;
+            }
+        }
+    }
     let mut cache_pp_texts: Vec<String> = Vec::new();
+    let mut cache_line_maps = Vec::new();
     let cache_key = cache.as_ref().map(|config| {
-        let (key, texts) =
-            design_cache_key(config, &sources, source_paths, top_module_name, include_dirs, defines);
+        let (key, texts, maps) = design_cache_key(
+            config,
+            &sources,
+            source_paths,
+            top_module_name,
+            include_dirs,
+            defines,
+            pre.as_ref(),
+        );
         cache_pp_texts = texts;
+        cache_line_maps = maps;
         key
     });
     let cached_elab = cache
@@ -804,11 +1445,21 @@ fn simulate_multi_inner(
         .and_then(|(config, key)| read_design_cache(config, key));
 
     let elab = if let Some(mut elab) = cached_elab {
+        drop(sources);
         // The artifact skips the (large) preprocessed texts; refill them from
         // the cache-key pass so runtime diagnostics keep `file:line`
         // resolution on cache hits. `source_files` / `src_file_of_module`
         // travel inside the artifact.
-        elab.source_texts = std::mem::take(&mut cache_pp_texts);
+        match pre.take() {
+            Some(p) => {
+                elab.source_texts = p.texts;
+                elab.source_line_maps = p.line_maps;
+            }
+            None => {
+                elab.source_texts = std::mem::take(&mut cache_pp_texts);
+                elab.source_line_maps = std::mem::take(&mut cache_line_maps);
+            }
+        }
         if elab.source_files.is_empty() {
             elab.source_files = source_paths.to_vec();
         }
@@ -827,17 +1478,38 @@ fn simulate_multi_inner(
         // Fresh per-kind duplicate counters for this elaboration, so a second
         // run in the same process/thread reports its own first five.
         xezim_core::elab_diag_reset_counts();
-        let (definitions, mut elab) = parse_and_elaborate_multi(
+        let (definitions, mut elab) = xezim_core::parse_and_elaborate_multi_preprocessed(
             &sources,
             top_module_name,
             include_dirs,
             source_paths,
             defines,
+            pre.take(),
         )?;
+        rss_trace("parse+elaborate");
+        let phases = std::env::var_os("XEZIM_COMPILE_PHASES").is_some();
+        let mut phase_t = WallTimer::now();
+        let mut phase = |label: &str| {
+            if phases {
+                eprintln!(
+                    "[ELAB-PHASE] {}: {:.1}ms",
+                    label,
+                    phase_t.elapsed().as_secs_f64() * 1000.0
+                );
+                phase_t = WallTimer::now();
+            }
+        };
+        if std::env::var_os("XEZIM_MEM_CENSUS").is_some() {
+            elab_census(&elab);
+        }
 
         // §18.5.1: recover any out-of-class constraint body that the class-table
         // repopulation in `inline_instantiations` dropped.
         reinstall_ooc_constraint_bodies(&sources, source_paths, include_dirs, defines, &mut elab);
+        // The rewritten source texts are dead from here on (the elaborated
+        // design keeps its own preprocessed copies for diagnostics); don't
+        // carry a second copy of the whole design through simulation.
+        drop(sources);
 
         // Second-pass `should_fail` lint (additive — reuses the elaboration above,
         // no extra cost; does not alter elaborate/simulate behavior). Rejecting
@@ -855,9 +1527,16 @@ fn simulate_multi_inner(
         // were const-folded to garbage by elaboration — re-issue them as time-0
         // static-init assignments before the AST is dropped (issue #26).
         defer_static_syscall_inits(&definitions, &mut elab);
+        phase("constraint bodies, lint, static inits");
 
-        // Drop the parsed AST before constructing runtime state.
+        // Drop the parsed AST before constructing runtime state, and hand
+        // its pages back at once: the allocator would otherwise keep them
+        // resident for its purge delay, right while `Simulator::new` makes
+        // its largest fresh allocations, and peak RSS would carry both.
         drop(definitions);
+        xezim_core::release_free_memory();
+        rss_trace("parsed AST dropped");
+        phase("parsed AST dropped");
 
         if let Some((config, key)) = cache.as_ref().zip(cache_key.as_deref()) {
             // Pending rewrite contexts are intentionally omitted from the
@@ -873,10 +1552,9 @@ fn simulate_multi_inner(
     };
 
     let mut sim = compiler::Simulator::new(elab, max_time);
+    rss_trace("simulator constructed");
     if let Some((config, key)) = cache.as_ref().zip(cache_key.as_deref()) {
-        sim.set_prepared_comb_cache_path(Some(
-            config.directory.join(format!("{}.xezcomb", key)),
-        ));
+        sim.set_prepared_comb_cache_path(Some(config.directory.join(format!("{}.xezcomb", key))));
     }
     if let Some(limit) = settle_limit {
         sim.settle_limit = limit;
@@ -907,15 +1585,28 @@ fn simulate_multi_inner(
         let sdf = xezim_core::sdf::parse_sdf(&sdf_content)
             .map_err(|e| format!("SDF parse error in '{}': {}", sdf_path, e))?;
         let select = sdf_select.unwrap_or(xezim_core::sdf::DelaySelect::Typ);
-        let sim_timescale = 1e-9;
-        let annotation = xezim_core::sdf::annotate_sdf(&sdf, sim_timescale, select);
+        // SDF values scale to the simulation tick (the finest precision in
+        // the design), like every other delay.
+        let annotation = xezim_core::sdf::annotate_sdf(&sdf, sim.tick_s, select);
         sim.sdf_annotation = Some(annotation);
     }
     sim.compile();
-    eprintln!(
+    rss_trace("compiled");
+    // A compile-time failure (e.g. §6.18 illegal non-class to class-handle
+    // assignment) aborts before any block is scheduled; surface it as `Err` so
+    // library callers see the compile error instead of a bogus run.
+    if !sim.compile_errors.is_empty() {
+        return Err(sim.compile_errors.join("; "));
+    }
+    chatter!(
         "[PHASE] compilation: {:.1}ms",
         compilation_start.elapsed().as_secs_f64() * 1000.0
     );
+    // Startup-cost measurement: stop once the design is ready to simulate,
+    // before any time-0 process runs.
+    if std::env::var_os("XEZIM_EXIT_AFTER_COMPILE").is_some() {
+        std::process::exit(0);
+    }
 
     if let Some(path) = emit_hypergraph {
         let t = std::time::Instant::now();
@@ -981,46 +1672,25 @@ fn simulate_multi_inner(
         }
     }
 
-    // Multikernel-scope partition: split parallel-eligible blocks
-    // into 2 LPs by scope prefix. Sets edge_block_partition so the
-    // dispatcher consumes the per-LP chunks. PDES dispatcher (when
-    // added) reads the same partition data.
-    if let Some(prefix) = multikernel_scope {
-        let t = std::time::Instant::now();
-        let (n_a, n_b) = sim.apply_multikernel_scope_partition(prefix);
-        eprintln!(
-            "[PART] multikernel-scope applied (LP-A={}, LP-B={}) in {:.1}ms",
-            n_a,
-            n_b,
-            t.elapsed().as_secs_f64() * 1000.0
-        );
-        if std::env::var("XEZIM_PDES_PHASE4_DRYRUN").ok().as_deref() == Some("1") {
-            let t = std::time::Instant::now();
-            let stats = sim.pdes_phase4_runtime_dry_run(prefix, 10);
-            eprintln!(
-                "[PDES-Phase4] dry-run: LPs={}, K={}, sync_rounds_100ticks={}, local_signals={:?}, local_table_mb={:?}, boundary_channels={}, outbound={:?}, inbound={:?}, send_ctx_blocks={}, send_ctx_signals={} ({:.1}ms)",
-                stats.lp_count,
-                stats.lookahead_k,
-                stats.sync_rounds_for_100_ticks,
-                stats.local_table_signal_counts,
-                stats
-                    .local_table_bytes
-                    .iter()
-                    .map(|b| (*b as f64) / (1024.0 * 1024.0))
-                    .collect::<Vec<_>>(),
-                stats.boundary_channels,
-                stats.outbound_endpoints,
-                stats.inbound_endpoints,
-                stats.send_context_blocks,
-                stats.send_context_signals,
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-    }
-
     let simulation_start = WallTimer::now();
     sim.simulate();
-    eprintln!(
+    rss_trace("simulated");
+    if std::env::var_os("XEZIM_MEM_CENSUS").is_some() {
+        let (named_widths, width_ranges) = sim.widths.storage_counts();
+        eprintln!(
+            "[MEM-CENSUS] signal widths: {} logical entries ({} named, {} fixed-array ranges)",
+            sim.widths.len(), named_widths, width_ranges
+        );
+        let named = sim.signals.map_entries().count();
+        eprintln!(
+            "[MEM-CENSUS] end of run: runtime name->value map {} entries ({} named, {} dense); {}",
+            sim.signals.len(),
+            named,
+            sim.signals.len() - named,
+            sim.class_heap_census()
+        );
+    }
+    chatter!(
         "[PHASE] simulation: {:.1}ms",
         simulation_start.elapsed().as_secs_f64() * 1000.0
     );
@@ -1038,644 +1708,13 @@ fn simulate_multi_inner(
     }
 
     let total_elapsed = total_start.elapsed();
-    eprintln!(
+    chatter!(
         "[PHASE] total: {:.1}ms",
         total_elapsed.as_secs_f64() * 1000.0
     );
-    eprintln!("------------------------------");
+    chatter!("------------------------------");
     // The result line itself is the CLI's to print, on stdout (main.rs). Printing
     // it here too put it on BOTH streams, so it appeared twice in any terminal
     // or merged log.
     Ok(sim)
-}
-
-/// PDES c910 stub: parse + elaborate + compile a design, then run the
-/// `multikernel::PdesCoordinator` with stub blocks instead of the real
-/// `event_loop`. Stops short of executing real bytecode — proves the
-/// parse/compile/classify/kernel-construction pipeline scales to c910
-/// (35M signals, 20K blocks) and the coordinator's tick loop runs
-/// against c910-sized partitions without OOM or pathological slowdown.
-pub fn pdes_c910_stub_multi(
-    sources: &[String],
-    top_module_name: Option<&str>,
-    include_dirs: &[String],
-    source_paths: &[String],
-    defines: &[(String, Option<String>)],
-    lp_a_prefix: &str,
-    n_ticks: u64,
-) -> Result<(), String> {
-    let total_start = WallTimer::now();
-    let parse_start = WallTimer::now();
-    let (definitions, elab) = parse_and_elaborate_multi(
-        sources,
-        top_module_name,
-        include_dirs,
-        source_paths,
-        defines,
-    )?;
-    drop(definitions);
-    eprintln!(
-        "[PHASE] parse+elaborate: {:.1}ms",
-        parse_start.elapsed().as_secs_f64() * 1000.0
-    );
-
-    let compile_start = std::time::Instant::now();
-    let mut sim = compiler::Simulator::new(elab, 0);
-    sim.compile();
-    eprintln!(
-        "[PHASE] compilation: {:.1}ms",
-        compile_start.elapsed().as_secs_f64() * 1000.0
-    );
-    eprintln!(
-        "[PDES-stub] design: {} signals, {} compiled edge blocks",
-        sim.signal_table_len(),
-        sim.edge_block_count()
-    );
-
-    let classify_start = std::time::Instant::now();
-    let io = multikernel::classify_lp_io(&sim, lp_a_prefix);
-    eprintln!(
-        "[PHASE] PDES classify_lp_io: {:.1}ms",
-        classify_start.elapsed().as_secs_f64() * 1000.0
-    );
-    eprintln!(
-        "[PDES-IO] blocks: total={}, parallel={}, LP-A={}, LP-B={}",
-        io.blocks_total, io.blocks_parallel, io.blocks_lp_a, io.blocks_lp_b
-    );
-    eprintln!(
-        "[PDES-IO] writers: LP-A-only={}, LP-B-only={}, multi(boundary-violation)={}",
-        io.writers_lp_a_only, io.writers_lp_b_only, io.writers_boundary
-    );
-    eprintln!(
-        "[PDES-IO] readers: LP-A-only={}, LP-B-only={}, both={}",
-        io.readers_lp_a_only, io.readers_lp_b_only, io.readers_both
-    );
-    eprintln!(
-        "[PDES-IO] boundary signals (need per-tick channel updates): A→B={}, B→A={}, bidir={}",
-        io.boundary_a_to_b, io.boundary_b_to_a, io.boundary_bidir
-    );
-    eprintln!(
-        "[PDES-IO] PARALLEL-ELIGIBLE-only total boundary channel set = {} signals",
-        io.boundary_a_to_b + io.boundary_b_to_a + io.boundary_bidir
-    );
-    eprintln!(
-        "[PDES-IO] ALL-BLOCKS blocks: total={}, LP-A={}, LP-B={}",
-        io.all_blocks_total, io.all_blocks_lp_a, io.all_blocks_lp_b
-    );
-    eprintln!(
-        "[PDES-IO] ALL-BLOCKS writers: LP-A-only={}, LP-B-only={}, multi={}",
-        io.all_writers_lp_a_only, io.all_writers_lp_b_only, io.all_writers_boundary
-    );
-    eprintln!(
-        "[PDES-IO] ALL-BLOCKS readers: LP-A-only={}, LP-B-only={}, both={}",
-        io.all_readers_lp_a_only, io.all_readers_lp_b_only, io.all_readers_both
-    );
-    eprintln!(
-        "[PDES-IO] ALL-BLOCKS boundary signals: A→B={}, B→A={}, bidir={}, TOTAL={}",
-        io.all_boundary_a_to_b,
-        io.all_boundary_b_to_a,
-        io.all_boundary_bidir,
-        io.all_boundary_a_to_b + io.all_boundary_b_to_a + io.all_boundary_bidir
-    );
-    eprintln!(
-        "[PDES-IO] COMB entries: total={}, LP-A={}, LP-B={}, unscoped→LP-B={}",
-        io.comb_entries_total, io.comb_entries_lp_a, io.comb_entries_lp_b, io.comb_entries_unscoped
-    );
-    eprintln!(
-        "[PDES-IO] COMB writers: LP-A-only={}, LP-B-only={}, multi={}",
-        io.comb_writers_lp_a_only, io.comb_writers_lp_b_only, io.comb_writers_boundary
-    );
-    eprintln!(
-        "[PDES-IO] COMB readers: LP-A-only={}, LP-B-only={}, both={}",
-        io.comb_readers_lp_a_only, io.comb_readers_lp_b_only, io.comb_readers_both
-    );
-    eprintln!(
-        "[PDES-IO] COMB boundary signals (TRUE CHANNEL SET): A→B={}, B→A={}, bidir={}, TOTAL={}",
-        io.comb_boundary_a_to_b,
-        io.comb_boundary_b_to_a,
-        io.comb_boundary_bidir,
-        io.comb_boundary_a_to_b + io.comb_boundary_b_to_a + io.comb_boundary_bidir
-    );
-
-    // Dump the first 30 boundary signal names so we can verify they
-    // match expected cross-core paths (BIU master interface, interrupt
-    // lines, AXI fabric, etc.).
-    let dump_n = io.boundary_signal_ids.len().min(30);
-    if dump_n > 0 {
-        eprintln!("[PDES-IO] First {} boundary signal names:", dump_n);
-        for (sig_id, dir) in io
-            .boundary_signal_ids
-            .iter()
-            .take(dump_n)
-            .zip(io.boundary_directions.iter())
-        {
-            let dir_str = match dir {
-                0 => "A→B",
-                1 => "B→A",
-                2 => "bidir",
-                _ => "?",
-            };
-            eprintln!(
-                "[PDES-IO]   id={:7} {}  {}",
-                sig_id,
-                dir_str,
-                sim.signal_name_at(*sig_id)
-            );
-        }
-    }
-
-    // Phase 4: partition the combinational settle layer across LPs.
-    // The per-LP settle worker iterates lp_entries[lp]; straddle/orphan
-    // entries run on the coordinator. Cross-validate the boundary set
-    // against classify_lp_io's comb boundary total.
-    let part_start = std::time::Instant::now();
-    let part = sim.pdes_build_comb_partition(lp_a_prefix);
-    eprintln!(
-        "[PHASE] PDES comb partition: {:.1}ms",
-        part_start.elapsed().as_secs_f64() * 1000.0
-    );
-    eprintln!(
-        "[PDES-PART] entries: total={}, LP-A={}, LP-B={}, straddle={}, orphan={} (coverage_ok={})",
-        part.total_entries,
-        part.lp_entries[0].len(),
-        part.lp_entries[1].len(),
-        part.straddle_entries.len(),
-        part.orphan_entries.len(),
-        part.coverage_ok(),
-    );
-    eprintln!(
-        "[PDES-PART] comb_dep edges: total={}, cross-LP={} ({:.4}%)",
-        part.dep_edges_total,
-        part.dep_edges_cross_lp,
-        if part.dep_edges_total > 0 {
-            100.0 * part.dep_edges_cross_lp as f64 / part.dep_edges_total as f64
-        } else {
-            0.0
-        },
-    );
-    eprintln!(
-        "[PDES-PART] boundary signals (partition view) = {} (classify comb total = {})",
-        part.boundary_signal_ids.len(),
-        io.comb_boundary_a_to_b + io.comb_boundary_b_to_a + io.comb_boundary_bidir,
-    );
-
-    // Validate the isolated comb evaluator against the fixpoint invariant:
-    // re-running each compiled comb block at the settled state must produce
-    // no write and no deferred NBA. mismatched/unsupported must be 0 for the
-    // per-LP settle to be sound.
-    let chk_start = std::time::Instant::now();
-    let (checked, bits_mismatch, repr_diff, unsupported, deferred) =
-        sim.pdes_check_comb_isolated();
-    eprintln!(
-        "[PHASE] PDES isolated-comb check: {:.1}ms",
-        chk_start.elapsed().as_secs_f64() * 1000.0
-    );
-    eprintln!(
-        "[PDES-CHK] exec_comb_block_isolated: checked={}, bits_mismatch={}, repr_diff={}, unsupported={}, deferred_nba={}",
-        checked, bits_mismatch, repr_diff, unsupported, deferred
-    );
-
-    // Per-LP settle driver validation: settle each LP's subset independently
-    // (boundary frozen at the global fixpoint) and confirm the merged result
-    // reconverges to the global settle. mismatches ~0 == driver correct.
-    let pls_start = std::time::Instant::now();
-    let (e_a, e_b, it_a, it_b, mismatches, unsup) = sim.pdes_validate_perlp_settle(lp_a_prefix);
-    eprintln!(
-        "[PHASE] PDES per-LP settle validation: {:.1}ms",
-        pls_start.elapsed().as_secs_f64() * 1000.0
-    );
-    eprintln!(
-        "[PDES-SETTLE] LP-A entries={} (iters={}), LP-B entries={} (iters={}), mismatches={}, unsupported_evals={}",
-        e_a, it_a, e_b, it_b, mismatches, unsup
-    );
-
-    // Threaded per-LP settle: run the two LP settles concurrently on worker
-    // threads via the Send-able CombSettleCtx; compare seq vs parallel wall
-    // time and confirm the merged result still matches the global settle.
-    // (1) semantic core0-vs-rest partition (imbalanced).
-    let (t_mismatch, t_unsup, seq_ms, par_ms, clone_ms) =
-        sim.pdes_validate_perlp_settle_threaded(&part);
-    eprintln!(
-        "[PDES-SETTLE-MT semantic] LP-A={}/LP-B={} entries, mismatches={}, unsupported={}, settle_seq={:.1}ms, settle_par={:.1}ms, speedup={:.2}x, view_clone={:.1}ms",
-        part.lp_entries[0].len(),
-        part.lp_entries[1].len(),
-        t_mismatch, t_unsup, seq_ms, par_ms,
-        if par_ms > 0.0 { seq_ms / par_ms } else { 0.0 },
-        clone_ms
-    );
-
-    // (2) balanced core0 || core1 partition with uncore distributed by
-    // read-affinity. lp_b_prefix = the core1 sibling of lp_a_prefix.
-    let lp_b_prefix = if lp_a_prefix.ends_with("x_ct_top_0") {
-        lp_a_prefix.replace("x_ct_top_0", "x_ct_top_1")
-    } else {
-        // Fallback: no known sibling — reuse the semantic partition.
-        String::new()
-    };
-    if !lp_b_prefix.is_empty() {
-        // Edge-block (clocked always) per-LP partition + threaded exec.
-        // This is the 55.6% chunk of the sim loop. Workers share the
-        // snapshot read-only — no per-LP view clone.
-        // Phase A de-risk: boundary signal lookahead (registered vs comb).
-        // comb==0 => lookahead-1 channel is functionally sound (GO).
-        let (nb, comb_consumed, prod_comb, prod_both, prod_undr, comb_names) =
-            sim.pdes_boundary_lookahead_report(lp_a_prefix);
-        eprintln!(
-            "[PDES-LOOKAHEAD] boundary={}, comb_consumed(TRUE blocker)={} [producer: comb={} both={} undriven={}] -> {}",
-            nb, comb_consumed, prod_comb, prod_both, prod_undr,
-            if comb_consumed == 0 { "GO: lookahead-1 sound" } else { "co-locate these cones" }
-        );
-        if !comb_names.is_empty() {
-            eprintln!("[PDES-LOOKAHEAD] comb-consumed-across-cut signals (sample):");
-            for n in comb_names.iter().take(8) {
-                eprintln!("[PDES-LOOKAHEAD]   {}", n);
-            }
-        }
-
-        // Phase A.2: cycle-vs-feedforward analysis of the cross-LP coupling.
-        let ca_start = std::time::Instant::now();
-        let (a2b, b2a, max_cross, rounds, converged) =
-            sim.pdes_crosslp_cycle_analysis(lp_a_prefix);
-        eprintln!(
-            "[PDES-CYCLE] cross-LP comb edges: A->B={}, B->A={} ({}) | wavefront max_crossings={}, rounds={}, converged={} ({})",
-            a2b, b2a,
-            if a2b == 0 || b2a == 0 { "UNIDIRECTIONAL/feedforward" } else { "BIDIRECTIONAL" },
-            max_cross, rounds, converged,
-            if !converged {
-                "COMB CYCLE (or depth>cap) — iteration may not terminate"
-            } else if max_cross <= 1 {
-                "feedforward: 1 producer-ordered pass suffices"
-            } else {
-                "needs max_crossings iterated exchange rounds (DAG, converges)"
-            }
-        );
-        eprintln!(
-            "[PDES-CYCLE] analysis took {:.1}ms",
-            ca_start.elapsed().as_secs_f64() * 1000.0
-        );
-
-        let ep = sim.pdes_build_edge_partition(lp_a_prefix, &lp_b_prefix);
-        eprintln!(
-            "[PDES-EDGE-PART] parallel blocks={}: LP-0={} LP-1={} (uncore={}), cross-LP NBA writers={}",
-            ep.total_parallel,
-            ep.lp_blocks[0].len(),
-            ep.lp_blocks[1].len(),
-            ep.uncore_blocks,
-            ep.cross_lp_nba_writers,
-        );
-        let (e_nba, e_mismatch, e_seq, e_par) = sim.pdes_validate_perlp_edge_threaded(&ep);
-        eprintln!(
-            "[PDES-EDGE-MT] nba_writes={}, mismatches={}, exec_seq={:.1}ms, exec_par={:.1}ms, speedup={:.2}x (shared snapshot, no clone)",
-            e_nba, e_mismatch, e_seq, e_par,
-            if e_par > 0.0 { e_seq / e_par } else { 0.0 }
-        );
-
-        // Edge-exec thread scaling (embarrassingly parallel against the
-        // shared snapshot). Best of 2 trials per thread count to damp noise.
-        for &nt in &[1usize, 2, 4] {
-            let mut best_seq = f64::MAX;
-            let mut best_par = f64::MAX;
-            let (mut nba, mut mm) = (0usize, 0usize);
-            for _ in 0..2 {
-                let (n, m, sq, pr) = sim.pdes_validate_edge_nthreads(nt);
-                nba = n;
-                mm = m;
-                best_seq = best_seq.min(sq);
-                best_par = best_par.min(pr);
-            }
-            eprintln!(
-                "[PDES-EDGE-SCALE] threads={}: nba={}, mismatches={}, seq={:.2}ms, par={:.2}ms, speedup={:.2}x",
-                nt, nba, mm, best_seq, best_par,
-                if best_par > 0.0 { best_seq / best_par } else { 0.0 }
-            );
-        }
-
-        let bal = sim.pdes_build_comb_partition_balanced(lp_a_prefix, &lp_b_prefix);
-        eprintln!(
-            "[PDES-PART balanced] LP-0={} LP-1={} straddle={} orphan={} (coverage_ok={}), cross-LP edges={} ({:.4}%), boundary={}",
-            bal.lp_entries[0].len(),
-            bal.lp_entries[1].len(),
-            bal.straddle_entries.len(),
-            bal.orphan_entries.len(),
-            bal.coverage_ok(),
-            bal.dep_edges_cross_lp,
-            if bal.dep_edges_total > 0 {
-                100.0 * bal.dep_edges_cross_lp as f64 / bal.dep_edges_total as f64
-            } else { 0.0 },
-            bal.boundary_signal_ids.len(),
-        );
-        let (b_mismatch, b_unsup, b_seq, b_par, b_clone) =
-            sim.pdes_validate_perlp_settle_threaded(&bal);
-        eprintln!(
-            "[PDES-SETTLE-MT balanced] LP-0={}/LP-1={} entries, mismatches={}, unsupported={}, settle_seq={:.1}ms, settle_par={:.1}ms, speedup={:.2}x, view_clone={:.1}ms",
-            bal.lp_entries[0].len(),
-            bal.lp_entries[1].len(),
-            b_mismatch, b_unsup, b_seq, b_par,
-            if b_par > 0.0 { b_seq / b_par } else { 0.0 },
-            b_clone
-        );
-
-        // Combined single-tick pipeline (edge exec -> NBA apply -> seeded
-        // settle), parallel vs sequential. Run with BOTH comb partitions:
-        // semantic (sound, few cross-LP edges) and balanced (fast, many
-        // cross-LP edges) — a seeded tick reveals whether balanced's cross-
-        // LP edges break within-tick correctness (unlike the fixpoint test).
-        for (label, cp) in [("semantic", &part), ("balanced", &bal)] {
-            let (m, e_nba, t_seq, t_par) = sim.pdes_validate_perlp_tick(cp, &ep);
-            eprintln!(
-                "[PDES-TICK {}] edge_nba={}, mismatches={}, tick_seq={:.1}ms, tick_par={:.1}ms, speedup={:.2}x",
-                label, e_nba, m, t_seq, t_par,
-                if t_par > 0.0 { t_seq / t_par } else { 0.0 }
-            );
-        }
-
-        // Real multi-tick parallel event loop (clock-toggled ticks, parallel
-        // edge exec + boundary channel + parallel settle), validated tick-by-
-        // tick vs sequential. Uses the semantic (sound) comb cut.
-        let n_ticks = std::env::var("XEZIM_PDES_TICKS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(8);
-        for &et in &[2usize, 4] {
-            let (per_tick_mm, mt_seq, mt_par) =
-                sim.pdes_validate_parallel_multitick(&part, &ep, n_ticks, et);
-            eprintln!(
-                "[PDES-MULTITICK et={}] {} ticks: seq={:.1}ms par={:.1}ms speedup={:.2}x, final_mismatch={} (settle 2-way, edge {}-way, boundary channel, clone-free/tick)",
-                et, n_ticks, mt_seq, mt_par,
-                if mt_par > 0.0 { mt_seq / mt_par } else { 0.0 },
-                per_tick_mm.last().copied().unwrap_or(0),
-                et
-            );
-        }
-    }
-
-    // Allocate a Value-backed signal table at full c910 scale —
-    // measures the memory + per-tick snapshot cost of the naive
-    // (snapshot-everything) per-LP exec model.
-    let alloc_start = std::time::Instant::now();
-    let (value_table, value_bytes) = multikernel::allocate_c910_value_signal_table(&sim);
-    let alloc_ms = alloc_start.elapsed().as_secs_f64() * 1000.0;
-    eprintln!(
-        "[PHASE] PDES Value-table allocation: {:.1}ms ({:.1} MB for {} cells × {} B)",
-        alloc_ms,
-        value_bytes as f64 / 1_048_576.0,
-        value_table.len(),
-        std::mem::size_of::<xezim_core::Value>()
-    );
-
-    // Benchmark a single full-table snapshot — the naive cost the
-    // sparse-snapshot optimization needs to beat. Repeat 3 times so
-    // the allocator's first-touch cost amortizes.
-    let mut snap_total_ms = 0.0f64;
-    for i in 0..3 {
-        let (snap, dt) = multikernel::benchmark_value_snapshot(&value_table);
-        let dt_ms = dt.as_secs_f64() * 1000.0;
-        snap_total_ms += dt_ms;
-        eprintln!(
-            "[PDES-IO] Value-table full snapshot (iter {}): {:.1}ms, {} cells, allocation peak {:.1} MB",
-            i,
-            dt_ms,
-            snap.len(),
-            (snap.capacity() * std::mem::size_of::<xezim_core::Value>()) as f64 / 1_048_576.0
-        );
-        // Drop the snapshot so the next iter's peak is independent.
-        drop(snap);
-    }
-    eprintln!(
-        "[PDES-IO] Value-table snapshot avg: {:.1}ms (full-table; sparse will be much smaller)",
-        snap_total_ms / 3.0
-    );
-
-    // Sparse-snapshot benchmark: clone only the cells in each LP's
-    // comb-traced read set. This is the per-tick cost the production
-    // per-LP architecture would pay.
-    eprintln!(
-        "[PDES-IO] LP read-set sizes: LP-A={} signals ({:.1} MB), LP-B={} signals ({:.1} MB)",
-        io.read_set_lp_a.len(),
-        (io.read_set_lp_a.len() * std::mem::size_of::<xezim_core::Value>()) as f64 / 1_048_576.0,
-        io.read_set_lp_b.len(),
-        (io.read_set_lp_b.len() * std::mem::size_of::<xezim_core::Value>()) as f64 / 1_048_576.0,
-    );
-    let mut sparse_a_total = 0.0f64;
-    let mut sparse_b_total = 0.0f64;
-    for i in 0..3 {
-        let (snap_a, dt_a) =
-            multikernel::benchmark_sparse_snapshot(&value_table, &io.read_set_lp_a);
-        let (snap_b, dt_b) =
-            multikernel::benchmark_sparse_snapshot(&value_table, &io.read_set_lp_b);
-        let ms_a = dt_a.as_secs_f64() * 1000.0;
-        let ms_b = dt_b.as_secs_f64() * 1000.0;
-        sparse_a_total += ms_a;
-        sparse_b_total += ms_b;
-        eprintln!(
-            "[PDES-IO] sparse snapshot iter {}: LP-A {:.2}ms ({} cells), LP-B {:.2}ms ({} cells)",
-            i,
-            ms_a,
-            snap_a.len(),
-            ms_b,
-            snap_b.len()
-        );
-        drop(snap_a);
-        drop(snap_b);
-    }
-    let avg_a = sparse_a_total / 3.0;
-    let avg_b = sparse_b_total / 3.0;
-    eprintln!(
-        "[PDES-IO] sparse snapshot avg: LP-A {:.2}ms, LP-B {:.2}ms, TOTAL {:.2}ms per tick",
-        avg_a,
-        avg_b,
-        avg_a + avg_b
-    );
-    eprintln!(
-        "[PDES-IO] sparse-vs-full speedup: {:.0}× (full {:.1}ms → sparse {:.2}ms)",
-        (snap_total_ms / 3.0) / (avg_a + avg_b),
-        snap_total_ms / 3.0,
-        avg_a + avg_b
-    );
-    drop(value_table);
-
-    // Data Dependency Graph analysis — block-level adjacency over the
-    // parallel-eligible compiled blocks. SCCs identify must-co-locate
-    // sets; critical path gives the lower bound on serial execution.
-    let ddg_start = std::time::Instant::now();
-    let ddg = multikernel::compute_ddg(&sim);
-    let ddg_ms = ddg_start.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("[PHASE] DDG analysis: {:.1}ms", ddg_ms);
-    eprintln!(
-        "[PDES-DDG] {} blocks total, {} parallel-eligible, {} independent (no in/out edges)",
-        ddg.blocks_total, ddg.blocks_parallel, ddg.independent_blocks
-    );
-    eprintln!(
-        "[PDES-DDG] dependency edges: {} total, avg-in={:.2}, max-in={}, max-out={}",
-        ddg.deps_total, ddg.avg_in_degree, ddg.max_in_degree, ddg.max_out_degree
-    );
-    eprintln!(
-        "[PDES-DDG] SCCs: {} total, {} singletons, {} non-trivial (size>1), max size = {}",
-        ddg.sccs_total, ddg.sccs_singleton, ddg.sccs_nontrivial, ddg.max_scc_size
-    );
-    eprintln!(
-        "[PDES-DDG] critical path: {} blocks across {} SCCs (lower bound on serial work; PDES speedup ≤ blocks_parallel / critical_path)",
-        ddg.critical_path_blocks, ddg.critical_path_sccs
-    );
-    eprintln!(
-        "[PDES-DDG] theoretical PDES speedup ceiling: {:.2}× (parallel_blocks / critical_path_blocks)",
-        if ddg.critical_path_blocks > 0 {
-            ddg.blocks_parallel as f64 / ddg.critical_path_blocks as f64
-        } else {
-            0.0
-        }
-    );
-
-    // PDES Phase 2: per-LP local signal tables. Allocates a sparse
-    // Vec<Value> per LP sized to its read+write set. Reports memory
-    // footprint vs the full Value table. The pdes_c910_stub_multi
-    // flow doesn't normally apply the partition (that's the simulate
-    // flow's job), so apply it here for Phase 2's sake — measurement
-    // mode only.
-    if sim.edge_block_partition_count == 0 {
-        sim.apply_multikernel_scope_partition(lp_a_prefix);
-    }
-    let plp_start = std::time::Instant::now();
-    let per_lp_tables = sim.build_per_lp_signal_tables(2);
-    let plp_ms = plp_start.elapsed().as_secs_f64() * 1000.0;
-    let total_lp_bytes: usize = per_lp_tables.iter().map(|t| t.estimated_bytes()).sum();
-    let full_table_bytes = sim.signal_table_len() * std::mem::size_of::<xezim_core::Value>();
-    eprintln!("[PHASE] Phase 2 per-LP signal_table build: {:.1}ms", plp_ms);
-    for t in &per_lp_tables {
-        eprintln!(
-            "[PDES-PerLP] LP-{}: {} signals, {:.2} MB local table (read+write set)",
-            t.lp,
-            t.len(),
-            t.estimated_bytes() as f64 / 1_048_576.0
-        );
-    }
-    eprintln!(
-        "[PDES-PerLP] total per-LP memory: {:.2} MB vs full Value table {:.2} MB → {:.0}× smaller",
-        total_lp_bytes as f64 / 1_048_576.0,
-        full_table_bytes as f64 / 1_048_576.0,
-        if total_lp_bytes > 0 {
-            full_table_bytes as f64 / total_lp_bytes as f64
-        } else {
-            0.0
-        }
-    );
-
-    // SendExecContext extract benchmark: measures the wall+memory cost
-    // of cloning the Send-safe simulator subset for cross-thread sharing
-    // at c910 scale. The parallel-threads PDES path needs this clone
-    // before spawning worker threads.
-    let ctx_start = std::time::Instant::now();
-    let ctx = sim.extract_send_exec_context();
-    let ctx_ms = ctx_start.elapsed().as_secs_f64() * 1000.0;
-    let ctx_bytes_blocks: usize = ctx
-        .compiled_edge_blocks
-        .iter()
-        .filter_map(|c| c.as_ref())
-        .map(|cb| cb.instructions.len() * std::mem::size_of::<crate::compiler::bytecode::Insn>())
-        .sum();
-    eprintln!(
-        "[PDES-IO] SendExecContext extract: {:.1}ms; \
-        compiled_blocks ≈ {:.1} MB ({} blocks, {} signals), \
-        signal_widths {:.1} MB, signal_signed {:.1} MB, \
-        id_to_name {:.1} MB ({} entries)",
-        ctx_ms,
-        ctx_bytes_blocks as f64 / 1_048_576.0,
-        ctx.compiled_edge_blocks
-            .iter()
-            .filter(|c| c.is_some())
-            .count(),
-        ctx.signal_widths.len(),
-        (ctx.signal_widths.len() * std::mem::size_of::<u32>()) as f64 / 1_048_576.0,
-        (ctx.signal_signed.len() * std::mem::size_of::<bool>()) as f64 / 1_048_576.0,
-        (ctx.id_to_name.len() * std::mem::size_of::<std::sync::Arc<str>>()) as f64 / 1_048_576.0,
-        ctx.id_to_name.len(),
-    );
-    // Sample: pick the first compiled block and exec it once to prove
-    // SendExecContext.pdes_exec_block works at this scale.
-    let mut sample_vm: Vec<xezim_core::Value> = Vec::new();
-    let sample_snapshot: Vec<xezim_core::Value> = sim.signal_table_slice().to_vec();
-    let mut sample_bi = None;
-    for bi in 0..ctx.block_count() {
-        if ctx.block_compiled(bi) {
-            sample_bi = Some(bi);
-            break;
-        }
-    }
-    if let Some(bi) = sample_bi {
-        let sample_start = std::time::Instant::now();
-        let writes = ctx.pdes_exec_block(bi, &sample_snapshot, &mut sample_vm);
-        let sample_us = sample_start.elapsed().as_secs_f64() * 1_000_000.0;
-        eprintln!(
-            "[PDES-IO] SendExecContext.pdes_exec_block(bi={}) sample: {:.1}µs, {} NBA writes",
-            bi,
-            sample_us,
-            writes.len()
-        );
-    }
-    drop(ctx);
-
-    let stub_start = std::time::Instant::now();
-    // Use the channels-wired variant: builds real BoundaryChannel
-    // objects covering the 109 boundary signals (on hello), so the
-    // coordinator exercises the full channel topology end-to-end.
-    let (specs, fire_a, fire_b) =
-        multikernel::build_c910_stub_specs_with_channels(&sim, &io, lp_a_prefix, n_ticks, 10);
-    eprintln!(
-        "[PHASE] PDES stub-specs (with channels): {:.1}ms",
-        stub_start.elapsed().as_secs_f64() * 1000.0
-    );
-
-    // Use a tiny signal_table — stub blocks don't actually read signals.
-    // A real integration would allocate sim.signal_table_len() and
-    // snapshot only its boundary slice; for the stub, len=2 suffices.
-    let coord = multikernel::PdesCoordinator::new(2, specs);
-
-    let run_start = std::time::Instant::now();
-    let stats = coord.run();
-    let run_ms = run_start.elapsed().as_secs_f64() * 1000.0;
-    eprintln!(
-        "[PHASE] PDES coordinator run: {:.1}ms ({} ticks × {} kernels)",
-        run_ms,
-        n_ticks,
-        stats.len()
-    );
-
-    for (i, s) in stats.iter().enumerate() {
-        eprintln!(
-            "[PDES-stub] kernel {}: ticks={}, blocks_fired={}, final_time={}",
-            i, s.ticks, s.blocks_fired, s.final_time
-        );
-    }
-    eprintln!(
-        "[PDES-stub] fire-counter LP-A={}, LP-B={} (sanity: should equal blocks×ticks per LP)",
-        fire_a.load(std::sync::atomic::Ordering::Relaxed),
-        fire_b.load(std::sync::atomic::Ordering::Relaxed),
-    );
-
-    // REAL bytecode through PDES at c910 scale — replaces stub closures
-    // with actual `pdes_exec_block` calls. Sequential driving (LP-A
-    // then LP-B per tick); produces real NBA writes. Does NOT model
-    // comb settle or testbench I/O — measures dispatch throughput.
-    let real_n_ticks = n_ticks.min(100); // limit so the demo finishes
-    eprintln!("[PDES-real] === REAL BYTECODE through PDES dispatcher at c910 scale ===");
-    let (real_fires, real_nbas, real_ms, real_per_tick_us) =
-        multikernel::run_c910_real_bytecode(&sim, lp_a_prefix, real_n_ticks);
-    eprintln!(
-        "[PDES-real] {} ticks: {} block invocations, {} NBA writes produced",
-        real_n_ticks, real_fires, real_nbas
-    );
-    eprintln!(
-        "[PDES-real] wall: {:.1}ms total, {:.1}µs avg per tick",
-        real_ms, real_per_tick_us
-    );
-    eprintln!(
-        "[PDES-real] block invocation throughput: {:.2} M/sec (real SV bytecode)",
-        real_fires as f64 / (real_ms / 1000.0) / 1_000_000.0
-    );
-
-    eprintln!(
-        "[PHASE] total: {:.1}ms",
-        total_start.elapsed().as_secs_f64() * 1000.0
-    );
-    Ok(())
 }

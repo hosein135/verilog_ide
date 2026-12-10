@@ -9,7 +9,7 @@ use std::process::Command;
 /// mutation was invisible to the caller frames and the static was effectively
 /// re-initialised to its declaration value on every re-entry. That reset UVM's
 /// `static bit first` in `main_phase` on every `phase.jump(reset)` re-entry
-/// (40phasing/06started_ended), livelocking the phase scheduler.
+/// (the phase-start/end-sequence case), livelocking the phase scheduler.
 ///
 /// This recursive method accumulates into a shared static; the outermost
 /// activation must read 4 after four increments. Matched byte-for-byte against
@@ -21,7 +21,11 @@ use std::process::Command;
 fn static_recursion_shared_cell() {
     let test_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scheduling");
     let test_file = test_dir.join("static_recursion_shared_cell.sv");
-    assert!(test_file.exists(), "Test file not found: {}", test_file.display());
+    assert!(
+        test_file.exists(),
+        "Test file not found: {}",
+        test_file.display()
+    );
 
     let output = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .arg("--simulate")

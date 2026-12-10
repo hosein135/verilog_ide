@@ -22,7 +22,7 @@ fn compile_dpi_lib(c_file: &str, stem: &str) -> PathBuf {
     // subdirectory so users don't accidentally pick up unrelated
     // xezim source files via the include search path.
     let include_dir = manifest_path("include");
-    let status = Command::new("cc")
+    let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "clang".into()))
         .arg("-shared")
         .arg("-fPIC")
         .arg("-I")
@@ -90,7 +90,12 @@ fn run_xezim_with_dpi_timeout(so_path: &Path, sv_file: &str, secs: u64) -> Strin
                 if let Some(mut e) = child.stderr.take() {
                     let _ = e.read_to_string(&mut text);
                 }
-                assert!(status.success(), "xezim failed for {}:\n{}", sv_path.display(), text);
+                assert!(
+                    status.success(),
+                    "xezim failed for {}:\n{}",
+                    sv_path.display(),
+                    text
+                );
                 return text;
             }
             None if std::time::Instant::now() >= deadline => {
@@ -134,13 +139,22 @@ fn run_xezim_with_vpi_timeout(so_path: &Path, sv_file: &str, secs: u64) -> Strin
                 if let Some(mut e) = child.stderr.take() {
                     let _ = e.read_to_string(&mut text);
                 }
-                assert!(status.success(), "xezim failed for {}:\n{}", sv_path.display(), text);
+                assert!(
+                    status.success(),
+                    "xezim failed for {}:\n{}",
+                    sv_path.display(),
+                    text
+                );
                 return text;
             }
             None if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("xezim did not finish within {}s for {}", secs, sv_path.display());
+                panic!(
+                    "xezim did not finish within {}s for {}",
+                    secs,
+                    sv_path.display()
+                );
             }
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
@@ -169,6 +183,32 @@ fn dpi_scalar_types_test() {
 }
 
 #[test]
+fn dpi_scalar_logic_enum_test() {
+    // §35.5.5/§35.5.6/H.7: 1-bit 4-state ports carry the svLogic cell
+    // (2=z, 3=x) on every direction — output writeback, return, inout
+    // entry; enum-typed prototypes map to their base C type (incl. the
+    // byte-based return truncation); open arrays of scalar logic use
+    // 1-byte svLogic cells.
+    assert_dpi_pass(
+        "tests/dpi/scalar_logic_enum.c",
+        "scalar_logic_enum",
+        "tests/dpi/scalar_logic_enum_test.sv",
+    );
+}
+
+#[test]
+fn dpi_output_array_zero_init_test() {
+    // §35.5.6.1: an output array formal (fixed, open, 2-D, dynamic; function
+    // or task) starts as a zeroed buffer and is copied back whole, so
+    // elements C leaves unwritten read 0; an inout array keeps the actual.
+    assert_dpi_pass(
+        "tests/dpi/output_array_zero_init.c",
+        "output_array_zero_init",
+        "tests/dpi/output_array_zero_init_test.sv",
+    );
+}
+
+#[test]
 fn dpi_type_mappings_test() {
     // Import type-mapping coverage: atoms, real, out/inout, packed 2-state
     // (svBitVecVal*) and 4-state (svLogicVecVal*, incl. x/z), string.
@@ -187,6 +227,37 @@ fn dpi_export_roundtrip_test() {
         "tests/dpi/export_roundtrip.c",
         "export_roundtrip",
         "tests/dpi/export_roundtrip_test.sv",
+    );
+}
+
+#[test]
+fn dpi_export_alias_and_package_test() {
+    // §35.5.4: C calls exported SV subroutines through their C LINKAGE
+    // names — an alias, an export in a package no module imports, and a
+    // compilation-unit alias. The alias was dropped and package exports
+    // were never registered: `undefined symbol` on the first C call.
+    assert_dpi_pass(
+        "tests/dpi/export_alias_pkg.c",
+        "export_alias_pkg",
+        "tests/dpi/export_alias_pkg_test.sv",
+    );
+}
+
+#[test]
+fn dpi_export_in_wildcard_imported_package_test() {
+    assert_dpi_pass(
+        "tests/dpi/export_pkg_import.c",
+        "export_pkg_import_wild",
+        "tests/dpi/export_pkg_wildcard_test.sv",
+    );
+}
+
+#[test]
+fn dpi_export_in_explicitly_imported_package_test() {
+    assert_dpi_pass(
+        "tests/dpi/export_pkg_import.c",
+        "export_pkg_import_expl",
+        "tests/dpi/export_pkg_explicit_test.sv",
     );
 }
 
@@ -237,7 +308,10 @@ fn dpi_open_array_test() {
 
 #[test]
 fn dpi_vpi_backdoor_compliance_test() {
-    let so = compile_dpi_lib("tests/dpi/vpi_backdoor_compliance.c", "vpi_backdoor_compliance");
+    let so = compile_dpi_lib(
+        "tests/dpi/vpi_backdoor_compliance.c",
+        "vpi_backdoor_compliance",
+    );
     let log = run_xezim_with_dpi(&so, "tests/dpi/vpi_backdoor_compliance.sv");
     // The vpi_backdoor_compliance test outputs "RESULT: PASSED" not "TEST_PASS"
     assert!(
@@ -295,6 +369,20 @@ fn vpi_conformance_test() {
 /// `vpiParameter` rather than `vpiReg`, and two live `vpi_get_str` results
 /// must not alias the same buffer (the idiomatic
 /// `vpi_printf("%s %s", get_str(vpiName), get_str(vpiDefName))` needs both).
+/// `vpiPort` objects with `vpiDirection`, iterated from the top module and
+/// from a sub-instance; the connected signals keep their `vpiNet`/`vpiReg`
+/// types (IEEE 1800-2017 §37.16). See tests/dpi/vpi_ports.c.
+#[test]
+fn vpi_ports_test() {
+    let so = compile_dpi_lib("tests/dpi/vpi_ports.c", "vpi_ports");
+    let log = run_xezim_with_vpi_timeout(&so, "tests/dpi/vpi_ports.sv", 60);
+    assert!(
+        log.contains("VPI_PORTS: all checks passed"),
+        "vpi_ports reported failures:\n{}",
+        log
+    );
+}
+
 #[test]
 fn vpi_object_model_test() {
     let so = compile_dpi_lib("tests/dpi/vpi_object_model.c", "vpi_object_model");
@@ -307,6 +395,80 @@ fn vpi_object_model_test() {
     assert!(
         log.contains("RESULT: PASSED"),
         "vpi_object_model missing RESULT: PASSED:\n{}",
+        log
+    );
+}
+
+/// IEEE 1800-2017 Clause 39 / Clause 40: `vpi_iterate(vpiAssertion, ...)`,
+/// `vpi_register_assertion_cb`, `vpi_remove_cb` on assertion callback handles,
+/// `vpi_control` assertion operations (`vpiAssertionDisable`,
+/// `vpiAssertionEnable`, `vpiAssertionKill`), and assertion coverage queries.
+/// See `tests/dpi/vpi_assertion.c`.
+#[test]
+fn vpi_assertion_test() {
+    let so = compile_dpi_lib("tests/dpi/vpi_assertion.c", "vpi_assertion");
+    let log = run_xezim_with_vpi_timeout(&so, "tests/dpi/vpi_assertion.sv", 60);
+    assert!(
+        log.contains("VA_ERRORS: 0"),
+        "vpi_assertion reported C-side failures:\n{}",
+        log
+    );
+    assert!(
+        log.contains("RESULT: DONE"),
+        "vpi_assertion missing RESULT: DONE:\n{}",
+        log
+    );
+    for expected in [
+        "OBJ vpiPropertyDecl top.p_a",
+        "OBJ vpiAssert top.A1",
+        "OBJ vpiPropertyInst top.p_a",
+        "OBJ vpiAssert top.A2",
+        "OBJ vpiCover top.C1",
+        "COVER C1 success=10 failure=0",
+    ] {
+        assert_eq!(
+            log.matches(expected).count(),
+            1,
+            "vpi_assertion expected single {:?}:\n{}",
+            expected,
+            log
+        );
+    }
+    assert_eq!(
+        log.lines().filter(|l| l.starts_with("OBJ ")).count(),
+        5,
+        "unexpected OBJ count:\n{}",
+        log
+    );
+    let cbs: Vec<&str> = log.lines().filter(|l| l.starts_with("CB ")).collect();
+    assert_eq!(
+        cbs,
+        [
+            "CB A1 START t=5 start=5",
+            // `vpi_remove_cb` on `extra` ensures A1 reports SUCCESS once, not twice.
+            "CB A1 SUCCESS t=5 start=5",
+            "CB A1 START t=15 start=15",
+            "CB A1 SUCCESS t=15 start=15",
+            "CB A1 START t=25 start=25",
+            "CB A1 FAILURE t=25 start=25",
+            "CB A1 DISABLE t=28 start=28",
+            "CB A1 ENABLE t=48 start=48",
+            "CB A1 START t=55 start=55",
+            "CB A1 SUCCESS t=55 start=55",
+            "CB A1 START t=65 start=65",
+            "CB A1 SUCCESS t=65 start=65",
+            "CB A2 KILL t=70 start=65",
+            "CB A1 START t=75 start=75",
+            "CB A1 SUCCESS t=75 start=75",
+            "CB A1 START t=85 start=85",
+            "CB A1 SUCCESS t=85 start=85",
+            "CB A1 START t=95 start=95",
+            "CB A1 SUCCESS t=95 start=95",
+            "CB A1 START t=105 start=105",
+            "CB A1 SUCCESS t=105 start=105",
+            "CB A2 SUCCESS t=105 start=85",
+        ],
+        "unexpected CB transcript:\n{}",
         log
     );
 }
@@ -334,7 +496,11 @@ fn vpi_systf_test() {
         log
     );
     // vpi_control(vpiFinish) must actually end the run.
-    assert!(log.contains("BEFORE_FINISH"), "$st_finish never ran:\n{}", log);
+    assert!(
+        log.contains("BEFORE_FINISH"),
+        "$st_finish never ran:\n{}",
+        log
+    );
     assert!(
         !log.contains("vpi_control(vpiFinish) did not end the run"),
         "vpi_control(vpiFinish) did not end the run:\n{}",
@@ -386,5 +552,200 @@ fn vpi_timed_and_synch_callbacks() {
         log.contains("COUNT: 4"),
         "a VPI-driven clock must produce 4 counted posedges:\n{}",
         log
+    );
+}
+
+#[test]
+fn dpi_issue_306_logic_x_z_and_enum_prototype_test() {
+    // §35.5.6.1 and §35.5.5 (issue #306, reported by rharikrishna25): C
+    // writing or returning sv_x / sv_z reached SV as 1 / 0, and an import
+    // whose prototype uses an enum type was left unbound.
+    assert_dpi_pass(
+        "tests/dpi/issue_306_logic_enum.c",
+        "issue_306_logic_enum",
+        "tests/dpi/issue_306_logic_enum_test.sv",
+    );
+}
+
+#[test]
+fn dpi_issue_306_svlogic_shapes_test() {
+    // §35.5.6.1 / Annex H (issue #306 neighbours): x and z through scalar
+    // logic outputs, results, inouts, implicit formals and task outputs, and
+    // through svLogicVecVal outputs, inouts and inputs.
+    assert_dpi_pass(
+        "tests/dpi/issue_306_svlogic_shapes.c",
+        "issue_306_svlogic_shapes",
+        "tests/dpi/issue_306_svlogic_shapes_test.sv",
+    );
+}
+
+#[test]
+fn dpi_issue_306_enum_shapes_test() {
+    // §35.5.6 (issue #306 neighbours): enums with int, byte, logic,
+    // bit [7:0] and logic [3:0] base types and a package enum, as arguments,
+    // outputs, inouts and results.
+    assert_dpi_pass(
+        "tests/dpi/issue_306_enum_shapes.c",
+        "issue_306_enum_shapes",
+        "tests/dpi/issue_306_enum_shapes_test.sv",
+    );
+}
+
+#[test]
+fn dpi_bitvec_xz_actual_test() {
+    // IEEE 1800-2017 §35.6.1 / §6.11.2: x and z bits of a logic actual bound
+    // to a `bit [N]` formal reach C as 0 in the svBitVecVal words.
+    assert_dpi_pass(
+        "tests/dpi/bitvec_xz_actual.c",
+        "bitvec_xz_actual",
+        "tests/dpi/bitvec_xz_actual_test.sv",
+    );
+}
+
+#[test]
+fn dpi_audit_scalar_arrays_test() {
+    // §35.5.6.1 / H.7.4 (DPI audit, family A): unpacked arrays of scalar
+    // bit / logic hold one svBit / svLogic byte per element.
+    assert_dpi_pass(
+        "tests/dpi/dpi_audit_scalar_arrays.c",
+        "dpi_audit_scalar_arrays",
+        "tests/dpi/dpi_audit_scalar_arrays_test.sv",
+    );
+}
+
+#[test]
+fn dpi_audit_array_elems_test() {
+    // §35.5.6.1 / H.7 / §10.9.1 (DPI audit, family C): canonical elements of
+    // enum, packed-struct, integer, time and implicit-vector array formals,
+    // and assignment-pattern actuals.
+    assert_dpi_pass(
+        "tests/dpi/dpi_audit_array_elems.c",
+        "dpi_audit_array_elems",
+        "tests/dpi/dpi_audit_array_elems_test.sv",
+    );
+}
+
+#[test]
+fn dpi_audit_binding_test() {
+    // §13.5.4 / §35.5.3 (DPI audit, family E): named and default actuals of
+    // import calls, and the scope a context import runs in.
+    assert_dpi_pass(
+        "tests/dpi/dpi_audit_binding.c",
+        "dpi_audit_binding",
+        "tests/dpi/dpi_audit_binding_test.sv",
+    );
+}
+
+#[test]
+fn dpi_string_return_display_test() {
+    // IEEE 1800-2017 §21.2.1 / §35.5.5: `$display(f())` with `f` an import
+    // declared `string` printed a decimal integer instead of the returned
+    // text.
+    let so = compile_dpi_lib(
+        "tests/dpi/string_return_display.c",
+        "string_return_display",
+    );
+    let log = run_xezim_with_dpi(&so, "tests/dpi/string_return_display_test.sv");
+    assert!(log.contains("TEST_PASS"), "missing TEST_PASS:\n{log}");
+    assert!(
+        log.lines().any(|l| l == "hello from C"),
+        "bare $display of the import did not print its text:\n{log}"
+    );
+}
+
+#[test]
+fn dpi_audit_types_test() {
+    // §35.5.6 / H.7 (DPI audit, family B): integer / time formals are
+    // svLogicVecVal*, unpacked structs pass as C structs.
+    assert_dpi_pass(
+        "tests/dpi/dpi_audit_types.c",
+        "dpi_audit_types",
+        "tests/dpi/dpi_audit_types_test.sv",
+    );
+}
+
+#[test]
+fn dpi_string_return_respects_local_declaration_shadowing() {
+    let so = compile_dpi_lib("tests/dpi/string_return_display.c", "string_return_shadow");
+    let text = run_xezim_with_dpi(&so, "tests/dpi/string_return_shadow_test.sv");
+    let _ = std::fs::remove_file(so);
+    assert!(text.contains("TEST_PASS"), "{text}");
+}
+
+#[test]
+fn dpi_open_array_class_member_test() {
+    // IEEE 1800-2023 §35.5.6.1, Annex H.12.1-H.12.2: open-array DPI actuals
+    // resolve class-member fixed/dynamic/queue/2-D/descending arrays in both
+    // bare-in-method and object-qualified forms without cross-talk.
+    assert_dpi_pass(
+        "tests/dpi/open_array_class_member_dpi.c",
+        "open_array_class_member_dpi",
+        "tests/dpi/open_array_class_member_dpi.sv",
+    );
+}
+
+#[test]
+fn dpi_open_array_unresolved_nonscalar_warns_once() {
+    // Verify the 1-element fallback warns once per call site when a non-scalar
+    // actual cannot be resolved, and does not warn for resolved arrays.
+    let so = compile_dpi_lib(
+        "tests/dpi/open_array_class_member_dpi.c",
+        "open_array_warn_once",
+    );
+    let dir = std::env::temp_dir().join(format!("xezim_dpi_warn_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sv = dir.join("warn.sv");
+    std::fs::write(
+        &sv,
+        r#"module t;
+  import "DPI-C" function int oa_check_in(
+    input string tag,
+    input int arr[],
+    input int exp_bytes,
+    input int exp_left,
+    input int exp_right,
+    input int exp_first,
+    input int exp_last
+  );
+  int mm[4];
+  int ok = 1;
+  initial begin
+    mm = '{10, 20, 30, 40};
+    ok &= oa_check_in("resolved", mm, 16, 0, 3, 10, 40);
+    for (int i = 0; i < 3; i++) begin
+      // Array slice actual falls through to the 1-element fallback and warns once.
+      void'(oa_check_in("slice", mm[0:1], 4, 0, 0, 0, 0));
+    end
+    // Scalar literal falls back without warning.
+    ok &= oa_check_in("scalar", 42, 4, 0, 0, 42, 42);
+    if (ok) $display("TEST_PASS");
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .arg("--dpi-lib")
+        .arg(&so)
+        .arg("--max-time")
+        .arg("1000")
+        .arg(&sv)
+        .output()
+        .expect("failed to run xezim");
+    let _ = std::fs::remove_file(&so);
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}\nstdout={stdout}");
+    assert!(stdout.contains("TEST_PASS"), "stdout={stdout}\nstderr={stderr}");
+    let warns: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("DPI open-array actual"))
+        .collect();
+    assert_eq!(
+        warns.len(),
+        1,
+        "expected exactly 1 fallback warning across loop iterations, got {warns:?}\nstderr={stderr}"
     );
 }

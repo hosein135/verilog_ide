@@ -1,9 +1,9 @@
 [package]
 name = "xezim"
-version = "0.10.3"
+version = "0.11.7"
 build = "src/build.rs"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "SystemVerilog bytecode interpreter (IEEE 1800-2023, with --sv2017 opt-out)."
 license = "MIT OR Apache-2.0"
 
@@ -19,22 +19,25 @@ rand = "0.8"
 # Local checkout at ./xezim-core or ../xezim-core? Run
 # `./scripts/use-local-core.sh` once (or use scripts/cargo-local.sh per
 # invocation) and plain `cargo build` uses it — no network, no git dep.
-# See "Modifying xezim-core" in README.md.
-xezim-core = { git = "https://github.com/aionhw/xezim-core.git", rev = "e15a759d2f9ad7725d159e40e9b0fd8fb75c6c88", default-features = false }
-sv-parser = { git = "https://github.com/aionhw/xezim-core.git", rev = "e15a759d2f9ad7725d159e40e9b0fd8fb75c6c88" }
+# See "Working on xezim-core" in docs/building.md and AGENTS.md.
+xezim-core = { git = "https://github.com/aionhw/xezim-core.git", rev = "5c78c90a5577fb930fc45a935d0fcc5faf278df6", default-features = false }
+sv-parser = { git = "https://github.com/aionhw/xezim-core.git", rev = "5c78c90a5577fb930fc45a935d0fcc5faf278df6" }
 libloading = "0.8"
 libffi = "3"
 libc = "0.2"
 serde = { version = "1", features = ["derive", "rc"] }
-bincode = "1.3"
+bincode = { version = "2", default-features = false, features = ["std", "serde"] }
 once_cell = "1.18"
 # JIT: enabled with `--features jit`. Kept optional to avoid adding the
 # cranelift build dependency to users who only want the interpreter.
-cranelift = { version = "0.134", optional = true }
-cranelift-jit = { version = "0.134", optional = true }
-cranelift-module = { version = "0.134", optional = true }
-cranelift-native = { version = "0.134", optional = true }
+cranelift = { version = "0.131", optional = true }
+cranelift-jit = { version = "0.131", optional = true }
+cranelift-module = { version = "0.131", optional = true }
+cranelift-native = { version = "0.131", optional = true }
 fst-writer = "0.3"
+# Checkpoint files (`$save`, `--save-at`). Same version xezim-core compresses
+# artifacts with, so no second copy is built.
+zstd = "0.14"
 # Inflate only, for the FST time-table repair in `fst_finish`. Already in the
 # tree via fst-writer, so this adds no build cost.
 miniz_oxide = "0.8"
@@ -50,22 +53,26 @@ miniz_oxide = "0.8"
 # mimalloc is the global allocator on Unix. On Windows GNU it faults during
 # process startup, so this IDE keeps the system allocator there.
 [target.'cfg(not(windows))'.dependencies]
-xezim-core = { git = "https://github.com/aionhw/xezim-core.git", rev = "e15a759d2f9ad7725d159e40e9b0fd8fb75c6c88", features = ["mimalloc-allocator"] }
+xezim-core = { git = "https://github.com/aionhw/xezim-core.git", rev = "5c78c90a5577fb930fc45a935d0fcc5faf278df6", features = ["mimalloc-allocator"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libffi = { version = "3", features = ["system"] }
 
+# IEEE 1800 §35.5.2: each call of an imported DPI task runs on its own
+# stack (src/compiler/simulator/dpi_task.rs). Stackful coroutines for
+# x86_64 and aarch64 on Linux (glibc and musl) and macOS alike; elsewhere the
+# nested-scheduler fallback runs (#290).
+[target.'cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+corosensei = { version = "0.3", default-features = false }
+
 [dev-dependencies]
+serde_json = "1"
 # `tests/gates/fst_roundtrip.rs` DECODES the FST dumps this crate writes, to
 # check var types, widths, aliases, values and the trailer's end_time. An FST
 # is block-compressed, so byte-level assertions cannot see any of that — and
 # shelling out to GTKWave's `fst2vcd` would put a system tool on the test path.
 # Reader half of the `fst-writer` above, same author and format revision.
 fst-reader = "0.17"
-# `tests/xtrace_conformance.rs` reads a zstd-compressed XTrace dump back to
-# check that its header declares the compression (XTrace §6.8). Same version
-# xezim-core writes the stream with.
-zstd = "0.13"
 
 [build-dependencies]
 cc = "1"
@@ -75,11 +82,23 @@ default = []
 # Per-instruction opcode/adjacent-pair histogram for fusion planning.
 # Off by default: the counting sits on the VM dispatch critical path.
 opcode-census = []
-jit = ["dep:cranelift", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
+# Check EVERY failed signal-name lookup against the input-port nets left out
+# by unobserved-port elision (validation runs; release builds check only the
+# resolution points that can plausibly reach one).
+elide-audit = []
+jit = ["dep:cranelift", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "xezim-core/native-layout"]
+# Build the VHDL regression group (tests/vhdl). Off in plain `cargo test`;
+# the VHDL CI workflow enables it when VHDL paths change.
+vhdl-tests = []
 
 # Vendored for the IDE. Upstream rustc warnings are not ours to fix.
 [lints.rust]
 warnings = "allow"
+
+[[test]]
+name = "vhdl"
+path = "tests/vhdl.rs"
+required-features = ["vhdl-tests"]
 
 [[bin]]
 name = "xezim"
@@ -114,3 +133,12 @@ panic = "abort"
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+# Optimize xezim-core (Value bit/slice arithmetic) and sv-parser (lexing/parsing
+# uvm_pkg.sv across UVM integration tests) during `cargo test`, while keeping
+# the xezim crate itself at opt-level = 0 for fast incremental test builds.
+[profile.test.package.xezim-core]
+opt-level = 2
+
+[profile.test.package.sv-parser]
+opt-level = 2

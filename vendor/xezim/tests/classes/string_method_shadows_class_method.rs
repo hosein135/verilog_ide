@@ -21,12 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn xezim_bin() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().expect("test exe path");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("xezim")
+    // Cargo names the binary it built for the integration tests.
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_xezim"))
 }
 
 fn run(src: &str) -> String {
@@ -96,7 +92,10 @@ fn class_compare_not_shadowed_by_string_builtin() {
         return;
     }
     // The user method must have actually executed.
-    assert!(out.contains("RAN=1"), "user compare() never ran; got:\n{out}");
+    assert!(
+        out.contains("RAN=1"),
+        "user compare() never ran; got:\n{out}"
+    );
     // Distinct tags -> unequal. The string builtin would stringify both
     // object handles (identical text) and return >= 0, masking the
     // mismatch.

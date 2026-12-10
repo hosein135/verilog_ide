@@ -191,7 +191,11 @@ endmodule
         out
     );
     assert!(out.iter().any(|l| l == "v=3"), "{:?}", out);
-    assert!(!out.iter().any(|l| l == "v=x"), "premature X print: {:?}", out);
+    assert!(
+        !out.iter().any(|l| l == "v=x"),
+        "premature X print: {:?}",
+        out
+    );
 }
 
 #[test]
@@ -237,12 +241,7 @@ module top;
   end
 endmodule
 "#,
-        &[
-            "p 15 8 8 15",
-            "asc 0 7 -1",
-            "p2 2 3",
-            "m2 3 1 0 4",
-        ],
+        &["p 15 8 8 15", "asc 0 7 -1", "p2 2 3", "m2 3 1 0 4"],
     );
 }
 
@@ -317,5 +316,30 @@ endmodule
         "observer must fire exactly once (no t0 pseudo-edge): {:?}",
         fires
     );
-    assert_eq!(fires[0], "FIRE T5000 y=0", "the single fire is the z->0 change");
+    assert_eq!(
+        fires[0], "FIRE T5000 y=0",
+        "the single fire is the z->0 change"
+    );
+}
+
+#[test]
+fn implicit_event_control_waits_for_its_input_to_change() {
+    // IEEE 1800-2023 §9.2.2.2.2: both blocks read the same undriven
+    // variable at startup, but only always_comb has a time-zero trigger.
+    expect(
+        r#"
+module top;
+  logic input_bit, from_star, from_comb;
+  always @* from_star = (input_bit === 1'bx);
+  always_comb from_comb = (input_bit === 1'bx);
+  initial begin
+    #1 $display("initial %b %b", from_star, from_comb);
+    input_bit = 0;
+    #1 $display("changed %b %b", from_star, from_comb);
+    $finish;
+  end
+endmodule
+"#,
+        &["initial x 1", "changed 0 0"],
+    );
 }

@@ -35,7 +35,13 @@ fn run(src: &str) -> String {
     let path = dir.join("tb.sv");
     std::fs::write(&path, src).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
-        .args(["--simulate", "-s", "top", path.to_str().unwrap(), "--no-cache"])
+        .args([
+            "--simulate",
+            "-s",
+            "top",
+            path.to_str().unwrap(),
+            "--no-cache",
+        ])
         .env("XEZIM_PROFILE_TIMING", "1")
         .output()
         .expect("run xezim");
@@ -78,7 +84,7 @@ endmodule
 "#);
     // 1<<3 and 1<<5; an X shift amount yields an all-X result. Reference-verified.
     assert!(
-        text.contains("R v0_3=8 v1_5=20 vx=x"),
+        text.contains("R v0_3=8 v1_5=20 vx=xxxx"),
         "inlined helper produced wrong values:\n{text}"
     );
     // And the loop must be COMPILED — that is the whole point.

@@ -57,7 +57,11 @@ module top;
 endmodule
 "#;
     let sim = simulate(src, 200).expect("simulate failed");
-    assert_eq!(u(&sim, "woke_on_sibling"), 0, "a sibling element must not wake it");
+    assert_eq!(
+        u(&sim, "woke_on_sibling"),
+        0,
+        "a sibling element must not wake it"
+    );
     assert_eq!(u(&sim, "t_one"), 20, "@ev[1] resumes when ev[1] fires");
     assert_eq!(u(&sim, "t_two"), 30, "@ev[2] likewise");
 }
@@ -80,8 +84,16 @@ module top;
 endmodule
 "#;
     let sim = simulate(src, 200).expect("simulate failed");
-    assert_eq!(u(&sim, "t_trig"), 10, "wait(ev[1].triggered) completes at the trigger");
-    assert_eq!(u(&sim, "n_always"), 2, "always @(ev[1]) fires once per trigger");
+    assert_eq!(
+        u(&sim, "t_trig"),
+        10,
+        "wait(ev[1].triggered) completes at the trigger"
+    );
+    assert_eq!(
+        u(&sim, "n_always"),
+        2,
+        "always @(ev[1]) fires once per trigger"
+    );
 }
 
 /// A class-property event driven and waited on from OUTSIDE the class.
@@ -108,8 +120,16 @@ module top;
 endmodule
 "#;
     let sim = simulate(src, 200).expect("simulate failed");
-    assert_eq!(u(&sim, "t_at"), 20, "@(h.ce) blocks until the handle's event fires");
-    assert_eq!(u(&sim, "t_trig"), 20, "and .triggered reads through the handle");
+    assert_eq!(
+        u(&sim, "t_at"),
+        20,
+        "@(h.ce) blocks until the handle's event fires"
+    );
+    assert_eq!(
+        u(&sim, "t_trig"),
+        20,
+        "and .triggered reads through the handle"
+    );
 }
 
 /// Two instances of the same class have INDEPENDENT events — the per-instance
@@ -159,7 +179,11 @@ module top;
 endmodule
 "#;
     let sim = simulate(src, 200).expect("simulate failed");
-    assert_eq!(u(&sim, "t_woke"), 30, "the caller's waiter resumes at the ref trigger");
+    assert_eq!(
+        u(&sim, "t_woke"),
+        30,
+        "the caller's waiter resumes at the ref trigger"
+    );
 }
 
 /// §15.5.4: after `e1 = e2` the two names denote ONE object — a waiter on
@@ -217,6 +241,49 @@ endmodule
     assert_eq!(u(&sim, "int_eq"), 1, "ordinary integral == is unaffected");
 }
 
+/// §15.5.5: after `h1.ce = h2.ce` the two class properties name one event
+/// object and compare equal. A nulled property equals null and another
+/// nulled property; a live one equals neither.
+#[test]
+fn class_event_assignment_compares_by_object() {
+    let src = r#"
+module top;
+  class holder;
+    event ce;
+    function logic same(holder o); return this.ce == o.ce; endfunction
+  endclass
+  holder h1, h2, h3, h4;
+  logic distinct, merged, differ, via_this, live_null, nulled, nulls_eq, rebound, rebound_null;
+  initial begin
+    h1 = new(); h2 = new(); h3 = new(); h4 = new();
+    distinct = (h1.ce == h2.ce);
+    h1.ce = h2.ce;
+    merged = (h1.ce == h2.ce);
+    differ = (h1.ce != h2.ce);
+    via_this = h1.same(h2);
+    live_null = (h1.ce == null);
+    h3.ce = null;
+    h4.ce = null;
+    nulled = (h3.ce == null);
+    nulls_eq = (h3.ce == h4.ce);
+    h3.ce = h2.ce;
+    rebound = (h3.ce == h1.ce);
+    rebound_null = (h3.ce == null);
+  end
+endmodule
+"#;
+    let sim = simulate(src, 20).expect("simulate failed");
+    assert_eq!(u(&sim, "distinct"), 0, "distinct objects are not equal");
+    assert_eq!(u(&sim, "merged"), 1, "the assignment shares one object");
+    assert_eq!(u(&sim, "differ"), 0, "!= agrees with ==");
+    assert_eq!(u(&sim, "via_this"), 1, "so does `this.ce` in a method");
+    assert_eq!(u(&sim, "live_null"), 0, "a live event is not null");
+    assert_eq!(u(&sim, "nulled"), 1, "a nulled event equals null");
+    assert_eq!(u(&sim, "nulls_eq"), 1, "two nulled events are equal");
+    assert_eq!(u(&sim, "rebound"), 1, "a nulled event can take an object");
+    assert_eq!(u(&sim, "rebound_null"), 0, "and is then not null");
+}
+
 /// The behaviours that already worked and must keep working: a plain event,
 /// `.triggered` scoping to one slot, `->>` deferring to the NBA region, and
 /// N triggers in one slot waking a waiter once.
@@ -241,9 +308,65 @@ module top;
 endmodule
 "#;
     let sim = simulate(src, 200).expect("simulate failed");
-    assert_eq!(u(&sim, "n_wakes"), 2, "one wake per slot, then the ->> wake");
+    assert_eq!(
+        u(&sim, "n_wakes"),
+        2,
+        "one wake per slot, then the ->> wake"
+    );
     assert_eq!(u(&sim, "woke"), 20, "the ->> trigger landed at t=20");
-    assert_eq!(u(&sim, "trig_same_slot"), 1, ".triggered holds for the slot");
+    assert_eq!(
+        u(&sim, "trig_same_slot"),
+        1,
+        ".triggered holds for the slot"
+    );
     assert_eq!(u(&sim, "trig_next_slot"), 0, "and clears in the next one");
-    assert_eq!(u(&sim, "nb_seen_immediately"), 0, "->> does not resume a waiter inline");
+    assert_eq!(
+        u(&sim, "nb_seen_immediately"),
+        0,
+        "->> does not resume a waiter inline"
+    );
+}
+
+/// §15.5.1 / §26.3: an event declared in a PACKAGE is one synchronization
+/// object however it is named — `rt::ev` by scope resolution or `ev` through
+/// `import rt::*`. `-> rt::ev` parsed to the member chain `rt.ev`, which
+/// matched no declared event, so it toggled nothing and every waiter (scoped
+/// or imported) slept forever. Covers each trigger/wait spelling pair, `->>`
+/// (§15.5.2) and `.triggered` (§15.5.3) through the scoped name.
+#[test]
+fn package_event_scoped_and_imported_names_agree() {
+    let src = r#"
+`timescale 1ns/1ns
+package rt;
+  event e_ss, e_sb, e_bs, e_bb, e_nb;
+endpackage
+module top;
+  import rt::*;
+  int t_ss, t_sb, t_bs, t_bb, t_nb, trig_seen;
+  initial begin
+    fork
+      begin @(rt::e_ss); t_ss = $time; end
+      begin @(e_sb);     t_sb = $time; end
+      begin @(rt::e_bs); t_bs = $time; end
+      begin @(e_bb);     t_bb = $time; end
+      begin @(rt::e_nb); t_nb = $time; end
+    join_none
+    #10 -> rt::e_ss;
+    #10 -> rt::e_sb;
+    #10 -> e_bs;
+    #10 -> e_bb;
+    #10 ->> rt::e_nb;
+    #10 -> rt::e_ss; trig_seen = e_ss.triggered;
+    #5 $finish;
+  end
+endmodule
+"#;
+    let sim = simulate(src, 200).expect("simulate failed");
+    // Expected values from the reference simulator.
+    assert_eq!(u(&sim, "t_ss"), 10, "-> rt::ev wakes @(rt::ev)");
+    assert_eq!(u(&sim, "t_sb"), 20, "-> rt::ev wakes @(ev)");
+    assert_eq!(u(&sim, "t_bs"), 30, "-> ev wakes @(rt::ev)");
+    assert_eq!(u(&sim, "t_bb"), 40, "-> ev wakes @(ev)");
+    assert_eq!(u(&sim, "t_nb"), 50, "->> rt::ev wakes @(rt::ev)");
+    assert_eq!(u(&sim, "trig_seen"), 1, "-> rt::ev sets ev.triggered");
 }

@@ -21,12 +21,6 @@ pub struct WaveToolOutput {
     pub open_as_wave: bool,
 }
 
-pub async fn run_async(kind: WaveToolKind, input: PathBuf) -> Result<WaveToolOutput, String> {
-    tokio::task::spawn_blocking(move || run(kind, &input))
-        .await
-        .unwrap_or_else(|e| Err(format!("VCD tool task failed: {e}")))
-}
-
 pub fn run(kind: WaveToolKind, input: &Path) -> Result<WaveToolOutput, String> {
     match kind {
         WaveToolKind::Anonymize => anonymize(input),

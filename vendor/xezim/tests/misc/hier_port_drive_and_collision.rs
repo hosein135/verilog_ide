@@ -22,7 +22,13 @@ fn run(name: &str, src: &str) -> String {
     let path = dir.join(format!("{name}.sv"));
     std::fs::write(&path, src).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
-        .args(["--simulate", "-s", "tb_top", path.to_str().unwrap(), "--no-cache"])
+        .args([
+            "--simulate",
+            "-s",
+            "tb_top",
+            path.to_str().unwrap(),
+            "--no-cache",
+        ])
         .output()
         .expect("run xezim");
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -30,11 +36,7 @@ fn run(name: &str, src: &str) -> String {
     text
 }
 
-#[test]
-fn hierarchical_assign_drives_deep_input_through_unconnected_ports() {
-    let text = run(
-        "hier_drive",
-        r#"package pkt_defs;
+const HIER_DRIVE_SRC: &str = r#"package pkt_defs;
    typedef struct packed {
       logic [7:0]  payload;
       logic        strobe;
@@ -120,9 +122,30 @@ module tb_top;
       $finish;
    end
 endmodule
-"#,
-    );
+"#;
+
+#[test]
+fn hierarchical_assign_drives_deep_input_through_unconnected_ports() {
+    let text = run("hier_drive", HIER_DRIVE_SRC);
     assert!(text.contains("TEST_PASS"), "hierarchical drive:\n{text}");
+}
+
+/// The same drive onto ports declared as NETS (`input wire logic clk_i`).
+/// The multi-driver net fold counted the hierarchical assign and the port's
+/// connect assign as two drivers of one net and merged them on a single
+/// level of the alias chain, so the flop, reading another level, never
+/// clocked. §23.2.2.3 makes the `input logic` ports above nets too.
+#[test]
+fn hierarchical_assign_drives_deep_wire_input_through_unconnected_ports() {
+    let src = HIER_DRIVE_SRC
+        .replace("input  logic clk_i", "input  wire logic clk_i")
+        .replace("input  logic srst_i", "input  wire logic srst_i");
+    assert!(src.contains("input  wire logic clk_i"));
+    let text = run("hier_drive_wire", &src);
+    assert!(
+        text.contains("TEST_PASS"),
+        "hierarchical drive (wire ports):\n{text}"
+    );
 }
 
 #[test]
@@ -152,7 +175,10 @@ module tb_top;
 endmodule
 "#,
     );
-    assert!(text.contains("TEST_PASS"), "same-name identity actual:\n{text}");
+    assert!(
+        text.contains("TEST_PASS"),
+        "same-name identity actual:\n{text}"
+    );
 }
 
 /// §23.3.3: an EXPRESSION actual over a parent net named like the child's
@@ -189,8 +215,14 @@ endmodule
 "#,
     );
     // Child reads the PARENT d (src) through the substituted actual: src^1.
-    assert!(text.contains("CHILD d=11111110"), "child first sample:\n{text}");
-    assert!(text.contains("CHILD d=12121213"), "child second sample:\n{text}");
+    assert!(
+        text.contains("CHILD d=11111110"),
+        "child first sample:\n{text}"
+    );
+    assert!(
+        text.contains("CHILD d=12121213"),
+        "child second sample:\n{text}"
+    );
     // Parent reads its own d (== src), u1.d == src^1, q1 == previous u1.d.
     assert!(
         text.contains("TOP src=13131313 d=13131313 u1d=13131312 q1=12121213"),
@@ -254,7 +286,10 @@ module tb_top;
 endmodule
 "#,
     );
-    assert!(text.contains("TEST_PASS"), "shadowed hier-assign rhs:\n{text}");
+    assert!(
+        text.contains("TEST_PASS"),
+        "shadowed hier-assign rhs:\n{text}"
+    );
 }
 
 /// Two reference-verified mechanisms from one TB (§23.10.1 + §10.3.3):
@@ -305,5 +340,8 @@ module tb_top;
 endmodule
 "#,
     );
-    assert!(text.contains("TEST_PASS"), "delayed echo through bind:\n{text}");
+    assert!(
+        text.contains("TEST_PASS"),
+        "delayed echo through bind:\n{text}"
+    );
 }

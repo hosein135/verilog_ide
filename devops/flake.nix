@@ -1,24 +1,24 @@
 {
   description = "Verilog IDE development environment (nixpkgs 25.05)";
 
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-  };
-
+  # Package versions are pinned in ./.tack (tack). This flake has no inputs of
+  # its own, so `nix flake update` cannot move nixpkgs or rust-overlay.
+  # nixpkgs is NixOS 25.05. Move a pin with `tack update <name>`.
   outputs =
-    { self, nixpkgs, rust-overlay }:
+    { self, ... }@args:
     let
+      inputs = (import ./.tack) {
+        overrides = args.tackOverrides or { };
+      };
+      inherit (inputs) nixpkgs;
+      rustOverlay = inputs."rust-overlay";
       systems = [
         "x86_64-linux"
         "aarch64-linux"
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
+      forAllSystems = (import (nixpkgs + "/lib")).genAttrs systems;
     in
     {
       devShells = forAllSystems (
@@ -26,13 +26,13 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ (import rust-overlay) ];
+            overlays = [ (import rustOverlay) ];
           };
-          # xezim (vendored at vendor/xezim) requires rustc 1.92+.
-          # yavs (vendored at vendor/yavs) requires rustc 1.95+ for if-let guards
-          # and Atomic::try_update. 1.98.0 is the newest stable in the pinned rust-overlay.
-          # yavs is compiled by build.rs and needs clang for its VHPI shim.
-          rustToolchain = pkgs.rust-bin.stable."1.98.0".default;
+          # xezim on the vhd branch (vendor/xezim) requires rustc 1.100+.
+          # The rust-overlay pin in ./.tack is the revision previously recorded
+          # in flake.lock, which predates that release. Move it with
+          # `tack update rust-overlay`.
+          rustToolchain = pkgs.rust-bin.stable."1.100.0".default;
           linuxRuntimeLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [
             pkgs.libxkbcommon
             pkgs.fontconfig
@@ -78,7 +78,6 @@
             shellHook = ''
               export VERILOG_IDE_NIX=1
               export RUST_BACKTRACE=1
-              export ICED_BACKEND=tiny-skia
               export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
               export PKG_CONFIG_PATH="${pkgs.openssl.dev}/lib/pkgconfig:${pkgs.libffi.dev}/lib/pkgconfig:''${PKG_CONFIG_PATH:-}"
               ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''

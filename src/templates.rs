@@ -125,7 +125,7 @@ end architecture rtl;
     )
 }
 
-/// Testbench scaffold. yavs writes the FST from Run; the testbench does not call `$dumpfile`.
+/// Testbench scaffold. Run writes a `.vcd` with xezim; the testbench does not call `$dumpfile`.
 pub fn vhdl_testbench_template(name: &str) -> String {
     let safe = sanitize_ident(name);
     let dut = safe.trim_end_matches("_tb").to_string();
@@ -134,7 +134,7 @@ pub fn vhdl_testbench_template(name: &str) -> String {
 use ieee.std_logic_1164.all;
 use std.env.all;
 
--- {safe}.vhd — testbench (yavs writes {dut}.fst when you click Run)
+-- {safe}.vhd — testbench (xezim writes {dut}.vcd when you click Run)
 entity {safe} is
 end entity {safe};
 

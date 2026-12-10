@@ -1,31 +1,59 @@
 //! Declaration parsing (IEEE 1800-2017 §A.2)
 
-use super::Parser;
-use crate::ast::decl::*;
-use crate::ast::types::*;
-use crate::ast::stmt::VarDeclarator;
+use super::{Parser, compact_syntax_list};
 use crate::ast::Identifier;
+use crate::ast::decl::*;
+use crate::ast::stmt::VarDeclarator;
+use crate::ast::types::*;
 use crate::lexer::token::TokenKind;
 
-impl Parser {
+impl<'a> Parser<'a> {
     pub(super) fn parse_parameter_port_list(&mut self) -> Vec<ParameterDeclaration> {
         let mut params = Vec::new();
-        if self.eat(TokenKind::Hash).is_none() { return params; }
-        if self.eat(TokenKind::LParen).is_none() { return params; }
+        if self.eat(TokenKind::Hash).is_none() {
+            return params;
+        }
+        if self.eat(TokenKind::LParen).is_none() {
+            return params;
+        }
         loop {
-            if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) { break; }
+            if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
+                break;
+            }
+            // §A.1.3: without `parameter`/`localparam` an entry is a bare
+            // `name = value` or starts with a data type; a range or signing
+            // alone is an implicit type, which needs the keyword.
+            if crate::strict_checks()
+                && matches!(
+                    self.current_kind(),
+                    TokenKind::LBracket | TokenKind::KwSigned | TokenKind::KwUnsigned
+                )
+            {
+                self.error(
+                    "a parameter port declaration with only a range or signing needs the \
+                     `parameter` or `localparam` keyword (IEEE 1800-2017 §6.20.1, A.1.3)",
+                );
+            }
             params.push(self.parse_parameter_declaration());
-            if self.eat(TokenKind::Comma).is_none() { break; }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
         self.expect(TokenKind::RParen);
         params
     }
 
     pub(super) fn parse_parameter_declaration(&mut self) -> ParameterDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let local = match self.current_kind() {
-            TokenKind::KwParameter => { self.bump(); false }
-            TokenKind::KwLocalparam => { self.bump(); true }
+            TokenKind::KwParameter => {
+                self.bump();
+                false
+            }
+            TokenKind::KwLocalparam => {
+                self.bump();
+                true
+            }
             _ => false,
         };
         if self.at(TokenKind::KwType) {
@@ -34,7 +62,7 @@ impl Parser {
             // §6.20.3: a single `parameter type` may declare several comma-
             // separated type assignments — `parameter type A = int, B = X;`.
             loop {
-                let astart = self.current().span.start;
+                let astart = self.current_span().start;
                 let name = self.parse_identifier();
                 // IEEE 1800-2023 §6.20.2.1: `type T extends Base` constrains the
                 // type argument to a class derived from `Base`. Gated on
@@ -46,8 +74,15 @@ impl Parser {
                 };
                 let init = if self.eat(TokenKind::Assign).is_some() {
                     Some(self.parse_data_type())
-                } else { None };
-                assignments.push(TypeParamAssignment { name, extends, init, span: self.span_from(astart) });
+                } else {
+                    None
+                };
+                assignments.push(TypeParamAssignment {
+                    name,
+                    extends,
+                    init,
+                    span: self.span_from(astart),
+                });
                 // A comma followed by a new parameter/localparam/type keyword
                 // OR a data-type keyword ends this `type` declaration — e.g.
                 // `#(type TYPE = int, string FIELD = "x")` (UVM uvm_utils): the
@@ -55,22 +90,43 @@ impl Parser {
                 // assignment. A comma followed by a bare identifier stays a
                 // type-assignment continuation (`type A = int, B = bit`).
                 if self.at(TokenKind::Comma)
-                    && !matches!(self.peek_kind(),
-                        TokenKind::KwParameter | TokenKind::KwLocalparam | TokenKind::KwType
-                        | TokenKind::KwBit | TokenKind::KwLogic | TokenKind::KwReg
-                        | TokenKind::KwByte | TokenKind::KwShortint | TokenKind::KwInt
-                        | TokenKind::KwLongint | TokenKind::KwInteger | TokenKind::KwTime
-                        | TokenKind::KwReal | TokenKind::KwShortreal | TokenKind::KwRealtime
-                        | TokenKind::KwString | TokenKind::KwChandle | TokenKind::KwEvent
-                        | TokenKind::KwVoid | TokenKind::KwStruct | TokenKind::KwUnion
-                        | TokenKind::KwEnum)
+                    && !matches!(
+                        self.peek_kind(),
+                        TokenKind::KwParameter
+                            | TokenKind::KwLocalparam
+                            | TokenKind::KwType
+                            | TokenKind::KwBit
+                            | TokenKind::KwLogic
+                            | TokenKind::KwReg
+                            | TokenKind::KwByte
+                            | TokenKind::KwShortint
+                            | TokenKind::KwInt
+                            | TokenKind::KwLongint
+                            | TokenKind::KwInteger
+                            | TokenKind::KwTime
+                            | TokenKind::KwReal
+                            | TokenKind::KwShortreal
+                            | TokenKind::KwRealtime
+                            | TokenKind::KwString
+                            | TokenKind::KwChandle
+                            | TokenKind::KwEvent
+                            | TokenKind::KwVoid
+                            | TokenKind::KwStruct
+                            | TokenKind::KwUnion
+                            | TokenKind::KwEnum
+                    )
                 {
                     self.bump();
                 } else {
                     break;
                 }
             }
-            return ParameterDeclaration { local, kind: ParameterKind::Type { assignments }, span: self.span_from(start) };
+            return ParameterDeclaration {
+                local,
+                specparam: false,
+                kind: ParameterKind::Type { assignments },
+                span: self.span_from(start),
+            };
         }
         // Check if there's an explicit data type keyword or just an implicit type
         // "parameter integer X = ..." has explicit type
@@ -83,20 +139,36 @@ impl Parser {
         } else if self.at(TokenKind::LBracket) {
             // Implicit type with packed dimensions
             let dimensions = self.parse_packed_dimensions();
-            DataType::Implicit { signing: None, dimensions, span: self.span_from(start) }
+            DataType::Implicit {
+                signing: None,
+                dimensions,
+                span: self.span_from(start),
+            }
         } else {
             // No explicit type - implicit
-            DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
+            DataType::Implicit {
+                signing: None,
+                dimensions: Vec::new(),
+                span: self.span_from(start),
+            }
         };
         let mut assignments = Vec::new();
         loop {
-            let astart = self.current().span.start;
+            let astart = self.current_span().start;
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
                 Some(self.parse_expression())
-            } else { None };
-            assignments.push(ParamAssignment { name, dimensions, init, span: self.span_from(astart) });
+            } else {
+                None
+            };
+            assignments.push(ParamAssignment {
+                decl: crate::ast::binding::Bound::UNSET,
+                name,
+                dimensions,
+                init,
+                span: self.span_from(astart),
+            });
             // Don't consume comma if next token after comma starts a NEW
             // parameter declaration rather than another same-type assignment:
             //  - `parameter`/`localparam` keyword, or
@@ -105,16 +177,31 @@ impl Parser {
             //    because B is a bare identifier, handled by the default path).
             if self.at(TokenKind::Comma) {
                 let next = self.peek_kind();
-                if next == TokenKind::KwParameter || next == TokenKind::KwLocalparam
+                if next == TokenKind::KwParameter
+                    || next == TokenKind::KwLocalparam
                     || next == TokenKind::KwType
-                    || matches!(next,
-                        TokenKind::KwBit | TokenKind::KwLogic | TokenKind::KwReg |
-                        TokenKind::KwByte | TokenKind::KwShortint | TokenKind::KwInt |
-                        TokenKind::KwLongint | TokenKind::KwInteger | TokenKind::KwTime |
-                        TokenKind::KwReal | TokenKind::KwShortreal | TokenKind::KwRealtime |
-                        TokenKind::KwString | TokenKind::KwChandle | TokenKind::KwEvent |
-                        TokenKind::KwVoid | TokenKind::KwStruct | TokenKind::KwUnion |
-                        TokenKind::KwEnum)
+                    || matches!(
+                        next,
+                        TokenKind::KwBit
+                            | TokenKind::KwLogic
+                            | TokenKind::KwReg
+                            | TokenKind::KwByte
+                            | TokenKind::KwShortint
+                            | TokenKind::KwInt
+                            | TokenKind::KwLongint
+                            | TokenKind::KwInteger
+                            | TokenKind::KwTime
+                            | TokenKind::KwReal
+                            | TokenKind::KwShortreal
+                            | TokenKind::KwRealtime
+                            | TokenKind::KwString
+                            | TokenKind::KwChandle
+                            | TokenKind::KwEvent
+                            | TokenKind::KwVoid
+                            | TokenKind::KwStruct
+                            | TokenKind::KwUnion
+                            | TokenKind::KwEnum
+                    )
                 {
                     break;
                 }
@@ -125,7 +212,9 @@ impl Parser {
                 if matches!(next, TokenKind::Identifier | TokenKind::EscapedIdentifier)
                     && matches!(
                         self.peek_kind_n(2),
-                        TokenKind::Identifier | TokenKind::EscapedIdentifier | TokenKind::DoubleColon
+                        TokenKind::Identifier
+                            | TokenKind::EscapedIdentifier
+                            | TokenKind::DoubleColon
                     )
                 {
                     break;
@@ -135,15 +224,29 @@ impl Parser {
                 break;
             }
         }
-        ParameterDeclaration { local, kind: ParameterKind::Data { data_type, assignments }, span: self.span_from(start) }
+        ParameterDeclaration {
+            local,
+            specparam: false,
+            kind: ParameterKind::Data {
+                data_type,
+                assignments,
+            },
+            span: self.span_from(start),
+        }
     }
 
     fn looks_like_parameter_type_reference(&self) -> bool {
-        matches!(self.current_kind(), TokenKind::Identifier | TokenKind::EscapedIdentifier) &&
-            matches!(
-                self.peek_kind(),
-                TokenKind::Identifier | TokenKind::EscapedIdentifier | TokenKind::DoubleColon | TokenKind::Hash | TokenKind::LBracket
-            )
+        matches!(
+            self.current_kind(),
+            TokenKind::Identifier | TokenKind::EscapedIdentifier
+        ) && matches!(
+            self.peek_kind(),
+            TokenKind::Identifier
+                | TokenKind::EscapedIdentifier
+                | TokenKind::DoubleColon
+                | TokenKind::Hash
+                | TokenKind::LBracket
+        )
     }
 
     pub(super) fn parse_parameter_decl_stmt(&mut self) -> ParameterDeclaration {
@@ -153,7 +256,7 @@ impl Parser {
     }
 
     pub(super) fn parse_typedef_declaration(&mut self) -> TypedefDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwTypedef);
         if self.eat(TokenKind::KwClass).is_some() {
             let name = self.parse_identifier();
@@ -164,6 +267,7 @@ impl Parser {
                 dimensions: Vec::new(),
                 span: self.span_from(start),
                 forward: false, // forward CLASS — resolved via a class decl, not checked here
+                decl: Default::default(),
             };
         }
         // §6.18: KEYWORD-qualified forward form — `typedef struct T;`,
@@ -192,51 +296,81 @@ impl Parser {
                 dimensions: Vec::new(),
                 span: self.span_from(start),
                 forward: true,
+                decl: Default::default(),
             };
         }
         // IEEE 1800-2017 §6.18: bare forward type declaration `typedef name;`
         // (no type body) — promises a later full typedef. Multiple are legal.
         if (self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier))
-            && self.peek_kind() == TokenKind::Semicolon {
+            && self.peek_kind() == TokenKind::Semicolon
+        {
             let name = self.parse_identifier();
             self.expect(TokenKind::Semicolon);
             return TypedefDeclaration {
                 data_type: DataType::Void(self.span_from(start)),
-                name, dimensions: Vec::new(), span: self.span_from(start),
+                name,
+                dimensions: Vec::new(),
+                span: self.span_from(start),
                 forward: true,
+                decl: Default::default(),
             };
         }
         let data_type = self.parse_data_type();
         let name = self.parse_identifier();
         let dimensions = self.parse_unpacked_dimensions();
         self.expect(TokenKind::Semicolon);
-        TypedefDeclaration { data_type, name, dimensions, span: self.span_from(start), forward: false }
+        TypedefDeclaration {
+            data_type,
+            name,
+            dimensions,
+            span: self.span_from(start),
+            forward: false,
+            decl: Default::default(),
+        }
     }
 
     pub(super) fn parse_import_declaration(&mut self) -> ImportDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwImport);
         let mut items = Vec::new();
         loop {
-            let item_start = self.current().span.start;
+            let item_start = self.current_span().start;
             let package = self.parse_identifier();
             self.expect(TokenKind::DoubleColon);
-            let item = if self.eat(TokenKind::Star).is_some() { None }
-            else { Some(self.parse_identifier()) };
-            items.push(ImportItem { package, item, span: self.span_from(item_start) });
-            if self.eat(TokenKind::Comma).is_none() { break; }
+            let item = if self.eat(TokenKind::Star).is_some() {
+                None
+            } else {
+                Some(self.parse_identifier())
+            };
+            items.push(ImportItem {
+                package,
+                item,
+                span: self.span_from(item_start),
+            });
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
         self.expect(TokenKind::Semicolon);
-        ImportDeclaration { items, span: self.span_from(start) }
+        ImportDeclaration {
+            items,
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_dpi_import(&mut self) -> DPIImport {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwImport);
         self.expect(TokenKind::StringLiteral); // "DPI-C" etc
         let property = match self.current_kind() {
-            TokenKind::KwContext => { self.bump(); Some(DPIProperty::Context) }
-            TokenKind::KwPure => { self.bump(); Some(DPIProperty::Pure) }
+            TokenKind::KwContext => {
+                self.bump();
+                Some(DPIProperty::Context)
+            }
+            TokenKind::KwPure => {
+                self.bump();
+                Some(DPIProperty::Pure)
+            }
             _ => None,
         };
         // optional [c_identifier =]
@@ -250,11 +384,16 @@ impl Parser {
         } else {
             DPIProto::Task(self.parse_task_prototype())
         };
-        DPIImport { property, c_name, proto, span: self.span_from(start) }
+        DPIImport {
+            property,
+            c_name,
+            proto,
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_dpi_export(&mut self) -> DPIExport {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwExport);
         self.expect(TokenKind::StringLiteral);
         let mut c_name = None;
@@ -267,137 +406,186 @@ impl Parser {
         } else {
             DPIProto::Task(self.parse_task_prototype())
         };
-        DPIExport { c_name, proto, span: self.span_from(start) }
+        DPIExport {
+            c_name,
+            proto,
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_timeunits_declaration(&mut self) -> TimeunitsDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let mut unit = None;
         let mut precision = None;
         if self.eat(TokenKind::KwTimeunit).is_some() {
-            unit = Some(self.bump().text.clone());
+            let tok = self.bump();
+            unit = Some(self.token_text(tok).into_owned());
             if self.eat(TokenKind::Slash).is_some() {
-                precision = Some(self.bump().text.clone());
+                let tok = self.bump();
+                precision = Some(self.token_text(tok).into_owned());
             }
         } else if self.eat(TokenKind::KwTimeprecision).is_some() {
-            precision = Some(self.bump().text.clone());
+            let tok = self.bump();
+            precision = Some(self.token_text(tok).into_owned());
         }
         self.expect(TokenKind::Semicolon);
-        TimeunitsDeclaration { unit, precision, span: self.span_from(start) }
+        TimeunitsDeclaration {
+            unit,
+            precision,
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_data_declaration(&mut self) -> DataDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let const_kw = self.eat(TokenKind::KwConst).is_some();
         let var_kw = self.eat(TokenKind::KwVar).is_some();
         let lifetime = self.parse_optional_lifetime();
         // §6.8: `var name;` — the `var` keyword with no explicit type means the
         // identifier is the declarator (implicit `logic`), not a type name.
-        let data_type = if var_kw && self.at(TokenKind::Identifier)
-            && matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::Comma | TokenKind::Assign) {
-            DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
+        let data_type = if var_kw
+            && self.at(TokenKind::Identifier)
+            && matches!(
+                self.peek_kind(),
+                TokenKind::Semicolon | TokenKind::Comma | TokenKind::Assign
+            ) {
+            DataType::Implicit {
+                signing: None,
+                dimensions: Vec::new(),
+                span: self.span_from(start),
+            }
         } else {
             self.parse_data_type()
         };
         let declarators = self.parse_var_declarator_list();
         self.expect(TokenKind::Semicolon);
-        DataDeclaration { const_kw, var_kw, lifetime, data_type, declarators, span: self.span_from(start) }
+        DataDeclaration {
+            net_type: None,
+            const_kw,
+            var_kw,
+            lifetime,
+            data_type,
+            declarators,
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_var_declarator_list(&mut self) -> Vec<VarDeclarator> {
         let mut decls = Vec::new();
         loop {
-            let start = self.current().span.start;
+            let start = self.current_span().start;
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
                 Some(self.parse_expression())
-            } else { None };
-            decls.push(VarDeclarator { name, dimensions, init, span: self.span_from(start) });
-            if self.eat(TokenKind::Comma).is_none() { break; }
+            } else {
+                None
+            };
+            decls.push(VarDeclarator {
+                decl: crate::ast::binding::Bound::UNSET,
+                name,
+                dimensions,
+                init: init.map(Box::new),
+                span: self.span_from(start),
+            });
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
-        decls
+        compact_syntax_list(decls)
     }
 
     pub(super) fn parse_function_declaration(&mut self) -> FunctionDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let _virt = self.eat(TokenKind::KwVirtual).is_some();
         self.expect(TokenKind::KwFunction);
         let specifier = self.parse_optional_method_specifier();
         let lifetime = self.parse_optional_lifetime();
-        // §25.9: `virtual` at the RETURN-TYPE position can only start a
-        // virtual-interface type (`function automatic virtual bus_if #(4).drv
-        // get(...)`) — a virtual METHOD's keyword sits BEFORE `function` and
-        // was consumed above.
-        let return_type = if self.is_data_type_keyword() || self.at(TokenKind::KwVoid)
-            || self.at(TokenKind::KwVirtual) ||
-                            (self.at(TokenKind::Identifier) && (
-                                self.peek_kind() == TokenKind::Identifier ||
-                                (self.peek_kind() == TokenKind::DoubleColon
-                                    && self.peek_kind_n(2) != TokenKind::KwNew
-                                    && !self.scoped_name_is_the_method_name()) ||
-                                self.peek_kind() == TokenKind::Hash ||
-                                // `function automatic typedef_t [7:0] name(...)` — packed
-                                // dimension on a typedef-named return type.
-                                self.peek_kind() == TokenKind::LBracket
-                            )) {
-            self.parse_data_type()
-        } else if self.at(TokenKind::LBracket) {
-            // `function automatic [PtrW-1:0] name(...)` — implicit type
-            // (just packed dimensions, no leading type name).
-            let dims = self.parse_packed_dimensions();
-            DataType::Implicit { signing: None, dimensions: dims, span: self.span_from(start) }
-        } else {
-            DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
-        };
+        let return_type = self.parse_function_return_type(start);
         // Name can be 'new', a regular identifier, or class::method
         let name = self.parse_method_name();
-        let mut ports = self.parse_function_ports();
+        let default_args = self.eat_default_constructor_args(&name.name.name);
+        let mut ports = if default_args {
+            Vec::new()
+        } else {
+            self.parse_function_ports()
+        };
+        let ansi_ports = ports.len();
         self.expect(TokenKind::Semicolon);
         let mut items = Vec::new();
         let mut strict_body_ports = Vec::new();
-        while !self.at(TokenKind::KwEndfunction) && !self.at(TokenKind::Eof) {
-            if matches!(self.current_kind(),
-                TokenKind::KwInput | TokenKind::KwOutput | TokenKind::KwInout | TokenKind::KwRef) {
-                // §13.4.2 non-ANSI body ports fill `ports` for arg binding
-                // (ANSI functions already have a non-empty `ports` here).
-                self.parse_tf_body_ports(&mut ports, &mut strict_body_ports);
-            } else {
-                items.push(self.parse_statement());
-            }
+        // §11.13: a subroutine is a let scope; its ports hide outer lets.
+        self.push_let_scope();
+        for p in &ports {
+            self.hide_let_name(&p.name.name);
         }
+        // §13.3/§13.4: declaration clones share this body, including package
+        // and generic-class uses that need no instance rewrite.
+        crate::ast::cache::without_scope_caches(|| {
+            while !self.at(TokenKind::KwEndfunction) && !self.at(TokenKind::Eof) {
+                if matches!(
+                    self.current_kind(),
+                    TokenKind::KwInput | TokenKind::KwOutput | TokenKind::KwInout | TokenKind::KwRef
+                ) {
+                    // §13.4.2 non-ANSI body ports fill `ports` for arg binding
+                    // (ANSI functions already have a non-empty `ports` here).
+                    let n0 = ports.len();
+                    self.parse_tf_body_ports(&mut ports, &mut strict_body_ports);
+                    for i in n0..ports.len() {
+                        let n = ports[i].name.name.clone();
+                        self.hide_let_name(&n);
+                    }
+                } else {
+                    self.parse_block_item(&mut items);
+                }
+            }
+        });
+        self.pop_let_scope();
         self.expect(TokenKind::KwEndfunction);
         let endlabel = self.parse_end_label_checked(&name.name.name);
+        self.check_tf_body_redeclarations(&ports[ansi_ports..], &mut items);
         Self::merge_nonansi_port_types(&mut ports, &mut items);
-        FunctionDeclaration { lifetime, specifier, return_type, name, ports, items, endlabel, strict_body_ports, span: self.span_from(start) }
+        // §8.7: a class constructor takes its arguments in a port list only;
+        // its body has no tf_item_declaration.
+        if crate::strict_checks() && name.name.name == "new" && ports.len() > ansi_ports {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                "a class constructor cannot declare ports in its body (IEEE 1800-2017 §8.7)",
+                ports[ansi_ports].span,
+            ));
+        }
+        let items = compact_syntax_list(items);
+        FunctionDeclaration {
+            lifetime,
+            specifier,
+            return_type,
+            name,
+            ports,
+            items: items.into(),
+            endlabel,
+            strict_body_ports,
+            default_args,
+            decl: Default::default(),
+            span: self.span_from(start),
+        }
     }
 
-    /// Consume a non-ANSI task/function body port declaration
-    /// (`input integer x, y;`), recording the declared names for the
-    /// strict-check pass. Consumes exactly through the terminating `;` — the
-    /// same tokens the main path would have discarded into a `Null` statement,
-    /// so dropping the statement is behavior-neutral for elaboration.
-    pub(super) fn capture_tf_body_port(&mut self, out: &mut Vec<Identifier>) {
-        self.bump(); // direction keyword (input/output/inout/ref)
-        let mut bdepth = 0i32;
-        while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
-            match self.current_kind() {
-                TokenKind::LBracket => { bdepth += 1; self.bump(); }
-                TokenKind::RBracket => { bdepth -= 1; self.bump(); }
-                TokenKind::Identifier | TokenKind::EscapedIdentifier if bdepth == 0 => {
-                    // A declared name is an identifier at bracket-depth 0
-                    // immediately followed by a declarator terminator.
-                    if matches!(self.peek_kind(),
-                        TokenKind::Comma | TokenKind::Semicolon | TokenKind::Assign) {
-                        let tok = self.current();
-                        out.push(Identifier { name: tok.text.clone(), span: tok.span });
-                    }
-                    self.bump();
-                }
-                _ => { self.bump(); }
-            }
+    /// IEEE 1800-2023 §8.17: `function new(default);` — consumes the
+    /// `(default)` argument list of a constructor and reports it, so the
+    /// constructor takes its superclass constructor's arguments. Leaves the
+    /// cursor untouched for any other port list (or in 2017 mode).
+    pub(super) fn eat_default_constructor_args(&mut self, method_name: &str) -> bool {
+        if method_name == "new"
+            && crate::is_sv2023()
+            && self.at(TokenKind::LParen)
+            && self.peek_kind() == TokenKind::KwDefault
+            && self.peek_kind_n(2) == TokenKind::RParen
+        {
+            self.bump();
+            self.bump();
+            self.bump();
+            return true;
         }
-        self.eat(TokenKind::Semicolon);
+        false
     }
 
     /// Parse a NON-ANSI task/function body port declaration
@@ -412,21 +600,46 @@ impl Parser {
         ports: &mut Vec<FunctionPort>,
         _strict: &mut Vec<Identifier>,
     ) {
-        let start = self.current().span.start;
-        let direction = self.parse_optional_direction().unwrap_or(PortDirection::Input);
+        let start = self.current_span().start;
+        let direction = self
+            .parse_optional_direction()
+            .unwrap_or(PortDirection::Input);
         let var_kw = self.eat(TokenKind::KwVar).is_some();
         // Optional shared data type (implicit 1-bit when omitted, e.g. `input x;`).
+        // §13.4, A.2.7: a tf_port_declaration takes a data_type_or_implicit,
+        // and a user-defined type may carry packed dimensions (A.2.2.1:
+        // `type_identifier { packed_dimension }`), so `input s_t [1:0] in;`
+        // names the type `s_t`. Look past the bracket groups as a module's
+        // non-ANSI port declaration does: an identifier there is the port
+        // name; `input x [3:0];` is a port `x` with an unpacked dimension.
+        // Taking `s_t` as the port left `in;` behind as an expression
+        // statement, so the body's next declaration was reported as
+        // following a statement (§9.3.1).
         let data_type = if self.is_data_type_keyword() || self.at(TokenKind::KwVoid) {
             self.parse_data_type()
-        } else if self.at(TokenKind::Identifier)
-            && matches!(self.peek_kind(), TokenKind::Identifier | TokenKind::Hash | TokenKind::DoubleColon)
+        } else if matches!(self.current().kind, TokenKind::Identifier | TokenKind::EscapedIdentifier)
+            && (matches!(
+                self.peek_kind(),
+                TokenKind::Identifier
+                    | TokenKind::EscapedIdentifier
+                    | TokenKind::Hash
+                    | TokenKind::DoubleColon
+            ) || (self.peek_kind() == TokenKind::LBracket && self.dims_then_identifier(1)))
         {
             self.parse_data_type()
         } else if self.at(TokenKind::LBracket) {
             let dims = self.parse_packed_dimensions();
-            DataType::Implicit { signing: None, dimensions: dims, span: self.span_from(start) }
+            DataType::Implicit {
+                signing: None,
+                dimensions: dims,
+                span: self.span_from(start),
+            }
         } else {
-            DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
+            DataType::Implicit {
+                signing: None,
+                dimensions: Vec::new(),
+                span: self.span_from(start),
+            }
         };
         // One or more declarators sharing that direction+type.
         loop {
@@ -457,7 +670,7 @@ impl Parser {
     }
 
     pub(super) fn parse_task_declaration(&mut self) -> TaskDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let _virt = self.eat(TokenKind::KwVirtual).is_some();
         self.expect(TokenKind::KwTask);
         let specifier = self.parse_optional_method_specifier();
@@ -465,21 +678,167 @@ impl Parser {
         // Name can be 'new', a regular identifier, or class::method
         let name = self.parse_method_name();
         let mut ports = self.parse_function_ports();
+        let ansi_ports = ports.len();
         self.expect(TokenKind::Semicolon);
         let mut items = Vec::new();
         let mut strict_body_ports = Vec::new();
-        while !self.at(TokenKind::KwEndtask) && !self.at(TokenKind::Eof) {
-            if matches!(self.current_kind(),
-                TokenKind::KwInput | TokenKind::KwOutput | TokenKind::KwInout | TokenKind::KwRef) {
-                self.parse_tf_body_ports(&mut ports, &mut strict_body_ports);
-            } else {
-                items.push(self.parse_statement());
-            }
+        // §11.13: a subroutine is a let scope; its ports hide outer lets.
+        self.push_let_scope();
+        for p in &ports {
+            self.hide_let_name(&p.name.name);
         }
+        // §13.3/§13.4: declaration clones share this body, including package
+        // and generic-class uses that need no instance rewrite.
+        crate::ast::cache::without_scope_caches(|| {
+            while !self.at(TokenKind::KwEndtask) && !self.at(TokenKind::Eof) {
+                if matches!(
+                    self.current_kind(),
+                    TokenKind::KwInput | TokenKind::KwOutput | TokenKind::KwInout | TokenKind::KwRef
+                ) {
+                    let n0 = ports.len();
+                    self.parse_tf_body_ports(&mut ports, &mut strict_body_ports);
+                    for i in n0..ports.len() {
+                        let n = ports[i].name.name.clone();
+                        self.hide_let_name(&n);
+                    }
+                } else {
+                    self.parse_block_item(&mut items);
+                }
+            }
+        });
+        self.pop_let_scope();
         self.expect(TokenKind::KwEndtask);
         let endlabel = self.parse_end_label();
+        self.check_tf_body_redeclarations(&ports[ansi_ports..], &mut items);
         Self::merge_nonansi_port_types(&mut ports, &mut items);
-        TaskDeclaration { lifetime, specifier, name, ports, items, endlabel, strict_body_ports, span: self.span_from(start) }
+        let items = compact_syntax_list(items);
+        TaskDeclaration {
+            lifetime,
+            specifier,
+            name,
+            ports,
+            items: items.into(),
+            endlabel,
+            strict_body_ports,
+            decl: Default::default(),
+            span: self.span_from(start),
+        }
+    }
+
+    /// §23.2.2.1 / §13.3: in a subroutine body, a non-ANSI port declaration may
+    /// be completed by ONE later variable declaration of the same name. A
+    /// second variable declaration, or a port declaration that follows a
+    /// variable declaration of the name, declares it again. (Two port
+    /// declarations of one name are reported by the strict-check pass.)
+    fn check_tf_body_redeclarations(
+        &mut self,
+        body_ports: &[FunctionPort],
+        items: &mut Vec<super::super::ast::stmt::Statement>,
+    ) {
+        if crate::strict_checks() || crate::RELAX_DUPLICATE_DECLS.get() {
+            self.redeclarations(body_ports, items, "subroutine");
+        }
+    }
+
+    /// `XEZIM_RELAX_DUPLICATE_DECLS`: a repeated name in a `begin ... end` or
+    /// `fork ... join` block's declarations is ignored with a warning. Without
+    /// it a block is not checked.
+    pub(super) fn check_block_redeclarations(
+        &mut self,
+        items: &mut Vec<super::super::ast::stmt::Statement>,
+    ) {
+        if crate::RELAX_DUPLICATE_DECLS.get() {
+            self.redeclarations(&[], items, "block");
+        }
+    }
+
+    /// §3.13: a name already declared in a subroutine's or block's
+    /// declarations may not be declared again. An error; with
+    /// `XEZIM_RELAX_DUPLICATE_DECLS` a warning, and the second variable
+    /// declaration is dropped so the first's type and initializer stay (a
+    /// port declared after the variable is kept).
+    fn redeclarations(
+        &mut self,
+        body_ports: &[FunctionPort],
+        items: &mut Vec<super::super::ast::stmt::Statement>,
+        scope: &str,
+    ) {
+        use super::super::ast::stmt::StatementKind;
+        let relax = crate::RELAX_DUPLICATE_DECLS.get();
+        // (name, span start, statement and declarator index of a variable)
+        let mut decls: Vec<(&Identifier, Option<(usize, usize)>)> =
+            body_ports.iter().map(|p| (&p.name, None)).collect();
+        for (si, it) in items.iter().enumerate() {
+            if let StatementKind::VarDecl { declarators, .. }
+            | StatementKind::ParamDecl { declarators, .. } = &it.kind
+            {
+                decls.extend(
+                    declarators
+                        .iter()
+                        .enumerate()
+                        .map(|(di, d)| (&d.name, Some((si, di)))),
+                );
+            }
+        }
+        decls.sort_by_key(|(id, _)| id.span.start);
+        // name -> variable declarations seen so far
+        let mut vars: std::collections::HashMap<&str, u32> = Default::default();
+        let mut diags = Vec::new();
+        let mut dropped: Vec<(usize, usize)> = Vec::new();
+        for (id, var) in decls {
+            let n = vars.entry(id.name.as_str()).or_default();
+            let redeclared = match var {
+                None => *n > 0,
+                Some(_) => {
+                    *n += 1;
+                    *n > 1
+                }
+            };
+            if !redeclared {
+                continue;
+            }
+            diags.push(if relax {
+                if let Some(at) = var {
+                    dropped.push(at);
+                }
+                crate::diagnostics::Diagnostic::warning(
+                    format!(
+                        "'{}' is already declared in this {scope}; the second declaration is \
+                         ignored (IEEE 1800-2023 §3.13, XEZIM_RELAX_DUPLICATE_DECLS)",
+                        id.name
+                    ),
+                    id.span,
+                )
+            } else {
+                crate::diagnostics::Diagnostic::error(
+                    format!(
+                        "'{}' is already declared in this {scope} (IEEE 1800-2023 §3.13)",
+                        id.name
+                    ),
+                    id.span,
+                )
+            });
+        }
+        self.diagnostics.extend(diags);
+        if dropped.is_empty() {
+            return;
+        }
+        let mut si = 0;
+        items.retain_mut(|it| {
+            let here = si;
+            si += 1;
+            let (StatementKind::VarDecl { declarators, .. }
+            | StatementKind::ParamDecl { declarators, .. }) = &mut it.kind
+            else {
+                return true;
+            };
+            let mut di = 0;
+            declarators.retain(|_| {
+                di += 1;
+                !dropped.contains(&(here, di - 1))
+            });
+            !declarators.is_empty()
+        });
     }
 
     /// §13.3: the non-ANSI style may declare a port's DIRECTION and its DATA
@@ -488,14 +847,19 @@ impl Parser {
     /// LOCAL that shadowed the 1-bit implicit port. Merge such a declaration's
     /// type into the matching implicit-typed port and drop the statement.
     /// Only single-declarator, no-initializer declarations whose name matches
-    /// an IMPLICIT-typed port are merged — anything else really is a local.
+    /// an IMPLICIT-typed port are merged (a ranged port only by a ranged
+    /// vector declaration) — anything else really is a local.
     pub(super) fn merge_nonansi_port_types(
         ports: &mut [FunctionPort],
         items: &mut Vec<super::super::ast::stmt::Statement>,
     ) {
         use super::super::ast::stmt::StatementKind;
         items.retain(|it| {
-            let StatementKind::VarDecl { data_type, lifetime: None, declarators } = &it.kind
+            let StatementKind::VarDecl {
+                data_type,
+                lifetime: None,
+                declarators,
+            } = &it.kind
             else {
                 return true;
             };
@@ -507,12 +871,17 @@ impl Parser {
                 return true;
             }
             let Some(port) = ports.iter_mut().find(|p| {
-                p.name.name == d.name.name
-                    && matches!(&p.data_type, DataType::Implicit { dimensions, .. }
-                        if dimensions.is_empty())
+                p.name.name == d.name.name && matches!(&p.data_type, DataType::Implicit { .. })
             }) else {
                 return true;
             };
+            match (&port.data_type, data_type) {
+                (DataType::Implicit { dimensions, .. }, _) if dimensions.is_empty() => {}
+                // `input [3:0] x; reg [3:0] x;` — the vector declaration
+                // restates the port's range (§23.2.2.1).
+                (_, DataType::IntegerVector { dimensions, .. }) if !dimensions.is_empty() => {}
+                _ => return true,
+            }
             port.data_type = data_type.clone();
             false
         });
@@ -533,70 +902,159 @@ impl Parser {
     /// type is present the next token is that name instead
     /// (`function pkg::t_e cls::m();`), and this stays false.
     fn scoped_name_is_the_method_name(&self) -> bool {
-        matches!(
-            self.peek_kind_n(3),
-            TokenKind::LParen | TokenKind::Semicolon
-        )
+        // `a::b(`, and a longer chain `a::b::c(` (a nested class, §8.23).
+        let mut n = 1;
+        while self.peek_kind_n(n) == TokenKind::DoubleColon
+            && matches!(
+                self.peek_kind_n(n + 1),
+                TokenKind::Identifier | TokenKind::KwNew
+            )
+        {
+            n += 2;
+        }
+        n >= 3
+            && matches!(
+                self.peek_kind_n(n),
+                TokenKind::LParen | TokenKind::Semicolon
+            )
     }
 
     pub(super) fn parse_method_name(&mut self) -> TypeName {
-        let start = self.current().span.start;
-        let first = if self.at(TokenKind::KwNew) {
+        let start = self.current_span().start;
+        let mut name = if self.at(TokenKind::KwNew) {
             let tok = self.bump();
-            Identifier { name: tok.text.clone(), span: tok.span }
+            Identifier {
+                name: self.token_text(tok).into_owned(),
+                span: self.token_span(tok),
+            }
         } else {
             self.parse_identifier()
         };
-
-        if self.at(TokenKind::DoubleColon) {
+        // §8.24 out-of-block declaration, §8.23 class scope: the scope may
+        // name a nested class (`function int outer::inner::m(...)`), so every
+        // `::` link is a scope, the last name the method. Only one link was
+        // read, and the second `::` was a parse error (#617).
+        let mut scopes = Vec::new();
+        while self.at(TokenKind::DoubleColon) {
             self.bump();
-            let second = if self.at(TokenKind::KwNew) {
+            let next = if self.at(TokenKind::KwNew) {
                 let tok = self.bump();
-                Identifier { name: tok.text.clone(), span: tok.span }
+                Identifier {
+                    name: self.token_text(tok).into_owned(),
+                    span: self.token_span(tok),
+                }
             } else {
                 self.parse_identifier()
             };
-            TypeName { scope: Some(first), name: second, span: self.span_from(start) }
-        } else {
-            TypeName { scope: None, name: first, span: self.span_from(start) }
+            scopes.push(crate::ast::types::TypeScope {
+                name: std::mem::replace(&mut name, next),
+                type_args: Vec::new(),
+            });
+        }
+        TypeName {
+            scopes,
+            name,
+            span: self.span_from(start),
+            bound: Default::default(),
         }
     }
+    /// The return type of a function declaration or prototype: an explicit
+    /// `data_type_or_void`, an implicit type (`[7:0]` alone), or nothing.
+    /// IEEE 1800-2023 A.2.2.1: `data_type ::= ... | [ class_scope |
+    /// package_scope ] type_identifier { packed_dimension }`, so a
+    /// typedef-named return type may carry packed dimensions (`M [1:0]`).
+    /// Declarations and prototypes (`extern`, `pure virtual`, DPI imports and
+    /// exports) share this, so a return type accepted on a body-ful function
+    /// is accepted on its prototype too (#284).
+    fn parse_function_return_type(&mut self, start: usize) -> DataType {
+        // §25.9: `virtual` at the RETURN-TYPE position can only start a
+        // virtual-interface type (`function automatic virtual bus_if #(4).drv
+        // get(...)`) — a virtual METHOD's keyword sits BEFORE `function` and
+        // was consumed by the caller.
+        if self.is_data_type_keyword()
+            || self.at(TokenKind::KwVoid)
+            || self.at(TokenKind::KwVirtual)
+            || (self.at(TokenKind::Identifier)
+                && (self.peek_kind() == TokenKind::Identifier
+                    || (self.peek_kind() == TokenKind::DoubleColon
+                        && self.peek_kind_n(2) != TokenKind::KwNew
+                        && !self.scoped_name_is_the_method_name())
+                    || self.peek_kind() == TokenKind::Hash
+                    // `function automatic typedef_t [7:0] name(...)` — packed
+                    // dimension on a typedef-named return type.
+                    || self.peek_kind() == TokenKind::LBracket))
+        {
+            self.parse_data_type()
+        } else if self.at(TokenKind::LBracket) {
+            // `function automatic [PtrW-1:0] name(...)` — implicit type
+            // (just packed dimensions, no leading type name).
+            let dims = self.parse_packed_dimensions();
+            DataType::Implicit {
+                signing: None,
+                dimensions: dims,
+                span: self.span_from(start),
+            }
+        } else {
+            DataType::Implicit {
+                signing: None,
+                dimensions: Vec::new(),
+                span: self.span_from(start),
+            }
+        }
+    }
+
     /// Parse a function prototype (no body, no endfunction). Used for pure virtual.
     /// Syntax: `function [lifetime] [type] name(ports);`
     pub(super) fn parse_function_prototype(&mut self) -> FunctionDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let _virt = self.eat(TokenKind::KwVirtual).is_some();
         self.expect(TokenKind::KwFunction);
         let specifier = self.parse_optional_method_specifier();
 
         let lifetime = self.parse_optional_lifetime();
-        let return_type = if self.is_data_type_keyword() || self.at(TokenKind::KwVoid) ||
-                            (self.at(TokenKind::Identifier) && (
-                                self.peek_kind() == TokenKind::Identifier ||
-                                (self.peek_kind() == TokenKind::DoubleColon
-                                    && self.peek_kind_n(2) != TokenKind::KwNew
-                                    && !self.scoped_name_is_the_method_name()) ||
-                                self.peek_kind() == TokenKind::Hash
-                            )) {
-            self.parse_data_type()
-        } else {
-            DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
-        };
+        let return_type = self.parse_function_return_type(start);
         let name = self.parse_method_name();
-        let ports = self.parse_function_ports();
+        let default_args = self.eat_default_constructor_args(&name.name.name);
+        let ports = if default_args {
+            Vec::new()
+        } else {
+            self.parse_prototype_ports()
+        };
         self.expect(TokenKind::Semicolon);
-        FunctionDeclaration { lifetime, specifier, return_type, name, ports, items: Vec::new(), endlabel: None, strict_body_ports: Vec::new(), span: self.span_from(start) }
+        FunctionDeclaration {
+            lifetime,
+            specifier,
+            return_type,
+            name,
+            ports,
+            items: Default::default(),
+            endlabel: None,
+            strict_body_ports: Vec::new(),
+            default_args,
+            decl: Default::default(),
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_task_prototype(&mut self) -> TaskDeclaration {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwTask);
         let specifier = self.parse_optional_method_specifier();
         let lifetime = self.parse_optional_lifetime();
         let name = self.parse_method_name();
-        let ports = self.parse_function_ports();
+        let ports = self.parse_prototype_ports();
         self.expect(TokenKind::Semicolon);
-        TaskDeclaration { lifetime, specifier, name, ports, items: Vec::new(), endlabel: None, strict_body_ports: Vec::new(), span: self.span_from(start) }
+        TaskDeclaration {
+            lifetime,
+            specifier,
+            name,
+            ports,
+            items: Default::default(),
+            endlabel: None,
+            strict_body_ports: Vec::new(),
+            decl: Default::default(),
+            span: self.span_from(start),
+        }
     }
 
     pub(super) fn parse_param_value(&mut self) -> ParamValue {
@@ -605,7 +1063,10 @@ impl Parser {
         // not a type-parameter override. Defer to parse_expression in that case.
         let is_type_cast = (self.is_data_type_keyword() || self.at(TokenKind::KwVoid))
             && self.peek_kind() == TokenKind::IntegerLiteral
-            && self.tokens.get(self.pos + 1).map(|t| t.text.as_str()).unwrap_or("") == "'";
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| self.token_text(t) == "'");
         if (self.is_data_type_keyword() || self.at(TokenKind::KwVoid)) && !is_type_cast {
             ParamValue::Type(self.parse_data_type())
         } else if self.at(TokenKind::KwVirtual)
@@ -642,36 +1103,78 @@ impl Parser {
             args.push(self.parse_param_value());
             return args;
         }
-        if self.eat(TokenKind::LParen).is_none() { return args; }
-        if self.at(TokenKind::RParen) { self.bump(); return args; }
+        if self.eat(TokenKind::LParen).is_none() {
+            return args;
+        }
+        // Without the `#` this is a constructor's arguments, which may mix.
+        if _has_hash {
+            self.check_param_list_form();
+        }
+        if self.at(TokenKind::RParen) {
+            self.bump();
+            return args;
+        }
         loop {
-            if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) { break; }
-            // IEEE 1800-2023 §8.25.1 — `extends <base>#(.NAME(value), ...)` is
-            // the named form of parameter binding. We accept it here and drop
-            // the name (Elaboration matches positionally for now; recording
-            // the name would require widening `ClassExtends.args`).
+            if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
+                break;
+            }
+            // IEEE 1800-2017 §8.25 — `extends <base>#(.NAME(value), ...)` is
+            // the named form of parameter binding. Keep the name as a
+            // `NamedArg` (a type value as its `TypeLiteral`), so the value
+            // binds to NAME rather than to whichever parameter comes first.
             if self.eat(TokenKind::Dot).is_some() {
-                let _name = self.parse_identifier();
+                let name = self.parse_identifier();
                 self.expect(TokenKind::LParen);
                 if self.at(TokenKind::RParen) {
                     // `.NAME()` — empty binding; skip without pushing.
                     self.bump();
                 } else {
-                    args.push(self.parse_param_value());
+                    let start = self.current_span().start;
+                    let value = match self.parse_param_value() {
+                        ParamValue::Expr(e) => e,
+                        ParamValue::Type(dt) => crate::ast::expr::Expression::new(
+                            crate::ast::expr::ExprKind::TypeLiteral(Box::new(dt)),
+                            self.span_from(start),
+                        ),
+                    };
+                    args.push(ParamValue::Expr(crate::ast::expr::Expression::new(
+                        crate::ast::expr::ExprKind::NamedArg {
+                            name,
+                            expr: Some(Box::new(value)),
+                        },
+                        self.span_from(start),
+                    )));
                     self.expect(TokenKind::RParen);
                 }
             } else {
                 args.push(self.parse_param_value());
             }
-            if self.eat(TokenKind::Comma).is_none() { break; }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
         self.expect(TokenKind::RParen);
         args
     }
+    /// A prototype's ports (an `extern`, `pure virtual` or DPI import): a
+    /// formal may give only its type, `import "DPI-C" function int f(int);`
+    /// (A.2.7 footnote 28, #655).
+    fn parse_prototype_ports(&mut self) -> Vec<FunctionPort> {
+        let saved = std::mem::replace(&mut self.prototype_ports, true);
+        let ports = self.parse_function_ports();
+        self.prototype_ports = saved;
+        ports
+    }
+
     pub(super) fn parse_function_ports(&mut self) -> Vec<FunctionPort> {
         let mut ports = Vec::new();
-        if self.eat(TokenKind::LParen).is_none() { return ports; }
-        if self.at(TokenKind::RParen) { self.bump(); return ports; }
+        if self.eat(TokenKind::LParen).is_none() {
+            return ports;
+        }
+        if self.at(TokenKind::RParen) {
+            self.bump();
+            return ports;
+        }
         // §13.5.2: a formal whose direction is omitted takes the direction of
         // the PREVIOUS formal; only the first defaults to input. Defaulting
         // every one to input made `output logic [7:0] r0, r1, r2, r3` declare
@@ -680,15 +1183,31 @@ impl Parser {
         // updated one byte per column and nothing else).
         let mut prev_direction = PortDirection::Input;
         loop {
-            if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) { break; }
-            let start = self.current().span.start;
+            if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
+                break;
+            }
+            let start = self.current_span().start;
             let mut var_kw = self.eat(TokenKind::KwVar).is_some();
             let _const_kw = self.eat(TokenKind::KwConst).is_some();
-            if !var_kw && self.at(TokenKind::KwVar) { var_kw = self.eat(TokenKind::KwVar).is_some(); } // Handle var after const
-            let direction = self.parse_optional_direction().unwrap_or(prev_direction);
+            if !var_kw && self.at(TokenKind::KwVar) {
+                var_kw = self.eat(TokenKind::KwVar).is_some();
+            } // Handle var after const
+            let explicit_direction = self.parse_optional_direction();
+            let direction = explicit_direction.unwrap_or(prev_direction);
             prev_direction = direction;
             // §13.3: `input var int x` — `var` may follow the direction too.
-            if !var_kw && self.at(TokenKind::KwVar) { var_kw = self.eat(TokenKind::KwVar).is_some(); }
+            if !var_kw && self.at(TokenKind::KwVar) {
+                var_kw = self.eat(TokenKind::KwVar).is_some();
+            }
+            // §13.5 (1800-2023): a formal written with neither a data type
+            // nor a direction (`input int a, b`) takes the previous formal's
+            // data type; first, or with a direction, it is `logic`. It was left
+            // untyped, so `b` was not sized like `a` and an import passed it to
+            // C as an svLogic.
+            let inherited_type = ports
+                .last()
+                .filter(|_| explicit_direction.is_none() && !var_kw)
+                .map(|p| p.data_type.clone());
 
             // Handle `virtual interface <name>` port type (legacy form)
             // and the LRM 1800-2017 §25.9 form `virtual <iface_type>` /
@@ -720,19 +1239,42 @@ impl Parser {
                     let _modport = self.parse_identifier();
                 }
                 let name = self.parse_identifier();
-                let data_type = DataType::TypeReference { name: TypeName { scope: None, name: iface_name, span: self.span_from(start) }, dimensions: Vec::new(), type_args: Vec::new(), span: self.span_from(start) };
+                let data_type = DataType::TypeReference {
+                    name: TypeName {
+                        scopes: Vec::new(),
+                        name: iface_name,
+                        span: self.span_from(start),
+                        bound: Default::default(),
+                    },
+                    dimensions: Vec::new(),
+                    type_args: Vec::new(),
+                    span: self.span_from(start),
+                };
                 let dimensions = self.parse_unpacked_dimensions();
                 let default = if self.eat(TokenKind::Assign).is_some() {
                     Some(self.parse_expression())
-                } else { None };
-                ports.push(FunctionPort { direction, var_kw, data_type, name, dimensions, default, span: self.span_from(start) });
-                if self.eat(TokenKind::Comma).is_none() { break; }
+                } else {
+                    None
+                };
+                ports.push(FunctionPort {
+                    direction,
+                    var_kw,
+                    data_type,
+                    name,
+                    dimensions,
+                    default,
+                    span: self.span_from(start),
+                });
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
                 continue;
             }
 
             let data_type = if self.is_data_type_keyword() || self.at(TokenKind::KwVoid) {
                 self.parse_data_type()
-            } else if self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::LBracket
+            } else if self.at(TokenKind::Identifier)
+                && self.peek_kind() == TokenKind::LBracket
                 && self.peek_kind_n(2) == TokenKind::Dollar
                 && self.peek_kind_n(3) == TokenKind::RBracket
             {
@@ -745,18 +1287,35 @@ impl Parser {
                 // avoid the later `parse_identifier` consuming the `[`.
                 let name = self.parse_identifier();
                 let dimensions = self.parse_unpacked_dimensions();
-                let data_type = DataType::Implicit {
+                let data_type = inherited_type.unwrap_or_else(|| DataType::Implicit {
                     signing: None,
                     dimensions: Vec::new(),
                     span: self.span_from(start),
-                };
+                });
                 let default = if self.eat(TokenKind::Assign).is_some() {
                     Some(self.parse_expression())
-                } else { None };
-                ports.push(FunctionPort { direction, var_kw, data_type, name, dimensions, default, span: self.span_from(start) });
-                if self.eat(TokenKind::Comma).is_none() { break; }
+                } else {
+                    None
+                };
+                ports.push(FunctionPort {
+                    direction,
+                    var_kw,
+                    data_type,
+                    name,
+                    dimensions,
+                    default,
+                    span: self.span_from(start),
+                });
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
                 continue;
-            } else if self.at(TokenKind::Identifier) && matches!(self.peek_kind(), TokenKind::Identifier | TokenKind::Hash | TokenKind::DoubleColon) {
+            } else if self.at(TokenKind::Identifier)
+                && matches!(
+                    self.peek_kind(),
+                    TokenKind::Identifier | TokenKind::Hash | TokenKind::DoubleColon
+                )
+            {
                 self.parse_data_type()
             } else if self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::LBracket {
                 // `typedef_t [7:0] port_name` — user-defined type with packed
@@ -776,14 +1335,21 @@ impl Parser {
                             depth -= 1;
                             if depth == 0 {
                                 next_after = self.peek_kind_n(k + 2);
-                                break;
+                                // `u7_t [R-1:0][C-1:0] name`: several packed
+                                // dimension groups precede the port name —
+                                // keep scanning through consecutive groups.
+                                if next_after != TokenKind::LBracket {
+                                    break;
+                                }
                             }
                         }
                         TokenKind::Eof => break,
                         _ => {}
                     }
                     k += 1;
-                    if k > 64 { break; }
+                    if k > 64 {
+                        break;
+                    }
                 }
                 if matches!(next_after, TokenKind::Identifier) {
                     self.parse_data_type()
@@ -795,40 +1361,93 @@ impl Parser {
                     // port inline, mirroring the `name [$]` arm above.
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
-                    let data_type = DataType::Implicit {
+                    let data_type = inherited_type.unwrap_or_else(|| DataType::Implicit {
                         signing: None,
                         dimensions: Vec::new(),
                         span: self.span_from(start),
-                    };
+                    });
                     let default = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
-                    ports.push(FunctionPort { direction, var_kw, data_type, name, dimensions, default, span: self.span_from(start) });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    } else {
+                        None
+                    };
+                    ports.push(FunctionPort {
+                        direction,
+                        var_kw,
+                        data_type,
+                        name,
+                        dimensions,
+                        default,
+                        span: self.span_from(start),
+                    });
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                     continue;
                 }
             } else if self.at(TokenKind::LBracket) {
                 let dims = self.parse_packed_dimensions();
-                DataType::Implicit { signing: None, dimensions: dims, span: self.span_from(start) }
+                DataType::Implicit {
+                    signing: None,
+                    dimensions: dims,
+                    span: self.span_from(start),
+                }
             } else {
-                DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
+                inherited_type.unwrap_or_else(|| DataType::Implicit {
+                    signing: None,
+                    dimensions: Vec::new(),
+                    span: self.span_from(start),
+                })
             };
-            let name = self.parse_identifier();
+            // An unnamed formal of a prototype: a placeholder name by position.
+            let name = if self.prototype_ports
+                && matches!(
+                    self.current_kind(),
+                    TokenKind::RParen | TokenKind::Comma | TokenKind::LBracket
+                )
+                && !matches!(data_type, DataType::Implicit { .. })
+            {
+                Identifier {
+                    name: format!("__arg{}", ports.len()),
+                    span: self.current_span(),
+                }
+            } else {
+                self.parse_identifier()
+            };
             let dimensions = self.parse_unpacked_dimensions();
             let default = if self.eat(TokenKind::Assign).is_some() {
                 Some(self.parse_expression())
-            } else { None };
-            ports.push(FunctionPort { direction, var_kw, data_type, name, dimensions, default, span: self.span_from(start) });
-            if self.eat(TokenKind::Comma).is_none() { break; }
+            } else {
+                None
+            };
+            ports.push(FunctionPort {
+                direction,
+                var_kw,
+                data_type,
+                name,
+                dimensions,
+                default,
+                span: self.span_from(start),
+            });
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
         self.expect(TokenKind::RParen);
-        ports
+        compact_syntax_list(ports)
     }
 
     pub(super) fn parse_package_item(&mut self) -> Option<PackageItem> {
         match self.current_kind() {
-            TokenKind::KwParameter => Some(PackageItem::Parameter(self.parse_parameter_decl_stmt())),
-            TokenKind::KwLocalparam => Some(PackageItem::Parameter(self.parse_parameter_decl_stmt())),
+            TokenKind::KwTimeunit | TokenKind::KwTimeprecision => Some(PackageItem::TimeunitsDecl(
+                self.parse_timeunits_declaration(),
+            )),
+            TokenKind::KwParameter => {
+                Some(PackageItem::Parameter(self.parse_parameter_decl_stmt()))
+            }
+            TokenKind::KwLocalparam => {
+                Some(PackageItem::Parameter(self.parse_parameter_decl_stmt()))
+            }
             TokenKind::KwTypedef => Some(PackageItem::Typedef(self.parse_typedef_declaration())),
             TokenKind::KwFunction => Some(PackageItem::Function(self.parse_function_declaration())),
             TokenKind::KwTask => Some(PackageItem::Task(self.parse_task_declaration())),
@@ -847,14 +1466,20 @@ impl Parser {
                     // — modeled so a wildcard import only re-exposes nested
                     // imports the package actually EXPORTS (and, for
                     // wildcards, references). `*::*` records package "*".
-                    let start_sp = self.current().span.start;
+                    let start_sp = self.current_span().start;
                     self.bump(); // export
                     let mut items = Vec::new();
                     loop {
-                        let item_start = self.current().span.start;
+                        let item_start = self.current_span().start;
                         let package = if self.at(TokenKind::Star) {
                             self.bump();
-                            Identifier { name: "*".to_string(), span: crate::ast::Span { start: item_start, end: item_start } }
+                            Identifier {
+                                name: "*".to_string(),
+                                span: crate::ast::Span {
+                                    start: item_start,
+                                    end: item_start,
+                                },
+                            }
                         } else {
                             self.parse_identifier()
                         };
@@ -864,57 +1489,62 @@ impl Parser {
                         } else {
                             Some(self.parse_identifier())
                         };
-                        items.push(ImportItem { package, item, span: self.span_from(item_start) });
+                        items.push(ImportItem {
+                            package,
+                            item,
+                            span: self.span_from(item_start),
+                        });
                         if self.eat(TokenKind::Comma).is_none() {
                             break;
                         }
                     }
                     self.expect(TokenKind::Semicolon);
-                    Some(PackageItem::Export(ImportDeclaration { items, span: self.span_from(start_sp) }))
+                    Some(PackageItem::Export(ImportDeclaration {
+                        items,
+                        span: self.span_from(start_sp),
+                    }))
                 }
             }
             // §8.26: `interface class …` inside a package is a class.
-            TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass =>
-                Some(PackageItem::Class(self.parse_class_declaration())),
+            TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass => {
+                Some(PackageItem::Class(self.parse_class_declaration()))
+            }
             TokenKind::KwClass => Some(PackageItem::Class(self.parse_class_declaration())),
-            // IEEE 1800-2023 §19: covergroup at package scope. Parsed for
-            // syntactic acceptance, but not hosted as a PackageItem (no
-            // PackageItem::Covergroup variant; covergroup runtime lives in
-            // classes/modules). Returning Null prevents the loop from
-            // bumping past `endpackage`.
+            // §19.3: a covergroup declared in a package.
             TokenKind::KwCovergroup => {
-                let _ = self.parse_covergroup_declaration();
-                Some(PackageItem::Null)
+                Some(PackageItem::Covergroup(self.parse_covergroup_declaration()))
             }
             TokenKind::KwChecker => {
                 if let Some(ModuleItem::CheckerDeclaration(c)) = self.parse_module_item() {
                     Some(PackageItem::Checker(c))
-                } else { None }
+                } else {
+                    None
+                }
             }
             TokenKind::KwLet => {
                 if let Some(ModuleItem::LetDeclaration(l)) = self.parse_module_item() {
                     Some(PackageItem::Let(l))
-                } else { None }
+                } else {
+                    None
+                }
             }
             // §26.2: named property / sequence declarations at package
             // scope. Without these arms `property` was read as a type name
             // and every token after it derailed the whole package.
-            TokenKind::KwProperty => {
-                match self.parse_module_item() {
-                    Some(ModuleItem::PropertyDeclaration(pd)) => Some(PackageItem::Property(pd)),
-                    _ => Some(PackageItem::Null),
-                }
-            }
-            TokenKind::KwSequence => {
-                match self.parse_module_item() {
-                    Some(ModuleItem::SequenceDeclaration(sd)) => Some(PackageItem::Sequence(sd)),
-                    _ => Some(PackageItem::Null),
-                }
-            }
+            TokenKind::KwProperty => match self.parse_module_item() {
+                Some(ModuleItem::PropertyDeclaration(pd)) => Some(PackageItem::Property(pd)),
+                _ => Some(PackageItem::Null),
+            },
+            TokenKind::KwSequence => match self.parse_module_item() {
+                Some(ModuleItem::SequenceDeclaration(sd)) => Some(PackageItem::Sequence(sd)),
+                _ => Some(PackageItem::Null),
+            },
             TokenKind::KwNettype => {
                 if let Some(ModuleItem::NettypeDeclaration(n)) = self.parse_module_item() {
                     Some(PackageItem::Nettype(n))
-                } else { None }
+                } else {
+                    None
+                }
             }
             TokenKind::KwExtern => {
                 self.bump();
@@ -938,17 +1568,71 @@ impl Parser {
                     let task = self.parse_task_declaration();
                     Some(PackageItem::Task(task))
                 } else {
-                    // This shouldn't happen at package level in valid SV, but let's be safe.
-                    self.error("expected 'class', 'function', or 'task' after 'virtual'");
-                    self.bump();
-                    self.parse_package_item()
+                    // §25.9 / §26.2: a package may own a virtual-interface
+                    // variable; its instance binding is assigned at runtime.
+                    Some(PackageItem::Data(self.parse_data_declaration()))
                 }
             }
-            _ if self.is_data_type_keyword() || self.at(TokenKind::KwVar) || self.at(TokenKind::KwConst) =>
-                Some(PackageItem::Data(self.parse_data_declaration())),
+            // §26.2 / A.1.11: a package may declare nets. A net with an
+            // implicit data type (`wire [W-1:0] t;`, `wire t;`) went to the
+            // data-declaration parser, which needs an explicit type (#602).
+            // Parse it as a module item does and keep it as package data,
+            // as `wire logic [...] t;` already was.
+            _ if self.is_net_type_keyword() => match self.parse_module_item() {
+                Some(ModuleItem::NetDeclaration(n)) => Some(PackageItem::Data(DataDeclaration {
+                    net_type: Some(n.net_type),
+                    const_kw: false,
+                    var_kw: false,
+                    lifetime: None,
+                    data_type: n.data_type,
+                    declarators: n
+                        .declarators
+                        .into_iter()
+                        .map(|d| VarDeclarator {
+                            decl: crate::ast::binding::Bound::UNSET,
+                            // §6.6: an undriven net holds z (a supply net its
+                            // constant), where a package variable would start
+                            // at its type's default.
+                            init: Some(d.init.unwrap_or_else(|| {
+                                let fill = match n.net_type {
+                                    NetType::Supply1 => '1',
+                                    NetType::Supply0 => '0',
+                                    _ => 'z',
+                                };
+                                Box::new(crate::ast::expr::Expression::new(
+                                    crate::ast::expr::ExprKind::Number(
+                                        crate::ast::expr::NumberLiteral::UnbasedUnsized(fill),
+                                    ),
+                                    d.span,
+                                ))
+                            })),
+                            name: d.name,
+                            dimensions: d.dimensions,
+                            span: d.span,
+                        })
+                        .collect(),
+                    span: n.span,
+                })),
+                _ => Some(PackageItem::Null),
+            },
+            _ if self.is_data_type_keyword()
+                || self.at(TokenKind::KwVar)
+                || self.at(TokenKind::KwConst) =>
+            {
+                Some(PackageItem::Data(self.parse_data_declaration()))
+            }
             TokenKind::Identifier => Some(PackageItem::Data(self.parse_data_declaration())),
-            TokenKind::Directive => { self.bump(); self.parse_package_item() }
-            TokenKind::Semicolon => { self.bump(); self.parse_package_item() }
+            TokenKind::Directive => {
+                self.bump();
+                self.parse_package_item()
+            }
+            // A.1.11: `;` is an empty package item. It used to skip ahead to
+            // the next item, so at the end of a package the caller, given
+            // none, consumed `endpackage` itself (#658).
+            TokenKind::Semicolon => {
+                self.bump();
+                Some(PackageItem::Null)
+            }
             _ => None,
         }
     }

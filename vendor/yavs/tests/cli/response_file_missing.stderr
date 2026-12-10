@@ -1,4 +1,0 @@
-error[E0101]: cannot read response file `$TMP/nope.rsp`
-  |
-  = note: No such file or directory (os error 2)
-

@@ -4,8 +4,6 @@
 
 mod app;
 mod editor;
-mod fst_to_vcd;
-mod icons;
 mod language;
 mod project;
 mod sim;
@@ -15,6 +13,6 @@ mod vhdl_sim;
 mod wave_tools;
 mod waveform;
 
-fn main() -> iced::Result {
+fn main() -> Result<(), cpui::Error> {
     app::run()
 }

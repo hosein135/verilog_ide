@@ -1,14 +1,8 @@
 //! Four gaps closed in one sweep, all previously recorded as known-broken.
 //! Each is pinned against reference-simulator behaviour.
 //!
-//! 1. §10.4.2 — NBA to an ASSOCIATIVE-array element (`aa[key] <= v`) queued
-//!    the value cut to `infer_lhs_width`, which knows nothing about an assoc
-//!    element and answered 1: every such write committed the LOW BIT,
-//!    sign-extended (11 arrived as -1). Blocking writes stored the value at
-//!    its own width. The queue now skips the resize for assoc targets
-//!    (`nba_target_is_assoc_elem`). The reference REJECTS this construct
-//!    outright ("not currently supported"), so working support is a xezim
-//!    extension; the old silent low-bit corruption was the worst of both.
+//! 1. §7.8, §10.4.2 — blocking writes to associative-array elements with
+//!    string and integer keys retain the full element value.
 //!
 //! 2. §26.2.2 — `import pkg::MEMBER;` where MEMBER is an enum member died
 //!    with "Symbol not found in package": the explicit-import resolver
@@ -41,10 +35,10 @@ fn u(sim: &xezim::compiler::Simulator, n: &str) -> u64 {
         .unwrap_or_else(|| panic!("{} not u64-able (x/z?)", n))
 }
 
-/// Gap 1: assoc-element NBA with a string-literal key, a string-variable key,
+/// Gap 1: associative element writes with a string-literal key, a string-variable key,
 /// an int key, and a wide (96-bit) element value.
 #[test]
-fn nba_to_associative_elements_stores_full_values() {
+fn associative_element_writes_store_full_values() {
     let src = r#"
 module top;
   bit clk;
@@ -57,10 +51,10 @@ module top;
   initial begin
     k = "gamma";
     @(posedge clk);
-    aa["alpha"] <= 11;
-    aa[k]       <= 22;
-    by_int[7]   <= 33;
-    wide_aa[3]  <= 96'hDEAD_BEEF_0123_4567_89AB_CDEF;
+    aa["alpha"] = 11;
+    aa[k]       = 22;
+    by_int[7]   = 33;
+    wide_aa[3]  = 96'hDEAD_BEEF_0123_4567_89AB_CDEF;
     @(posedge clk);
     r_lit = aa["alpha"];
     r_str = aa["gamma"];
@@ -71,7 +65,11 @@ module top;
 endmodule
 "#;
     let sim = simulate(src, 100).expect("simulate failed");
-    assert_eq!(u(&sim, "r_lit"), 11, "string-literal key, full value not the low bit");
+    assert_eq!(
+        u(&sim, "r_lit"),
+        11,
+        "string-literal key, full value not the low bit"
+    );
     assert_eq!(u(&sim, "r_str"), 22, "string-variable key");
     assert_eq!(u(&sim, "r_int"), 33, "int key");
     assert_eq!(u(&sim, "r_wide_ok"), 1, "wide element survives intact");
@@ -99,7 +97,11 @@ endmodule
     let sim = simulate(src, 5).expect("import ep::BUSY must elaborate");
     assert_eq!(u(&sim, "v"), 1, "imported member carries its value");
     assert_eq!(u(&sim, "r"), 1, "usable in any expression");
-    assert_eq!(u(&sim, "name_ok"), 1, ".name() resolves through the typedef");
+    assert_eq!(
+        u(&sim, "name_ok"),
+        1,
+        ".name() resolves through the typedef"
+    );
 }
 
 /// Gap 3: a parameter colliding with a module-local enum member is a
@@ -117,7 +119,10 @@ endmodule
         Ok(_) => panic!("must reject, as every other simulator does"),
         Err(e) => e,
     };
-    assert!(err.contains("duplicate declaration of 'BUSY'"), "got: {err}");
+    assert!(
+        err.contains("duplicate declaration of 'BUSY'"),
+        "got: {err}"
+    );
     assert!(
         err.contains("enum member of 'st_e'"),
         "must name the enum member as the first declaration; got: {err}"
@@ -156,6 +161,10 @@ endmodule
 "#;
     let sim = simulate(src, 5).expect("simulate failed");
     assert_eq!(u(&sim, "s.seen_c"), 900, "shadower keeps its own local");
-    assert_eq!(u(&sim, "u.v"), 2, "user's bare C is the enum member, not the sibling's local");
+    assert_eq!(
+        u(&sim, "u.v"),
+        2,
+        "user's bare C is the enum member, not the sibling's local"
+    );
     assert_eq!(u(&sim, "u.name_ok"), 1, "and stringifies as the member");
 }

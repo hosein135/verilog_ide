@@ -19,8 +19,7 @@ impl ProjectLanguage {
 
     pub fn simulator(self) -> &'static str {
         match self {
-            Self::Verilog => "xezim",
-            Self::Vhdl => "yavs",
+            Self::Verilog | Self::Vhdl => "xezim",
         }
     }
 

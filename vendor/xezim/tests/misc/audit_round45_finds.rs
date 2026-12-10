@@ -40,7 +40,10 @@ module top;
 endmodule
 "#;
     let out = outs(&simulate(src, 10).expect("sim"));
-    assert!(out.contains("T|fe=4 first=3"), "outermost packed dim, left-to-right:\n{out}");
+    assert!(
+        out.contains("T|fe=4 first=3"),
+        "outermost packed dim, left-to-right:\n{out}"
+    );
 }
 
 /// Reference: `[  Hi]` (leading NULs as spaces), `[Hi]` for %0s, `[A B]`
@@ -58,7 +61,10 @@ module top;
 endmodule
 "#;
     let out = outs(&simulate(src, 10).expect("sim"));
-    assert!(out.contains("T|[  Hi][Hi][A B][ ]"), "packed %s widths:\n{out}");
+    assert!(
+        out.contains("T|[  Hi][Hi][A B][ ]"),
+        "packed %s widths:\n{out}"
+    );
     assert!(out.contains("T|[Hi]"), "string var stays minimal:\n{out}");
 }
 
@@ -127,7 +133,8 @@ fn feof_is_sticky_not_positional() {
     // run, and blanket `git add -A` commits kept re-tracking it.
     let tmp = std::env::temp_dir().join(format!("xezim_audit45_feof_{}.txt", std::process::id()));
     let tmp_path = tmp.to_string_lossy().replace('\\', "/");
-    let src = format!(r#"
+    let src = format!(
+        r#"
 module top;
   int fd, n, a, b;
   string line;
@@ -146,9 +153,67 @@ module top;
     $fclose(fd);
   end
 endmodule
-"#);
+"#
+    );
     let out = outs(&simulate(&src, 10).expect("sim"));
     let _ = std::fs::remove_file(&tmp);
-    assert!(out.contains("T|n=2 eof=0"), "no flag before a failed read:\n{out}");
-    assert!(out.contains("T|eof2=1"), "flag after the failed read:\n{out}");
+    assert!(
+        out.contains("T|n=2 eof=0"),
+        "no flag before a failed read:\n{out}"
+    );
+    assert!(
+        out.contains("T|eof2=1"),
+        "flag after the failed read:\n{out}"
+    );
+}
+
+/// §21.3.4.3, §21.3.8: file input spans lines. EOF records a read attempt,
+/// including a trailing whitespace directive looking for the next token.
+#[test]
+fn fscanf_directives_cross_lines_and_set_eof_on_attempted_read() {
+    let path = std::env::temp_dir().join(format!("xezim_fscanf_1376_{}.txt", std::process::id()));
+    let path_sv = path.to_string_lossy().replace('\\', "/");
+    let src = format!(
+        r#"
+module top;
+  int fd, n, a, b, loops;
+  byte c;
+  string word;
+  initial begin
+    fd = $fopen("{path_sv}", "w");
+    $fwrite(fd, "hello.hex\n");
+    $fclose(fd);
+    fd = $fopen("{path_sv}", "r");
+    loops = 0;
+    while (!$feof(fd) && loops < 3) begin
+      n = $fscanf(fd, "%s\n", word);
+      loops++;
+    end
+    $display("T|words=%0d n=%0d word=%s eof=%0d", loops, n, word, $feof(fd));
+    $fclose(fd);
+    fd = $fopen("{path_sv}", "w");
+    $fwrite(fd, "12\n34\n;!");
+    $fclose(fd);
+    fd = $fopen("{path_sv}", "r");
+    n = $fscanf(fd, "%d %d\n;", a, b);
+    $display("T|nums=%0d,%0d n=%0d eof=%0d", a, b, n, $feof(fd));
+    n = $fscanf(fd, "%c", c);
+    $display("T|last=%0d n=%0d eof=%0d", c, n, $feof(fd));
+    n = $fscanf(fd, "%c", c);
+    $display("T|past=%0d n=%0d eof=%0d", c, n, $feof(fd));
+    $fclose(fd);
+  end
+endmodule"#
+    );
+    let result = simulate(&src, 10);
+    let _ = std::fs::remove_file(path);
+    let out = outs(&result.expect("sim"));
+    for expected in [
+        "T|words=1 n=1 word=hello.hex eof=1",
+        "T|nums=12,34 n=2 eof=0",
+        "T|last=33 n=1 eof=0",
+        "T|past=33 n=-1 eof=1",
+    ] {
+        assert!(out.lines().any(|line| line == expected), "{out}");
+    }
 }

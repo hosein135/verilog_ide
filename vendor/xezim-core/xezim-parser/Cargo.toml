@@ -1,15 +1,15 @@
 [package]
 name = "sv-parser"
-version = "0.4.0"
+version = "0.11.7"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "SystemVerilog parser targeting IEEE 1800-2017/2023"
 license = "MIT OR Apache-2.0"
 keywords = ["systemverilog", "parser", "hdl", "verilog", "eda"]
 categories = ["parser-implementations", "development-tools"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1", optional = true }
 
 [features]
@@ -23,10 +23,6 @@ serde = ["dep:serde"]
 # Consumed by xevdb's Python wrapper (xevdb/src/xevdb/sv.py).
 json-cli = ["serde", "dep:serde_json"]
 
-# Vendored for the IDE. Upstream rustc warnings are not ours to fix.
-[lints.rust]
-warnings = "allow"
-
 [lib]
 name = "sv_parser"
 path = "src/lib.rs"
@@ -34,3 +30,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "sv-parse"
 path = "src/main.rs"
+
+# Vendored for the IDE. Upstream rustc warnings are not ours to fix.
+[lints.rust]
+warnings = "allow"

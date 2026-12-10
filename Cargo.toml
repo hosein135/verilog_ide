@@ -2,15 +2,17 @@
 name = "verilog-ide"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.100"
 description = "Desktop IDE for Verilog and VHDL"
 license = "MIT"
 authors = ["Verilog IDE"]
 
 [dependencies]
 anyhow = "1"
-# Vendored at vendor/xezim (https://github.com/aionhw/xezim @ 265595e6).
+# Vendored at vendor/xezim (https://github.com/aionhw/xezim vhd @ 2c126ca6).
+# VHDL lives on that branch; main does not include it. Paired core is 5c78c90a.
 xezim = { path = "vendor/xezim" }
+xezim-core = { path = "vendor/xezim-core", default-features = false }
 # Wellen is the VCD/FST/GHW engine used by Surfer
 # (vendored at vendor/surfer, https://gitlab.com/surfer-project/surfer @ v0.7.0).
 wellen = { version = "0.25", default-features = false }
@@ -18,15 +20,8 @@ wellen = { version = "0.25", default-features = false }
 vcd-anon = { path = "vendor/vcd-anon" }
 # Vendored at vendor/wave2saif (https://gitlab.com/surfer-project/wave2saif @ d89109c7).
 wave2saif = { path = "vendor/wave2saif" }
-iced = { version = "0.13.1", default-features = false, features = [
-    "tiny-skia",
-    "fira-sans",
-    "tokio",
-    "advanced",
-    "highlighter",
-] }
-rfd = { version = "0.15", default-features = false, features = ["tokio", "xdg-portal"] }
-tokio = { version = "1", features = ["rt"] }
+# CPU immediate-mode UI (https://github.com/DEEIX-AI/cpui).
+cpui = "0.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
@@ -45,8 +40,6 @@ exclude = [
     "vendor/surfer",
     "vendor/vcd-anon",
     "vendor/wave2saif",
-    # Own workspace. build.rs compiles the yavs binary from this tree.
-    "vendor/yavs",
 ]
 
 [target.'cfg(windows)'.build-dependencies]

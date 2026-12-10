@@ -18,7 +18,9 @@ fn passes(src: &str) -> bool {
     }
 }
 
-fn rejected(src: &str) -> bool { simulate(src, 100_000).is_err() }
+fn rejected(src: &str) -> bool {
+    simulate(src, 100_000).is_err()
+}
 
 #[test]
 fn group_a_implicit_cast1() {
@@ -153,7 +155,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast1 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast1 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -289,7 +294,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast2 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast2 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -425,7 +433,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast3 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast3 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -573,7 +584,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast4 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast4 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -782,7 +796,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast5 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast5 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -1067,7 +1084,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast6 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast6 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -1253,7 +1273,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast7 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast7 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -1425,7 +1448,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast8 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast8 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -1606,7 +1632,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast10 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast10 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -1767,7 +1796,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast11 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast11 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -2082,21 +2114,27 @@ initial begin
 
   $display("cast to large unsigned logic");
   $display("%d", dst1_u4l); if (dst1_u4l !== 12'd4089) failed = 1;
-  $display("%d", dst2_u4l); if (dst2_u4l !== 12'bzzzz00000111) failed = 1;
-  $display("%d", dst3_u4l); if (dst3_u4l !== 12'bzzzz11111001) failed = 1;
-  $display("%d", dst4_u4l); if (dst4_u4l !== 12'bzzzz00000111) failed = 1;
-  $display("%d", dst5_u4l); if (dst5_u4l !== 12'bzzzz11111001) failed = 1;
-  $display("%b", dst6_u4l); if (dst6_u4l !== 12'bzzzzx0z00111) failed = 1;
-  $display("%b", dst7_u4l); if (dst7_u4l !== 12'bzzzzx0z00111) failed = 1;
+  // The narrow-source u4l/s4l rows were transcribed with the z-filled
+  // upper bits two reference simulators produce; xezim now follows
+  // §23.3.3.6 (a port connection is an implicit continuous assignment), so
+  // a narrower 4-state actual EXTENDS to the input port width — zero-extend
+  // unsigned, sign-extend signed, x-extend a signed source whose sign bit
+  // is x. See tests/hierarchy/nested_modules_and_zpad.rs for the decision.
+  $display("%d", dst2_u4l); if (dst2_u4l !== 12'b000000000111) failed = 1;
+  $display("%d", dst3_u4l); if (dst3_u4l !== 12'b111111111001) failed = 1;
+  $display("%d", dst4_u4l); if (dst4_u4l !== 12'b000000000111) failed = 1;
+  $display("%d", dst5_u4l); if (dst5_u4l !== 12'b111111111001) failed = 1;
+  $display("%b", dst6_u4l); if (dst6_u4l !== 12'b0000x0z00111) failed = 1;
+  $display("%b", dst7_u4l); if (dst7_u4l !== 12'bxxxxx0z00111) failed = 1;
 
   $display("cast to large signed logic");
   $display("%d", dst1_s4l); if (dst1_s4l !== -12'sd7) failed = 1;
-  $display("%d", dst2_s4l); if (dst2_s4l !== 12'bzzzz00000111) failed = 1;
-  $display("%d", dst3_s4l); if (dst3_s4l !== 12'bzzzz11111001) failed = 1;
-  $display("%d", dst4_s4l); if (dst4_s4l !== 12'bzzzz00000111) failed = 1;
-  $display("%d", dst5_s4l); if (dst5_s4l !== 12'bzzzz11111001) failed = 1;
-  $display("%b", dst6_s4l); if (dst6_s4l !== 12'bzzzzx0z00111) failed = 1;
-  $display("%b", dst7_s4l); if (dst7_s4l !== 12'bzzzzx0z00111) failed = 1;
+  $display("%d", dst2_s4l); if (dst2_s4l !== 12'b000000000111) failed = 1;
+  $display("%d", dst3_s4l); if (dst3_s4l !== 12'b111111111001) failed = 1;
+  $display("%d", dst4_s4l); if (dst4_s4l !== 12'b000000000111) failed = 1;
+  $display("%d", dst5_s4l); if (dst5_s4l !== 12'b111111111001) failed = 1;
+  $display("%b", dst6_s4l); if (dst6_s4l !== 12'b0000x0z00111) failed = 1;
+  $display("%b", dst7_s4l); if (dst7_s4l !== 12'bxxxxx0z00111) failed = 1;
 
   if (failed)
     $display("FAILED");
@@ -2106,7 +2144,10 @@ end
 
 endmodule
 "#;
-    assert!(passes(SRC), "implicit_cast12 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "implicit_cast12 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -2418,7 +2459,10 @@ module test();
 
 endmodule // test
 "#;
-    assert!(passes(SRC), "sv_cast_integer must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "sv_cast_integer must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -2468,7 +2512,10 @@ module test();
 
 endmodule // test
 "#;
-    assert!(passes(SRC), "sv_cast_integer2 must print PASSED and never FAILED");
+    assert!(
+        passes(SRC),
+        "sv_cast_integer2 must print PASSED and never FAILED"
+    );
 }
 
 #[test]
@@ -2485,7 +2532,10 @@ end
 
 endmodule
 "#;
-    assert!(rejected(SRC), "br_gh130a is an illegal cast and must be rejected");
+    assert!(
+        rejected(SRC),
+        "br_gh130a is an illegal cast and must be rejected"
+    );
 }
 
 #[test]
@@ -2502,7 +2552,10 @@ end
 
 endmodule
 "#;
-    assert!(rejected(SRC), "br_gh265 is an illegal cast and must be rejected");
+    assert!(
+        rejected(SRC),
+        "br_gh265 is an illegal cast and must be rejected"
+    );
 }
 
 #[test]
@@ -2517,5 +2570,8 @@ assign enum_value = 1;
 
 endmodule
 "#;
-    assert!(rejected(SRC), "br_gh386c is an illegal cast and must be rejected");
+    assert!(
+        rejected(SRC),
+        "br_gh386c is an illegal cast and must be rejected"
+    );
 }

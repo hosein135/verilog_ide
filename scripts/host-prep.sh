@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host preflight sourced by run.sh.
 # Git + curl install, git work-tree repair, free-disk checks, and Nix version
-# selection. Sized for the Verilog IDE Nix shell (Rust, iced, vendored simulators).
+# selection. Sized for the Verilog IDE Nix shell (Rust, CPUI, vendored simulators).
 #
 # Expects the caller to define info, warn, and error.
 
@@ -105,7 +105,7 @@ host_file_hash() {
 
 # Exact Nix-env marker run.sh writes under ~/.cache/verilog-ide/<flake hash>/ready.
 host_nix_ready_marker() {
-    local flake_dir="$1" root key web
+    local flake_dir="$1" root key web pins
     [ -n "${flake_dir}" ] && [ -f "${flake_dir}/flake.nix" ] || return 1
     root="${SYSTEM_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/verilog-ide}"
     web="none"
@@ -113,7 +113,8 @@ host_nix_ready_marker() {
         web="$(host_file_hash "${flake_dir}/web-shell.nix")" || web="none"
     fi
     key="$(host_file_hash "${flake_dir}/flake.nix")" || return 1
-    printf '%s\n' "${root}/${key}-${web}/ready"
+    pins="$(host_file_hash "${flake_dir}/.tack/pins.lock.json")" || return 1
+    printf '%s\n' "${root}/${key}-${web}-${pins}/ready"
 }
 
 # Ciel enables each family as a non-empty directory (often a symlink) under PDK_ROOT.
@@ -761,6 +762,9 @@ host_prepare_git() {
     host_configure_git_worktree "${dir}"
     for rel in \
         devops/flake.nix \
+        devops/.tack/default.nix \
+        devops/.tack/pins.toml \
+        devops/.tack/pins.lock.json \
         run.sh
     do
         host_restore_tracked_file "${dir}" "${rel}" true || return 1

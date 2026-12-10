@@ -1,7 +1,6 @@
-//! Verilog / SystemVerilog syntax highlighter for the iced text editor.
+//! Verilog, SystemVerilog, and VHDL syntax spans for the CPUI text editor.
 
-use iced::advanced::text::highlighter::{self, Format};
-use iced::{Color, Font};
+use cpui::Color;
 use std::ops::Range;
 use std::path::Path;
 
@@ -48,28 +47,17 @@ pub enum TokenKind {
 pub struct Highlight(TokenKind);
 
 impl Highlight {
-    pub fn to_format(&self) -> Format<Font> {
-        Format {
-            color: Some(self.color()),
-            font: None,
-        }
-    }
-
     fn color(self) -> Color {
         match self.0 {
-            TokenKind::Comment => Color::from_rgb(0.34, 0.46, 0.40),
-            TokenKind::Directive => Color::from_rgb(0.05, 0.40, 0.52),
-            TokenKind::String => Color::from_rgb(0.62, 0.32, 0.05),
-            TokenKind::Number => Color::from_rgb(0.08, 0.45, 0.28),
-            TokenKind::Keyword => Color::from_rgb(0.68, 0.26, 0.08),
-            TokenKind::SystemTask => Color::from_rgb(0.12, 0.32, 0.66),
-            TokenKind::Operator => Color::from_rgb(0.25, 0.32, 0.38),
+            TokenKind::Comment => Color { r: 0.34, g: 0.46, b: 0.40, a: 1.0 },
+            TokenKind::Directive => Color { r: 0.05, g: 0.40, b: 0.52, a: 1.0 },
+            TokenKind::String => Color { r: 0.62, g: 0.32, b: 0.05, a: 1.0 },
+            TokenKind::Number => Color { r: 0.08, g: 0.45, b: 0.28, a: 1.0 },
+            TokenKind::Keyword => Color { r: 0.68, g: 0.26, b: 0.08, a: 1.0 },
+            TokenKind::SystemTask => Color { r: 0.12, g: 0.32, b: 0.66, a: 1.0 },
+            TokenKind::Operator => Color { r: 0.25, g: 0.32, b: 0.38, a: 1.0 },
         }
     }
-}
-
-pub fn format_highlight(highlight: &Highlight, _theme: &iced::Theme) -> Format<Font> {
-    highlight.to_format()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,73 +66,19 @@ struct ParseState {
     string: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settings {
-    pub enabled: bool,
-    pub rust: bool,
-    pub vhdl: bool,
-}
-
-#[derive(Debug)]
-pub struct VerilogHighlighter {
-    settings: Settings,
-    current_line: usize,
-    snapshots: Vec<ParseState>,
-}
-
-impl highlighter::Highlighter for VerilogHighlighter {
-    type Settings = Settings;
-    type Highlight = Highlight;
-    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Self::Highlight)>;
-
-    fn new(settings: &Self::Settings) -> Self {
-        Self {
-            settings: settings.clone(),
-            current_line: 0,
-            snapshots: vec![ParseState::default()],
+/// Byte ranges in `text` that should be colored. VHDL files use VHDL keywords.
+pub fn highlight_spans(text: &str, vhdl: bool) -> Vec<(Range<usize>, Color)> {
+    let mut state = ParseState::default();
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        for (range, highlight) in highlight_line(body, &mut state, false, vhdl) {
+            out.push((offset + range.start..offset + range.end, highlight.color()));
         }
+        offset += line.len();
     }
-
-    fn update(&mut self, new_settings: &Self::Settings) {
-        self.settings = new_settings.clone();
-        self.change_line(0);
-    }
-
-    fn change_line(&mut self, line: usize) {
-        self.snapshots.truncate(line + 1);
-        if self.snapshots.is_empty() {
-            self.snapshots.push(ParseState::default());
-        }
-        self.current_line = line;
-    }
-
-    fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        if !self.settings.enabled {
-            self.current_line += 1;
-            return Vec::new().into_iter();
-        }
-
-        let mut state = *self
-            .snapshots
-            .last()
-            .unwrap_or(&ParseState::default());
-
-        let spans = highlight_line(
-            line,
-            &mut state,
-            self.settings.rust,
-            self.settings.vhdl,
-        );
-
-        self.snapshots.push(state);
-        self.current_line += 1;
-
-        spans.into_iter().collect::<Vec<_>>().into_iter()
-    }
-
-    fn current_line(&self) -> usize {
-        self.current_line
-    }
+    out
 }
 
 fn highlight_line(

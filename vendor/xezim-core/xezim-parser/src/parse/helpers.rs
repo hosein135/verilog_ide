@@ -1,26 +1,128 @@
 //! Parser helpers: token stream navigation and error recovery.
 
+use std::borrow::Cow;
+
 use super::Parser;
 use crate::ast::{Identifier, Span};
-use crate::lexer::token::{Token, TokenKind};
 use crate::diagnostics::Diagnostic;
+use crate::lexer::token::{Token, TokenKind};
 
-impl Parser {
-    pub(super) fn current(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+impl<'a> Parser<'a> {
+    /// §22.5.1: preserve the preprocessor's undefined-macro diagnostic while
+    /// recovering a whole invocation, rather than parsing its commas as code.
+    pub(super) fn recover_undefined_macro(&mut self) -> bool {
+        if !self.at(TokenKind::Directive)
+            || crate::preprocessor::COMPILER_DIRECTIVES
+                .contains(&self.current_text().trim_start_matches('`'))
+        {
+            return false;
+        }
+        let invocation = self.bump();
+        if self.eat(TokenKind::LParen).is_some() {
+            // Balanced arguments are opaque tokens: commas, strings and even
+            // statement bodies belong to the macro, not to the surrounding SV.
+            let mut nesting = 1;
+            let closing = self.tokens.iter_from(self.pos).position(|token| {
+                match token.kind {
+                    TokenKind::LParen => nesting += 1,
+                    TokenKind::RParen => nesting -= 1,
+                    _ => {}
+                }
+                nesting == 0
+            });
+            if let Some(offset) = closing {
+                for _ in 0..=offset {
+                    self.bump();
+                }
+                return true;
+            }
+            let mut depth = 1;
+            while depth != 0
+                && !self.at_any(&[
+                    TokenKind::Eof,
+                    TokenKind::KwEnd,
+                    TokenKind::KwJoin,
+                    TokenKind::KwJoin_any,
+                    TokenKind::KwJoin_none,
+                    TokenKind::KwEndfunction,
+                    TokenKind::KwEndtask,
+                    TokenKind::KwEndmodule,
+                    TokenKind::KwEndclass,
+                    TokenKind::Semicolon,
+                ])
+            {
+                match self.bump().kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                let span = self.token_span(invocation);
+                self.diagnostics.push(Diagnostic::error(
+                    "unterminated undefined macro argument list".to_string(),
+                    span,
+                ));
+            }
+        }
+        true
     }
 
+    #[inline]
+    pub(super) fn current(&self) -> Token {
+        self.tokens.get_clamped(self.pos)
+    }
+
+    #[inline]
     pub(super) fn current_kind(&self) -> TokenKind {
         self.current().kind
     }
 
+    #[inline]
+    pub(super) fn current_span(&self) -> Span {
+        self.tokens.span(self.current())
+    }
+
+    #[inline]
+    pub(super) fn current_text(&self) -> Cow<'a, str> {
+        self.tokens.text(self.current())
+    }
+
+    #[inline]
+    pub(super) fn token_span(&self, tok: Token) -> Span {
+        self.tokens.span(tok)
+    }
+
+    #[inline]
+    pub(super) fn token_text(&self, tok: Token) -> Cow<'a, str> {
+        self.tokens.text(tok)
+    }
+
+    #[inline]
+    pub(super) fn release_consumed_tokens(&mut self) {
+        self.tokens.release_before(self.pos.saturating_sub(4));
+    }
+
     pub(super) fn peek_kind(&self) -> TokenKind {
-        self.tokens.get(self.pos + 1).map(|t| t.kind).unwrap_or(TokenKind::Eof)
+        self.tokens
+            .get(self.pos + 1)
+            .map(|t| t.kind)
+            .unwrap_or(TokenKind::Eof)
+    }
+
+    /// The lexer represents the stand-alone apostrophe of a cast as an
+    /// integer-literal token, distinct from based and unbased literals.
+    pub(super) fn followed_by_cast_quote(&self) -> bool {
+        self.tokens.get(self.pos + 1).is_some_and(|next|
+            next.kind == TokenKind::IntegerLiteral && self.token_text(next) == "'")
     }
 
     #[allow(dead_code)]
     pub(super) fn peek_kind_n(&self, n: usize) -> TokenKind {
-        self.tokens.get(self.pos + n).map(|t| t.kind).unwrap_or(TokenKind::Eof)
+        self.tokens
+            .get(self.pos + n)
+            .map(|t| t.kind)
+            .unwrap_or(TokenKind::Eof)
     }
 
     pub(super) fn at(&self, kind: TokenKind) -> bool {
@@ -32,8 +134,10 @@ impl Parser {
     }
 
     pub(super) fn bump(&mut self) -> Token {
-        let tok = self.tokens[self.pos.min(self.tokens.len() - 1)].clone();
-        if self.pos < self.tokens.len() { self.pos += 1; }
+        let tok = self.current();
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
         tok
     }
 
@@ -41,29 +145,97 @@ impl Parser {
         if self.at(kind) {
             self.bump()
         } else {
-            let tok = self.current().clone();
+            let tok = self.current();
+            let span = self.token_span(tok);
+            let text = self.token_text(tok);
             self.diagnostics.push(Diagnostic::error(
-                format!("expected {:?}, found {:?} '{}'", kind, tok.kind, tok.text),
-                tok.span,
+                format!("expected {:?}, found {:?} '{}'", kind, tok.kind, text),
+                span,
             ));
             tok
         }
     }
 
     pub(super) fn eat(&mut self, kind: TokenKind) -> Option<Token> {
-        if self.at(kind) { Some(self.bump()) } else { None }
+        if self.at(kind) {
+            Some(self.bump())
+        } else {
+            None
+        }
     }
 
     pub(super) fn span_from(&self, start: usize) -> Span {
         let end = if self.pos > 0 {
-            self.tokens[self.pos - 1].span.end
-        } else { start };
+            self.tokens.span_at(self.pos - 1).end
+        } else {
+            start
+        };
         Span::new(start, end)
     }
 
     pub(super) fn error(&mut self, msg: impl Into<String>) {
-        let span = self.current().span;
+        let span = self.current_span();
         self.diagnostics.push(Diagnostic::error(msg, span));
+    }
+
+    /// A.4.1.1: a parameter value list is all ordered or all named, and a
+    /// comma must be followed by another assignment. Call just past `#(`.
+    /// This only looks ahead, so each caller reads the list its own way.
+    pub(super) fn check_param_list_form(&mut self) {
+        if !crate::strict_checks() {
+            return;
+        }
+        let mut depth = 0usize;
+        let mut at_entry_start = true;
+        let mut first_is_named = None;
+        let mut mixed_at = None;
+        let mut comma_at = None;
+        let mut trailing_at = None;
+        for token in self.tokens.iter_from(self.pos) {
+            if depth == 0 && token.kind == TokenKind::RParen && at_entry_start {
+                trailing_at = comma_at;
+            }
+            if at_entry_start && !(depth == 0 && token.kind == TokenKind::RParen) {
+                let named = token.kind == TokenKind::Dot;
+                if *first_is_named.get_or_insert(named) != named {
+                    mixed_at = Some(self.token_span(token));
+                    break;
+                }
+                at_entry_start = false;
+            }
+            match token.kind {
+                TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::ApostropheLBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma if depth == 0 => {
+                    at_entry_start = true;
+                    comma_at = Some(self.token_span(token));
+                }
+                TokenKind::Semicolon | TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        if let Some(span) = mixed_at {
+            self.diagnostics.push(Diagnostic::error(
+                "a parameter value list cannot mix ordered and named entries \
+                 (IEEE 1800-2017 A.4.1.1); --no-strict accepts it",
+                span,
+            ));
+        }
+        if let Some(span) = trailing_at {
+            self.diagnostics.push(Diagnostic::error(
+                "a parameter value list cannot end with a comma \
+                 (IEEE 1800-2017 A.4.1.1); --no-strict accepts it",
+                span,
+            ));
+        }
     }
 
     #[allow(dead_code)]
@@ -71,27 +243,41 @@ impl Parser {
         while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
             self.bump();
         }
-        if self.at(TokenKind::Semicolon) { self.bump(); }
+        if self.at(TokenKind::Semicolon) {
+            self.bump();
+        }
     }
 
     pub(super) fn parse_identifier(&mut self) -> Identifier {
-        let tok = self.current().clone();
+        let tok = self.current();
+        let span = self.token_span(tok);
         match tok.kind {
             TokenKind::EscapedIdentifier => {
                 self.bump();
                 // IEEE 1800-2017 §5.6.1: an escaped identifier (`\cpu3 `) is the
                 // same identifier as the nonescaped spelling (`cpu3`). Strip the
                 // leading backslash so both forms resolve to one symbol.
-                let name = tok.text.strip_prefix('\\').unwrap_or(&tok.text).to_string();
-                Identifier { name, span: tok.span }
+                let text = self.token_text(tok);
+                let name = text.strip_prefix('\\').unwrap_or(&text).to_string();
+                Identifier { name, span }
             }
             TokenKind::Identifier => {
                 self.bump();
-                Identifier { name: tok.text, span: tok.span }
+                Identifier {
+                    name: self.token_text(tok).into_owned(),
+                    span,
+                }
             }
             _ => {
-                self.error(format!("expected identifier, found {:?} '{}'", tok.kind, tok.text));
-                Identifier { name: String::from("<e>"), span: tok.span }
+                let text = self.token_text(tok);
+                self.error(format!(
+                    "expected identifier, found {:?} '{}'",
+                    tok.kind, text
+                ));
+                Identifier {
+                    name: String::from("<e>"),
+                    span,
+                }
             }
         }
     }
@@ -100,17 +286,22 @@ impl Parser {
         if self.eat(TokenKind::Colon).is_some() {
             let id = if self.at(TokenKind::KwNew) {
                 let tok = self.bump();
-                Identifier { name: tok.text, span: tok.span }
+                Identifier {
+                    name: self.token_text(tok).into_owned(),
+                    span: self.token_span(tok),
+                }
             } else {
                 self.parse_identifier()
             };
             // Some sources spell `endpackage : name;` with a trailing `;`
-            // (lenient over strict SV §22.4.2 grammar — accepted by VCS,
-            // Xcelium, and Verilator). Eat it here so the outer description
+            // (lenient over strict SV §22.4.2 grammar — accepted by other
+            // simulators). Eat it here so the outer description
             // loop doesn't trip on the lone semicolon.
             let _ = self.eat(TokenKind::Semicolon);
             Some(id)
-        } else { None }
+        } else {
+            None
+        }
     }
 
     /// IEEE 1800-2023 §8.20.5: optional `:final` / `:extends` / `:initial`
@@ -121,8 +312,12 @@ impl Parser {
         &mut self,
     ) -> Option<crate::ast::decl::MethodSpecifier> {
         use crate::ast::decl::MethodSpecifier;
-        if !crate::is_sv2023() { return None; }
-        if !self.at(TokenKind::Colon) { return None; }
+        if !crate::is_sv2023() {
+            return None;
+        }
+        if !self.at(TokenKind::Colon) {
+            return None;
+        }
         let next = self.peek_kind();
         let spec = match next {
             TokenKind::KwFinal => MethodSpecifier::Final,
@@ -155,6 +350,32 @@ impl Parser {
         label
     }
 
+    /// True when the `begin`/`fork` at the cursor follows a `label :` prefix,
+    /// which names the block (§9.3.5). Also true after a case-item label; an
+    /// end label is then simply not checked.
+    pub(super) fn after_block_label(&self) -> bool {
+        self.pos >= 2
+            && self.tokens[self.pos - 1].kind == TokenKind::Colon
+            && matches!(
+                self.tokens[self.pos - 2].kind,
+                TokenKind::Identifier | TokenKind::EscapedIdentifier
+            )
+    }
+
+    /// §9.3.4 / §27.3: only a named block may carry an end label.
+    pub(super) fn unnamed_block_end_label(&mut self, label: &Identifier) {
+        if crate::strict_checks() {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "end label '{}' on an unnamed block; only a named block may have an \
+                     end label (IEEE 1800-2017 §9.3.4)",
+                    label.name
+                ),
+                label.span,
+            ));
+        }
+    }
+
     /// Parse an optional `: <name>` end-label and, when SV-2023 is enabled,
     /// emit a diagnostic if the label disagrees with the enclosing decl's
     /// name (IEEE 1800-2023 §27.2.1).
@@ -173,66 +394,111 @@ impl Parser {
         label
     }
 
-    /// Check if the current identifier is followed by #(...) :: or just ::
-    /// which indicates a class scope (expression) rather than a type declaration.
+    /// Check if the current identifier begins a class-scope EXPRESSION
+    /// rather than a type declaration. Walks the full `::`-chained scope
+    /// prefix — `pkg::cls::member` (IEEE 1800-2017 §8.23) and
+    /// `cls#(N)::member` (§8.25.1) — then classifies by what follows the
+    /// chain: an identifier, directly or after balanced `[...]` groups or a
+    /// `#(...)` specialization, means a TYPE declaration
+    /// (`pkg::cls::TYPE var;`); anything else (`=`, `;`, `(`, `'`, `.`)
+    /// means a scoped expression (`pkg::cls::member = 1;`).
+    ///
+    /// The walk used to stop after ONE `::` link, so a legal
+    /// `pkg::cls::TYPE var;` statement looked like a scoped expression and
+    /// was routed to the expression parser, which died on the trailing
+    /// declarator.
     pub(super) fn peek_is_class_scope(&self) -> bool {
-        if !self.at(TokenKind::Identifier) { return false; }
+        if !self.at(TokenKind::Identifier) {
+            return false;
+        }
         let mut p = self.pos + 1;
-        if let Some(t) = self.tokens.get(p) {
-            if t.kind == TokenKind::DoubleColon {
-                p += 1;
-                // Peek after ::
-                if let Some(t2) = self.tokens.get(p) {
-                    if t2.kind == TokenKind::Identifier {
-                        p += 1;
-                        if let Some(t3) = self.tokens.get(p) {
-                            // `pkg::Type #(...)` — balance the override list and
-                            // look at what follows: an identifier means a
-                            // declaration (`pkg::Type #(...) var`), `::` means a
-                            // scoped access (`pkg::Cls#(...)::member`).
-                            if t3.kind == TokenKind::Hash
-                                && self.tokens.get(p + 1).is_some_and(|t| t.kind == TokenKind::LParen)
-                            {
-                                let mut q = p + 2;
-                                let mut depth = 1;
-                                while depth > 0 && q < self.tokens.len() {
-                                    match self.tokens[q].kind {
-                                        TokenKind::LParen => depth += 1,
-                                        TokenKind::RParen => depth -= 1,
-                                        _ => {}
-                                    }
-                                    q += 1;
-                                }
-                                if let Some(t4) = self.tokens.get(q) {
-                                    return t4.kind != TokenKind::Identifier;
-                                }
-                            }
-                            // If followed by another identifier, it's pkg::Type var (declaration)
-                            return t3.kind != TokenKind::Identifier;
-                        }
-                    }
-                }
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > 512 {
                 return true;
             }
-            if t.kind == TokenKind::Hash {
-                p += 1;
-                if let Some(t2) = self.tokens.get(p) {
-                    if t2.kind == TokenKind::LParen {
-                        p += 1;
-                        let mut depth = 1;
-                        while depth > 0 && p < self.tokens.len() {
-                            if self.tokens[p].kind == TokenKind::LParen { depth += 1; }
-                            else if self.tokens[p].kind == TokenKind::RParen { depth -= 1; }
-                            p += 1;
-                        }
-                        if let Some(t3) = self.tokens.get(p) {
-                            // If it has :: after #(...) it's a class scope
-                            return t3.kind == TokenKind::DoubleColon;
-                        }
+            match self.tokens.get(p).map(|t| t.kind) {
+                // `x ::` — the chain continues with the next link (which
+                // may itself carry a `#(...)` before ITS `::`).
+                Some(TokenKind::DoubleColon) => {
+                    p += 1;
+                    match self.tokens.get(p).map(|t| t.kind) {
+                        Some(TokenKind::Identifier) => p += 1,
+                        // Malformed (`pkg::;`) — let the expression path
+                        // report it, as the old single-link walk did.
+                        _ => return true,
                     }
                 }
+                // `x #(...)` — a specialization of the link just consumed.
+                // `::` after it continues the chain (class scope,
+                // `cls#(N)::member`); an identifier means a declaration
+                // (`cls#(N) var;`); anything else is an expression.
+                Some(TokenKind::Hash)
+                    if self.tokens.get(p + 1).map(|t| t.kind) == Some(TokenKind::LParen) =>
+                {
+                    p = self.peek_past_balanced_parens(p + 1);
+                    match self.tokens.get(p).map(|t| t.kind) {
+                        Some(TokenKind::DoubleColon) => {}
+                        Some(TokenKind::Identifier) => return false,
+                        _ => return true,
+                    }
+                }
+                // `Type var` — a declaration.
+                Some(TokenKind::Identifier) => return false,
+                // `Type [dims] var` — a declaration with packed dimensions
+                // (§7.4.1: possibly several consecutive bracket groups).
+                // Balance them all, then decide.
+                Some(TokenKind::LBracket) => {
+                    let mut depth: i32 = 0;
+                    while p < self.tokens.len() {
+                        match self.tokens[p].kind {
+                            TokenKind::LBracket => depth += 1,
+                            TokenKind::RBracket => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    p += 1;
+                                    if self.tokens.get(p).map(|t| t.kind)
+                                        != Some(TokenKind::LBracket)
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            TokenKind::Eof => break,
+                            _ => {}
+                        }
+                        p += 1;
+                    }
+                    return self.tokens.get(p).map(|t| t.kind) != Some(TokenKind::Identifier);
+                }
+                // `=`, `;`, `(`, `'`, `.`, … — a scoped expression.
+                _ => return true,
             }
         }
-        false
+    }
+
+    /// Index just past the `)` matching the `(` at `open_idx` (or the end
+    /// of the token stream if unbalanced). Pure lookahead helper.
+    fn peek_past_balanced_parens(&self, open_idx: usize) -> usize {
+        let mut p = open_idx;
+        // Start at 0 so the `(` at `open_idx` itself brings the depth to 1;
+        // starting at 1 double-counted it and the walk then overshot the
+        // matching `)` (to the next `)` or EOF), misclassifying
+        // `Alpha#(int) a;` as a scoped expression.
+        let mut depth = 0;
+        while p < self.tokens.len() {
+            match self.tokens[p].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            p += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        p
     }
 }

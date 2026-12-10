@@ -1,10 +1,9 @@
 //! SystemVerilog declarations (IEEE 1800-2017 §A.2)
 
-
-use super::{Identifier, Span};
 use super::expr::Expression;
 use super::stmt::{Statement, VarDeclarator};
 use super::types::*;
+use super::{Identifier, Span};
 
 /// IEEE 1800-2017 §29 User-Defined Primitive declaration.
 /// `primitive name(out, in..); ... table ... endtable endprimitive`
@@ -79,7 +78,7 @@ pub enum ModuleItem {
     GenerateRegion(GenerateRegion),
     /// Generate-if: condition + then-items, and a chain of (condition, items) for else-if/else
     GenerateIf(GenerateIf),
-    GenerateFor(GenerateFor),
+    GenerateFor(Box<GenerateFor>),
     /// Generate-case: case (constant_expr) values: items ... endcase
     /// Each arm matches one or more case values; an arm with empty `values`
     /// is the `default` arm. Used to pick between alternative module
@@ -101,15 +100,19 @@ pub enum ModuleItem {
     LetDeclaration(LetDeclaration),
     NettypeDeclaration(NettypeDeclaration),
     SpecifyBlock(SpecifyBlock),
-    DPIImport(DPIImport),
-    DPIExport(DPIExport),
+    DPIImport(Box<DPIImport>),
+    DPIExport(Box<DPIExport>),
     /// Out-of-class constraint definition: `constraint ClassName::cname { ... }`.
     /// Only the qualified name is tracked; body is not modeled.
     /// §18.5.1 `constraint Class::name { ... }` — the BODY is carried so the
     /// class's extern-constraint prototype can be filled in at elaboration
     /// (it used to be brace-skipped and discarded, so the constraints simply
     /// did not exist at solve time).
-    OutOfClassConstraint { class_name: String, constraint_name: String, items: Vec<crate::ast::decl::ConstraintItem> },
+    OutOfClassConstraint {
+        class_name: String,
+        constraint_name: String,
+        items: Vec<crate::ast::decl::ConstraintItem>,
+    },
     /// `bind <target> <module> <inst>(<ports>);` appearing as a module item
     /// (rather than at compilation-unit scope). Treated by elaboration the
     /// same way as a top-level bind: the wrapped instantiation is appended
@@ -149,12 +152,15 @@ pub struct BindDirective {
     /// dotted path (first segment = a top-level module name). Empty for the
     /// plain by-module-name form; `target_module` then holds the module.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub target_path: Vec<Identifier>,
+    pub target_path: Vec<super::expr::HierPathSegment>,
     /// §23.11 colon form `bind <mod> : <inst>, <inst>, ... <binder> ...`:
     /// additional target-instance paths beyond `target_path` (which holds
     /// the first). Empty otherwise.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub extra_paths: Vec<Vec<Identifier>>,
+    pub extra_paths: Vec<Vec<super::expr::HierPathSegment>>,
+    /// §27: elaborated generate scope containing this declaration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gen_scope: String,
     /// The instantiation appended into every instance of `target_module`.
     pub instantiation: ModuleInstantiation,
     pub span: Span,
@@ -179,6 +185,273 @@ pub struct LetDeclaration {
     pub span: Span,
 }
 
+impl LetDeclaration {
+    /// The formal arguments: name, declared type (None when untyped) and
+    /// default actual.
+    pub fn formals(&self) -> Vec<(&Identifier, Option<&DataType>, Option<&Expression>)> {
+        use super::module::PortList;
+        match &self.ports {
+            PortList::Empty => Vec::new(),
+            PortList::NonAnsi(names) => names.iter().map(|n| (n, None, None)).collect(),
+            PortList::Ansi(ports) => ports
+                .iter()
+                .map(|p| {
+                    // `untyped` and a bare name leave the formal untyped.
+                    let ty = p.data_type.as_ref().filter(|dt| {
+                        !matches!(dt, DataType::Implicit { signing: None, dimensions, .. }
+                            if dimensions.is_empty())
+                    });
+                    (&p.name, ty, p.default.as_ref())
+                })
+                .collect(),
+        }
+    }
+
+    /// IEEE 1800-2023 §11.13: expand one let instance `name(args)`. The let
+    /// body is the instance: each formal is replaced by its actual argument
+    /// (positional or `.name(expr)`, a default when omitted), parenthesized
+    /// so it binds as one operand. A typed formal casts its actual to the
+    /// formal's type first. The whole body is parenthesized too, so it takes
+    /// part in the context-determined width of the expression around the
+    /// instance (a let instance is a primary). `span` is the instance's.
+    pub fn expand(&self, args: &[Expression], span: Span) -> Result<Expression, String> {
+        use super::expr::ExprKind;
+        let formals = self.formals();
+        let lname = &self.name.name;
+        let mut bound: Vec<Option<Expression>> = vec![None; formals.len()];
+        let mut pos = 0usize;
+        for a in args {
+            match &a.kind {
+                ExprKind::NamedArg { name, expr } => {
+                    let Some(i) = formals.iter().position(|f| f.0.name == name.name) else {
+                        return Err(format!(
+                            "let '{}' has no formal argument '{}'",
+                            lname, name.name
+                        ));
+                    };
+                    bound[i] = expr.as_deref().cloned();
+                }
+                // `f(a, , c)`: an empty positional actual takes the default.
+                ExprKind::Empty => pos += 1,
+                _ => {
+                    if pos >= formals.len() {
+                        return Err(format!(
+                            "too many arguments to let '{}' ({} formal{})",
+                            lname,
+                            formals.len(),
+                            if formals.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    bound[pos] = Some(a.clone());
+                    pos += 1;
+                }
+            }
+        }
+        let mut map: std::collections::HashMap<String, Expression> =
+            std::collections::HashMap::new();
+        for (i, (name, ty, default)) in formals.iter().enumerate() {
+            let Some(actual) = bound[i].take().or_else(|| default.cloned()) else {
+                return Err(format!(
+                    "missing argument for formal '{}' of let '{}'",
+                    name.name, lname
+                ));
+            };
+            let aspan = actual.span;
+            let mut actual = Expression::new(ExprKind::Paren(Box::new(actual)), aspan);
+            if let Some(dt) = ty {
+                actual = Expression::new(
+                    ExprKind::SystemCall {
+                        name: "$__xz_type_cast".to_string(),
+                        args: vec![
+                            Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
+                            actual,
+                        ],
+                    },
+                    aspan,
+                );
+            }
+            map.insert(name.name.clone(), actual);
+        }
+        let mut body = self.expr.clone();
+        if !map.is_empty() {
+            let_subst(&mut body, &map);
+        }
+        Ok(Expression::new(ExprKind::Paren(Box::new(body)), span))
+    }
+}
+
+/// Replace every reference to a let formal in `e` with its actual (§11.13).
+/// A formal used with selects or member names (`a[3]`, `a.f`) keeps them,
+/// applied to the actual.
+fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Expression>) {
+    use super::expr::{AssignmentPatternItem, ExprKind};
+    let span = e.span;
+    match &mut e.kind {
+        ExprKind::Ident(h) => {
+            let hit = h.root.is_none()
+                && h.path
+                    .first()
+                    .is_some_and(|s| map.contains_key(&s.name.name));
+            if hit {
+                let path = std::mem::take(&mut h.path);
+                let mut out: Option<Expression> = None;
+                for seg in path {
+                    let mut cur = match out {
+                        None => map[&seg.name.name].clone(),
+                        Some(base) => Expression::new(
+                            ExprKind::MemberAccess {
+                                expr: Box::new(base),
+                                member: seg.name,
+                            },
+                            span,
+                        ),
+                    };
+                    for mut sel in seg.selects {
+                        let_subst(&mut sel, map);
+                        cur = match sel.kind {
+                            ExprKind::Range(l, r) => Expression::new(
+                                ExprKind::RangeSelect {
+                                    expr: Box::new(cur),
+                                    kind: super::expr::RangeKind::Constant,
+                                    left: l,
+                                    right: r,
+                                },
+                                span,
+                            ),
+                            _ => Expression::new(
+                                ExprKind::Index {
+                                    expr: Box::new(cur),
+                                    index: Box::new(sel),
+                                },
+                                span,
+                            ),
+                        };
+                    }
+                    out = Some(cur);
+                }
+                if let Some(o) = out {
+                    *e = o;
+                }
+                return;
+            }
+            for seg in &mut h.path {
+                for sel in &mut seg.selects {
+                    let_subst(sel, map);
+                }
+            }
+        }
+        ExprKind::Unary { operand, .. } => let_subst(operand, map),
+        ExprKind::Binary { left, right, .. } => {
+            let_subst(left, map);
+            let_subst(right, map);
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            let_subst(condition, map);
+            let_subst(then_expr, map);
+            let_subst(else_expr, map);
+        }
+        ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| let_subst(p, map)),
+        ExprKind::Replication { count, exprs } => {
+            let_subst(count, map);
+            exprs.iter_mut().for_each(|p| let_subst(p, map));
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(x)
+                    | AssignmentPatternItem::Named(_, x)
+                    | AssignmentPatternItem::Typed(_, x)
+                    | AssignmentPatternItem::Default(x) => let_subst(x, map),
+                    AssignmentPatternItem::Keyed(k, x) => {
+                        let_subst(k, map);
+                        let_subst(x, map);
+                    }
+                }
+            }
+        }
+        ExprKind::Call { func, args } => {
+            // A plain callee name is a subroutine, not a formal.
+            if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
+                let_subst(func, map);
+            }
+            args.iter_mut().for_each(|a| let_subst(a, map));
+        }
+        ExprKind::SystemCall { args, .. } => args.iter_mut().for_each(|a| let_subst(a, map)),
+        ExprKind::NamedArg { expr, .. } => {
+            if let Some(x) = expr {
+                let_subst(x, map);
+            }
+        }
+        ExprKind::Inside { expr, ranges } => {
+            let_subst(expr, map);
+            ranges.iter_mut().for_each(|r| let_subst(r, map));
+        }
+        ExprKind::Matches { expr, .. } => let_subst(expr, map),
+        ExprKind::MemberAccess { expr, .. } => let_subst(expr, map),
+        ExprKind::Specialization { base, .. } => let_subst(base, map),
+        ExprKind::Index { expr, index } => {
+            let_subst(expr, map);
+            let_subst(index, map);
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            let_subst(expr, map);
+            let_subst(left, map);
+            let_subst(right, map);
+        }
+        ExprKind::Range(l, r) => {
+            let_subst(l, map);
+            let_subst(r, map);
+        }
+        ExprKind::Paren(inner) => let_subst(inner, map),
+        ExprKind::WithClause { expr, filter } => {
+            let_subst(expr, map);
+            let_subst(filter, map);
+        }
+        ExprKind::RandomizeWith { call, .. } => let_subst(call, map),
+        ExprKind::AssignExpr { lvalue, rvalue } => {
+            let_subst(lvalue, map);
+            let_subst(rvalue, map);
+        }
+        ExprKind::StreamOp {
+            slice_size, exprs, ..
+        } => {
+            if let Some(s) = slice_size {
+                let_subst(s, map);
+            }
+            exprs.iter_mut().for_each(|x| let_subst(x, map));
+        }
+        ExprKind::Tagged { inner, .. } => {
+            if let Some(x) = inner {
+                let_subst(x, map);
+            }
+        }
+        ExprKind::SvaClocked { events, body } => {
+            for event in events {
+                let_subst(&mut event.expr, map);
+                if let Some(guard) = &mut event.iff {
+                    let_subst(guard, map);
+                }
+            }
+            let_subst(body, map);
+        }
+        ExprKind::ShallowCopy { source } => let_subst(source, map),
+        ExprKind::TypedPattern { pattern, .. } => let_subst(pattern, map),
+        ExprKind::Number(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::TypeLiteral(_)
+        | ExprKind::Dollar
+        | ExprKind::Null
+        | ExprKind::This
+        | ExprKind::Empty => {}
+    }
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NettypeDeclaration {
@@ -200,15 +473,64 @@ pub struct SpecifyBlock {
     /// zero-delay, i.e. `assign delayed_net = source_signal`. Without this the
     /// cell's clock is undriven (x) and its flops never evaluate.
     pub delayed_nets: Vec<(String, String)>,
+    /// §31 timing checks (`$setup`, `$hold`, `$width`, ...), in source order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub timing_checks: Vec<TimingCheck>,
     pub span: Span,
 }
+
+/// IEEE 1800-2017 §31 timing check: the system task name (`$setuphold`) and
+/// its arguments in source order. An omitted argument (`, ,`) is `None`.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimingCheck {
+    pub name: String,
+    pub args: Vec<Option<TimingCheckArg>>,
+    pub span: Span,
+}
+
+/// One timing check argument. Event arguments may carry an edge control and
+/// a `&&&` condition; limits, notifiers and flags are plain expressions.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimingCheckArg {
+    /// §31.5 edge control as a transition mask (see [`timing_edge_bit`]);
+    /// `None` when the argument has no edge control (any value change).
+    pub edges: Option<u16>,
+    pub expr: Expression,
+    pub cond: Option<Expression>,
+    /// Source spelling (`posedge clk &&& en`), for diagnostics.
+    pub text: String,
+}
+
+/// Bit of a [`TimingCheckArg::edges`] mask for the `from -> to` transition,
+/// levels encoded 0, 1, 2. §31.5 treats z like x, so 2 stands for both.
+pub const fn timing_edge_bit(from: u8, to: u8) -> u16 {
+    1u16 << ((from as u16) * 3 + to as u16)
+}
+
+/// `posedge`: 0->1, 0->x, x->1 (§31.5, same set as §9.4.2).
+pub const TIMING_POSEDGE: u16 =
+    timing_edge_bit(0, 1) | timing_edge_bit(0, 2) | timing_edge_bit(2, 1);
+
+/// `negedge`: 1->0, 1->x, x->0.
+pub const TIMING_NEGEDGE: u16 =
+    timing_edge_bit(1, 0) | timing_edge_bit(1, 2) | timing_edge_bit(2, 0);
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpecifyPath {
-    pub src: Identifier,
-    pub dst: Identifier,
-    pub delay: Expression,
+    /// Input terminals (base names; a bit/part select is not kept).
+    pub srcs: Vec<Identifier>,
+    /// Output terminals (base names).
+    pub dsts: Vec<Identifier>,
+    /// §30.4.4 `if (cond)` of a state-dependent path.
+    pub cond: Option<Expression>,
+    /// §30.4.4.3 `ifnone`.
+    pub ifnone: bool,
+    /// §30.5.1 delay list: 1, 2, 3, 6 or 12 values, each already the
+    /// min/typ/max selection.
+    pub delays: Vec<Expression>,
     pub span: Span,
 }
 
@@ -238,18 +560,28 @@ pub enum DPIProto {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum DPIProperty { Context, Pure }
+pub enum DPIProperty {
+    Context,
+    Pure,
+}
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClockingDeclaration {
     pub name: Identifier,
+    /// §14.3, §23.9: the block's declaration in its definition's tree, from
+    /// the binder; a generate block's copies rename the block by it.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     /// LRM §14.3: clock event (e.g. `@(posedge clk)`). The signal
     /// expression is captured so the simulator can snapshot input
     /// signals before each clock edge. None when the clocking block
     /// was declared without an event — implementation-defined behavior.
     #[cfg_attr(feature = "serde", serde(default))]
     pub clock_signal: Option<Identifier>,
+    /// §23.9: the binding of `clock_signal`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub clock_bound: super::binding::Bound,
     /// LRM §14.3: the clock event's EDGE (`posedge`/`negedge`/`edge`). `None`
     /// when unspecified — the simulator defaults to posedge. Without this the
     /// block would always sync on posedge even for `@(negedge clk)`.
@@ -257,10 +589,13 @@ pub struct ClockingDeclaration {
     pub clock_edge: Option<super::stmt::Edge>,
     /// §14.4 `default input #d` skew expression, if declared.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub default_input_skew: Option<super::expr::Expression>,
+    pub default_input_skew: Option<Box<super::expr::Expression>>,
     /// §14.4 `default output #d` skew expression, if declared.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub default_output_skew: Option<super::expr::Expression>,
+    pub default_output_skew: Option<Box<super::expr::Expression>>,
+    /// §14.3 edge of a `default output negedge` skew, if declared.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_output_edge: Option<super::stmt::Edge>,
     /// LRM §14.11: true when declared `default clocking ...` — the block
     /// that procedural cycle delays (`##N`) synchronize to.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -271,6 +606,11 @@ pub struct ClockingDeclaration {
     pub span: Span,
 }
 
+/// IEEE 1800-2023 §14.4: a `#1step` clocking skew is carried as an
+/// identifier expression with this name (no real identifier starts with a
+/// digit), so it stays distinct from an absent skew and from `#1`.
+pub const CLOCKING_ONE_STEP: &str = "1step";
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClockingSignal {
@@ -279,10 +619,17 @@ pub struct ClockingSignal {
     /// §14.4 per-signal skew (`output #0 sig;`). None = use the block default.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skew: Option<super::expr::Expression>,
+    /// §14.3 edge of a per-signal skew (`output negedge sig;`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skew_edge: Option<super::stmt::Edge>,
     /// §14.3 signal RENAMING: `input alias = actual_expr;` binds the clocking
     /// name to a different signal. None = the clocking name IS the signal.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bound_to: Option<super::expr::Expression>,
+    /// §23.9: the binding of `name` when the clockvar has no `= expression`
+    /// (the signal of that name), from the binder.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub bound: super::binding::Bound,
     pub span: Span,
 }
 
@@ -290,10 +637,89 @@ pub struct ClockingSignal {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CovergroupDeclaration {
     pub name: Identifier,
+    /// §19.3 constructor formals: `covergroup cg (int lo, int hi);` — bound
+    /// at `new(...)` and visible to coverpoint bins and options.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ports: Vec<FunctionPort>,
+    /// §19.8.1 `with function sample(tf_port_list)` formals: bound at each
+    /// `cg.sample(args)` call and visible to the coverpoint expressions.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sample_ports: Vec<FunctionPort>,
     pub event: Option<super::stmt::EventControl>,
     pub items: Vec<CovergroupItem>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
+}
+
+impl CovergroupDeclaration {
+    /// Every expression of the body and sampling event that names a design
+    /// object (not the constructor or sample formals' defaults): coverpoint
+    /// expressions and guards, bin values, options and cross guards.
+    pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        if let Some(ev) = &mut self.event {
+            match ev {
+                super::stmt::EventControl::HierIdentifier(e) => f(e),
+                super::stmt::EventControl::EventExpr(list) => {
+                    for ee in list {
+                        f(&mut ee.expr);
+                        if let Some(g) = &mut ee.iff {
+                            f(g);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for it in &mut self.items {
+            match it {
+                CovergroupItem::Coverpoint(cp) => {
+                    f(&mut cp.expr);
+                    if let Some(g) = &mut cp.iff_guard {
+                        f(g);
+                    }
+                    for b in &mut cp.bins {
+                        for r in &mut b.values {
+                            r.for_each_expr_mut(f);
+                        }
+                        if let Some(n) = &mut b.array_size {
+                            f(n);
+                        }
+                        for step in b.transitions.iter_mut().flatten() {
+                            for r in &mut step.values {
+                                r.for_each_expr_mut(f);
+                            }
+                            if let Some(rep) = &mut step.repeat {
+                                f(&mut rep.lo);
+                                if let Some(h) = &mut rep.hi {
+                                    f(h);
+                                }
+                            }
+                        }
+                    }
+                    for (_, v) in &mut cp.options {
+                        f(v);
+                    }
+                }
+                CovergroupItem::Cross(cr) => {
+                    if let Some(g) = &mut cr.iff_guard {
+                        f(g);
+                    }
+                    for b in &mut cr.bins {
+                        b.select.for_each_expr_mut(f);
+                        if let Some(g) = &mut b.iff_guard {
+                            f(g);
+                        }
+                    }
+                    for (_, v) in &mut cr.options {
+                        f(v);
+                    }
+                }
+                CovergroupItem::Option { val, .. } | CovergroupItem::TypeOption { val, .. } => {
+                    f(val)
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -331,49 +757,80 @@ pub struct Coverpoint {
     pub span: Span,
 }
 
-/// LRM §19.5 bin declaration.
-///
-/// Minimum-viable shape: one of
-/// - `bins name = { v1, v2, [lo:hi] };`            → `kind = Bins`
-/// - `ignore_bins name = { ... };`                  → `kind = Ignore`
-/// - `illegal_bins name = { ... };`                 → `kind = Illegal`
-///
-/// Not yet covered: `bins name[N] = …` (auto array of N bins),
-/// `bins name = ( a => b );` transition bins, `default`, `wildcard`.
-/// Those parse-skip and are silently absent from the coverage DB.
+/// LRM §19.5 bin declaration: `bins`, `ignore_bins`, `illegal_bins` or a
+/// `default` bin, over a value list, a wildcard pattern list or a list of
+/// transitions.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CoverBin {
     pub name: Identifier,
     pub kind: CoverBinKind,
     pub values: Vec<ConstraintRange>,
-    /// LRM §19.5 `bins name[]` or `bins name[N]` — the auto-array form
-    /// creates one sub-bin per distinct matched value (or N evenly-spread
-    /// sub-bins). Sampler records hits under `name[<value>]` keys instead
-    /// of one aggregate counter. Today we honor only the `[]` shape;
-    /// `[N]` is treated the same. `None` means scalar (single bin).
+    /// LRM §19.5.1 `bins name[]` (one bin per value) or `bins name[N]`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub array_form: bool,
+    /// The `N` of `bins name[N]`: the values are spread over N bins.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub array_size: Option<Expression>,
     /// LRM §19.5 `wildcard bins name = { pattern };` — bit-wise match
     /// where `x`/`z`/`?` bits in `pattern` are don't-cares. Sampler
     /// switches to per-bit compare honoring the value's xz_bits mask.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_wildcard: bool,
-    /// LRM §19.5 transition bins `bins name = (prev => cur);` or longer
-    /// chains `(a => b => c)`. Each step in the chain may be a single
-    /// value or a range (`[lo:hi]`) — stored as a `ConstraintRange` so
-    /// the chain can encode `([0:3] => [4:7])` etc. Sampler tracks the
-    /// last N samples per coverpoint (N = the longest declared chain)
-    /// and increments this bin when the trailing window membership-
-    /// matches the chain.
+    /// LRM §19.5.2 transition bins, one entry per parenthesized
+    /// `trans_set` of the list (`(1 => 2), (5 => 6)`); each is the chain
+    /// of its `=>` steps.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub transitions: Vec<Vec<ConstraintRange>>,
+    pub transitions: Vec<Vec<TransStep>>,
     pub span: Span,
+    /// LRM §19.5 `bins b = {..} iff (expr);` — the bin is not incremented
+    /// while the guard is false.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub iff_guard: Option<Expression>,
+    /// LRM §19.5.1.1 `bins b[] = {..} with (expr);` — only the values for
+    /// which `expr` holds, with `item` bound to the value, are in the bin.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub with_filter: Option<Expression>,
+}
+
+/// One step of a §19.5.2 transition: a value set (`1, [3:4]`) with an
+/// optional repetition (`[* n]`, `[-> n]`, `[= n]`, or an `n:m` range).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransStep {
+    pub values: Vec<ConstraintRange>,
+    pub repeat: Option<TransRepeat>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransRepeat {
+    pub kind: TransRepeatKind,
+    pub lo: Expression,
+    /// The upper bound of `n:m` (`$` is unbounded); `None` repeats exactly `lo`.
+    pub hi: Option<Expression>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum CoverBinKind { Bins, Ignore, Illegal, Default }
+pub enum TransRepeatKind {
+    /// `[* n]`: n consecutive matching samples.
+    Consecutive,
+    /// `[-> n]`: n matching samples, not necessarily consecutive, the last
+    /// one ending the step.
+    Goto,
+    /// `[= n]`: like goto, but any non-matching samples may follow.
+    NonConsecutive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CoverBinKind {
+    Bins,
+    Ignore,
+    Illegal,
+    Default,
+}
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -384,24 +841,66 @@ pub struct Cross {
     /// guard is false. Mirrors `Coverpoint.iff_guard`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub iff_guard: Option<Expression>,
-    /// LRM §19.6 cross body bin filters
-    ///     `bins NAME = binsof(CP) intersect { ranges };`
-    /// Each entry binds a NAME to a coverpoint-reference plus a constant
-    /// range list. At sample time, the cross-tuple's component matching
-    /// the referenced coverpoint is checked against the ranges; in-range
-    /// samples bump that bin's hit count.
+    /// LRM §19.6.1 bins, ignore_bins and illegal_bins of the cross body.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bins: Vec<CrossBin>,
+    /// §19.7 cross-level `option.NAME = expr;` items.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub options: Vec<(String, Expression)>,
     pub span: Span,
 }
 
+/// LRM §19.6.1 `bins NAME = select_expression [iff (expr)];` in a cross body.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CrossBin {
     pub name: Identifier,
-    /// The coverpoint identifier referenced by `binsof(<cp>)`.
-    pub cp_ref: Identifier,
-    pub ranges: Vec<ConstraintRange>,
+    pub kind: CoverBinKind,
+    pub select: CrossSelect,
+    pub iff_guard: Option<Expression>,
+}
+
+/// LRM §19.6.1 select_expression: a set of the cross's product bins.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CrossSelect {
+    /// `binsof(cp)` or `binsof(cp.bin)`, optionally `intersect {ranges}`:
+    /// the product bins whose `cp` bin is that bin, or has a value in the
+    /// ranges.
+    Binsof {
+        cp: Identifier,
+        bin: Option<Identifier>,
+        intersect: Option<Vec<ConstraintRange>>,
+    },
+    Not(Box<CrossSelect>),
+    And(Box<CrossSelect>, Box<CrossSelect>),
+    Or(Box<CrossSelect>, Box<CrossSelect>),
+    /// `select with (expr)`: the product bins holding a value tuple for
+    /// which `expr`, over the coverpoint names, is true.
+    With(Box<CrossSelect>, Expression),
+    /// The cross's own name: every product bin.
+    All,
+}
+
+impl CrossSelect {
+    pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        match self {
+            CrossSelect::Binsof { intersect, .. } => {
+                for r in intersect.iter_mut().flatten() {
+                    r.for_each_expr_mut(f);
+                }
+            }
+            CrossSelect::Not(a) => a.for_each_expr_mut(f),
+            CrossSelect::And(a, b) | CrossSelect::Or(a, b) => {
+                a.for_each_expr_mut(f);
+                b.for_each_expr_mut(f);
+            }
+            // A `with` expression names the cross's coverpoints, not design
+            // objects: left out.
+            CrossSelect::With(a, _) => a.for_each_expr_mut(f),
+            CrossSelect::All => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +911,10 @@ pub struct PropertyDeclaration {
     /// `assert property (p(actuals))` can substitute formals→actuals.
     #[cfg_attr(feature = "serde", serde(default))]
     pub ports: Vec<Identifier>,
+    /// §16.8, §16.12: the default actual argument of each formal, parallel
+    /// to `ports`; `None` for a formal without one.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub port_defaults: Vec<Option<super::expr::Expression>>,
     pub items: Vec<super::stmt::Statement>, // Approximate property body as statements for parsing
     /// LRM §16.6 property body, captured when it matches the common
     /// `@(clk_event) <expr>` shape. Used by `assert property (p_name)`
@@ -423,6 +926,9 @@ pub struct PropertyDeclaration {
     pub body: Option<super::expr::Expression>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
+    /// The declaration's id in its definition's tree, from the binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +939,10 @@ pub struct SequenceDeclaration {
     /// PropertyDeclaration::ports).
     #[cfg_attr(feature = "serde", serde(default))]
     pub ports: Vec<Identifier>,
+    /// §16.8: the default actual argument of each formal, parallel to
+    /// `ports`; `None` for a formal without one.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub port_defaults: Vec<Option<super::expr::Expression>>,
     pub items: Vec<super::stmt::Statement>, // Approximate sequence body as statements
     /// LRM §16.5 — sequence body when it matches the common
     /// `@(clk) <expr>` shape (an `SvaClocked` wrapper). Used for
@@ -441,6 +951,9 @@ pub struct SequenceDeclaration {
     pub body: Option<super::expr::Expression>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
+    /// The declaration's id in its definition's tree, from the binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +977,10 @@ pub struct ModportPort {
     pub direction: PortDirection,
     pub name: Identifier,
     pub span: Span,
+    /// §25.5.4 modport EXPRESSION: `.name(expr)` binds the modport member
+    /// to an expression over the interface's signals instead of a signal.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expr: Option<super::expr::Expression>,
 }
 
 /// Verilog gate-level primitive instantiation (IEEE 1800-2017 §28)
@@ -480,9 +997,12 @@ pub struct GateInstantiation {
     /// §28.11 `#(rise, fall)` — the FALL delay (second expression), applied to
     /// 1→0 output transitions. `None` when the spec gave a single delay, in
     /// which case the rise value governs both edges. A third (turn-off) value
-    /// is still skipped.
+    /// is carried separately for primitives that allow delay3.
     #[cfg_attr(feature = "serde", serde(default))]
     pub delay_fall: Option<Expression>,
+    /// §28.11: optional turn-off delay of a delay3 primitive.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub delay_off: Option<Expression>,
     pub instances: Vec<GateInstance>,
     pub span: Span,
 }
@@ -500,13 +1020,33 @@ pub struct GateInstance {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GateType {
-    And, Nand, Or, Nor, Xor, Xnor,
-    Buf, Not,
-    Bufif0, Bufif1, Notif0, Notif1,
+    And,
+    Nand,
+    Or,
+    Nor,
+    Xor,
+    Xnor,
+    Buf,
+    Not,
+    Bufif0,
+    Bufif1,
+    Notif0,
+    Notif1,
     // §28 switch (MOS/bidirectional/pull) primitives
-    Nmos, Pmos, Cmos, Rnmos, Rpmos, Rcmos,
-    Tran, Rtran, Tranif0, Tranif1, Rtranif0, Rtranif1,
-    Pullup, Pulldown,
+    Nmos,
+    Pmos,
+    Cmos,
+    Rnmos,
+    Rpmos,
+    Rcmos,
+    Tran,
+    Rtran,
+    Tranif0,
+    Tranif1,
+    Rtranif0,
+    Rtranif1,
+    Pullup,
+    Pulldown,
 }
 
 #[derive(Debug, Clone)]
@@ -525,7 +1065,14 @@ pub struct NetDeclaration {
     pub net_type: NetType,
     pub strength: Option<String>,
     pub data_type: DataType,
-    pub delay: Option<Expression>,
+    /// §6.7.1 net delay: `#d` / first of `#(rise, fall[, turnoff])`.
+    pub delay: Option<Box<Expression>>,
+    /// Second delay of the pair/triple form: applied to a transition to 0.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub delay_fall: Option<Box<Expression>>,
+    /// Third delay: applied to a transition to z.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub delay_off: Option<Box<Expression>>,
     pub declarators: Vec<NetDeclarator>,
     pub span: Span,
 }
@@ -535,7 +1082,11 @@ pub struct NetDeclaration {
 pub struct NetDeclarator {
     pub name: Identifier,
     pub dimensions: Vec<UnpackedDimension>,
-    pub init: Option<Expression>,
+    pub init: Option<Box<Expression>>,
+    /// The declaration's own id in its definition's tree (`Bound::decl`);
+    /// `UNSET` when not bound. Written by the lexical binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub span: Span,
 }
 
@@ -548,12 +1099,23 @@ pub struct DataDeclaration {
     pub data_type: DataType,
     pub declarators: Vec<VarDeclarator>,
     pub span: Span,
+    /// §26.2: a net declared in a package (`wire`, `supply1`, `wand`, ...),
+    /// kept as package data with its net kind so elaboration registers it
+    /// as a net (supply value, wired resolution).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub net_type: Option<NetType>,
 }
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParameterDeclaration {
     pub local: bool,
+    /// §6.20.5: true when this item is a `specparam` (parsed through the
+    /// same declaration form as a localparam so it lands in the constant table). Kept
+    /// so a later `parameter`/`localparam` initializer that reads it can be
+    /// diagnosed as illegal. Defaults to false when omitted from JSON input.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub specparam: bool,
     pub kind: ParameterKind,
     pub span: Span,
 }
@@ -561,8 +1123,13 @@ pub struct ParameterDeclaration {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ParameterKind {
-    Data { data_type: DataType, assignments: Vec<ParamAssignment> },
-    Type { assignments: Vec<TypeParamAssignment> },
+    Data {
+        data_type: DataType,
+        assignments: Vec<ParamAssignment>,
+    },
+    Type {
+        assignments: Vec<TypeParamAssignment>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -571,6 +1138,10 @@ pub struct ParamAssignment {
     pub name: Identifier,
     pub dimensions: Vec<UnpackedDimension>,
     pub init: Option<Expression>,
+    /// The declaration's own id in its definition's tree (`Bound::decl`);
+    /// `UNSET` when not bound. Written by the lexical binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub span: Span,
 }
 
@@ -597,11 +1168,19 @@ pub struct TypedefDeclaration {
     /// full typedef in the same scope; elaboration errors otherwise.
     #[cfg_attr(feature = "serde", serde(default))]
     pub forward: bool,
+    /// The declaration's id in its definition's tree, from the binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum AlwaysKind { Always, AlwaysComb, AlwaysFf, AlwaysLatch }
+pub enum AlwaysKind {
+    Always,
+    AlwaysComb,
+    AlwaysFf,
+    AlwaysLatch,
+}
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -635,7 +1214,14 @@ pub struct FinalConstruct {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ContinuousAssign {
     pub strength: Option<String>,
-    pub delay: Option<Expression>,
+    /// `#d` / first of `#(rise, fall[, turnoff])` (§10.3.3).
+    pub delay: Option<Box<Expression>>,
+    /// Second delay of the pair/triple form: applied to a transition to 0.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub delay_fall: Option<Box<Expression>>,
+    /// Third delay: applied to a transition to z.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub delay_off: Option<Box<Expression>>,
     pub assignments: Vec<(Expression, Expression)>,
     pub span: Span,
 }
@@ -646,6 +1232,10 @@ pub struct ModuleInstantiation {
     pub module_name: Identifier,
     pub params: Option<Vec<ParamConnection>>,
     pub instances: Vec<HierarchicalInstance>,
+    /// The scope of its definition's tree that holds it; `None` when not
+    /// bound. Written by the lexical binder (§23.8.1).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub scope: Option<super::binding::ScopeId>,
     pub span: Span,
 }
 
@@ -660,7 +1250,10 @@ pub enum ParamValue {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ParamConnection {
     Ordered(Option<ParamValue>),
-    Named { name: Identifier, value: Option<ParamValue> },
+    Named {
+        name: Identifier,
+        value: Option<ParamValue>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -669,6 +1262,14 @@ pub struct HierarchicalInstance {
     pub name: Identifier,
     pub dimensions: Vec<UnpackedDimension>,
     pub connections: Vec<PortConnection>,
+    /// §27.4: the loop index of each generate-for block around it in its
+    /// definition, outermost first. Written by generate expansion.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub gen_indices: Vec<i64>,
+    /// The declaration's own id in its definition's tree (`Bound::decl`);
+    /// `UNSET` when not bound. Written by the lexical binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub span: Span,
 }
 
@@ -680,7 +1281,11 @@ pub enum PortConnection {
     /// connection to a same-named net). `implicit` is true only for the last,
     /// parenthesis-free form (§23.3.2.2), which requires a matching net; the
     /// `.name()` form is an explicit no-connect and imposes no such requirement.
-    Named { name: Identifier, expr: Option<Expression>, implicit: bool },
+    Named {
+        name: Identifier,
+        expr: Option<Expression>,
+        implicit: bool,
+    },
     Wildcard,
 }
 
@@ -701,6 +1306,18 @@ pub struct GenerateIf {
     /// Empty (older cached ASTs) means all branches are unnamed.
     #[cfg_attr(feature = "serde", serde(default))]
     pub branch_labels: Vec<Option<String>>,
+    /// Each branch label's declaration in its definition's tree (parallel to
+    /// `branch_labels`), from the binder (§23.9, §27.6); `UNSET` when unnamed
+    /// or not bound.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub branch_label_decls: Vec<super::binding::Bound>,
+    /// §27.5 per branch (parallel to `branches`): no `begin`, and the one item
+    /// is a conditional generate, so the branch is not a scope.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub branch_direct: Vec<bool>,
+    /// §27.6 name of an unnamed block of this construct, from the scope tree.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub implicit_name: String,
     pub span: Span,
 }
 
@@ -716,6 +1333,14 @@ pub struct GenerateCaseArm {
     /// §27.6 `begin : label` block name for this arm.
     #[cfg_attr(feature = "serde", serde(default))]
     pub label: Option<String>,
+    /// The label's declaration in its definition's tree, from the binder
+    /// (§23.9, §27.6).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub label_decl: super::binding::Bound,
+    /// §27.5: no `begin`, and the one item is a conditional generate, so the
+    /// arm is not a scope.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub direct: bool,
 }
 
 /// A generate-case construct: case (selector) <arm>* endcase
@@ -724,6 +1349,9 @@ pub struct GenerateCaseArm {
 pub struct GenerateCase {
     pub selector: super::expr::Expression,
     pub arms: Vec<GenerateCaseArm>,
+    /// §27.6 name of an unnamed block of this construct, from the scope tree.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub implicit_name: String,
     pub span: Span,
 }
 
@@ -733,8 +1361,13 @@ pub struct GenerateCase {
 pub struct GenerateFor {
     /// Genvar name
     pub var: String,
-    /// Initial value
+    /// Initial value — the literal fold of `init` only (0 for any other
+    /// initializer); elaboration folds `init` itself.
     pub init_val: i64,
+    /// §27.4: the genvar initializer, a constant expression (`i = P`,
+    /// `i = -2`, `i = $low(a)`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub init: Option<super::expr::Expression>,
     /// Condition expression
     pub cond: super::expr::Expression,
     /// Increment expression (genvar update)
@@ -747,6 +1380,13 @@ pub struct GenerateFor {
     /// don't collide on `sig__gf_i_<n>_`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub name: Option<String>,
+    /// The label's declaration in its definition's tree, from the binder
+    /// (§23.9, §27.6).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub name_decl: super::binding::Bound,
+    /// §27.6 name of the block when unnamed, from the scope tree.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub implicit_name: String,
     pub span: Span,
 }
 
@@ -767,7 +1407,7 @@ pub struct FunctionDeclaration {
     pub return_type: DataType,
     pub name: TypeName,
     pub ports: Vec<FunctionPort>,
-    pub items: Vec<super::stmt::Statement>,
+    pub items: super::shared_vec::SharedVec<super::stmt::Statement>,
     pub endlabel: Option<Identifier>,
     /// Non-ANSI body port declarations (`function f; input int x; …`). The
     /// main parser otherwise discards these (they parse to a `Null` stmt);
@@ -775,6 +1415,15 @@ pub struct FunctionDeclaration {
     /// Not consumed by elaboration — behavior-neutral.
     #[cfg_attr(feature = "serde", serde(default))]
     pub strict_body_ports: Vec<Identifier>,
+    /// IEEE 1800-2023 §8.17: `function new(default);` — the constructor
+    /// takes the argument list of its superclass constructor and forwards
+    /// it. The elaborator fills `ports` in from the base chain.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_args: bool,
+    /// The declaration's own id in its definition's tree (`Bound::decl`);
+    /// `UNSET` when not bound. Written by the lexical binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub span: Span,
 }
 
@@ -787,12 +1436,16 @@ pub struct TaskDeclaration {
     pub specifier: Option<MethodSpecifier>,
     pub name: TypeName,
     pub ports: Vec<FunctionPort>,
-    pub items: Vec<super::stmt::Statement>,
+    pub items: super::shared_vec::SharedVec<super::stmt::Statement>,
     pub endlabel: Option<Identifier>,
     /// Non-ANSI body port declarations (`task t; input int x; …`); retained
     /// only for the strict-check pass. Not consumed by elaboration.
     #[cfg_attr(feature = "serde", serde(default))]
     pub strict_body_ports: Vec<Identifier>,
+    /// The declaration's own id in its definition's tree (`Bound::decl`);
+    /// `UNSET` when not bound. Written by the lexical binder (§23.9).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub span: Span,
 }
 
@@ -857,6 +1510,20 @@ pub struct ClassExtends {
     pub name: Identifier,
     pub args: Vec<ParamValue>,
     pub span: Span,
+    /// §8.13: the `::` scope prefix of a scoped base (`extends pkg::Base`
+    /// keeps [`pkg`]), outermost first; empty for an unqualified base.
+    /// `name` stays the final segment. Kept so a base named in two
+    /// packages resolves to the one the prefix names (§26.3).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scopes: Vec<Identifier>,
+    /// IEEE 1800-2023 §8.17: `extends Base(default)` — the subclass
+    /// constructor's arguments are forwarded to the superclass constructor.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_args: bool,
+    /// §6.18, §8.13: the binding of an unscoped base's name (a typedef may
+    /// name the class).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub bound: super::binding::Bound,
 }
 
 /// Items that can appear inside a class body.
@@ -867,8 +1534,10 @@ pub enum ClassItem {
     Property(ClassProperty),
     /// Method: function or task
     Method(ClassMethod),
-    /// Constraint declaration
-    Constraint(ClassConstraint),
+    /// Constraint declaration. Shared: a copy of the class (one per instance
+    /// of the module declaring it, §8.3; one per specialization, §8.25)
+    /// holds the same block until a rewriter takes it with `Arc::make_mut`.
+    Constraint(std::sync::Arc<ClassConstraint>),
     /// Typedef inside class
     Typedef(TypedefDeclaration),
     /// Parameter/localparam inside class
@@ -942,10 +1611,35 @@ pub enum ConstraintItem {
         dist_weights: Vec<Option<DistWeight>>,
         span: Span,
     },
-    Implication { condition: Expression, constraint: Box<ConstraintItem>, span: Span },
-    IfElse { condition: Expression, then_item: Box<ConstraintItem>, else_item: Option<Box<ConstraintItem>>, span: Span },
-    Foreach { array: Expression, vars: Vec<Option<Identifier>>, item: Box<ConstraintItem>, span: Span },
-    Solve { before: Vec<Identifier>, after: Vec<Identifier>, span: Span },
+    Implication {
+        condition: Expression,
+        constraint: Box<ConstraintItem>,
+        span: Span,
+    },
+    IfElse {
+        condition: Expression,
+        then_item: Box<ConstraintItem>,
+        else_item: Option<Box<ConstraintItem>>,
+        span: Span,
+    },
+    Foreach {
+        array: Expression,
+        vars: Vec<Option<Identifier>>,
+        item: Box<ConstraintItem>,
+        span: Span,
+    },
+    Solve {
+        before: Vec<Identifier>,
+        after: Vec<Identifier>,
+        /// §18.5.10: each operand of `before` / `after` as written, a
+        /// member or element path (`a.b.c`, `arr[i].f`), parallel to
+        /// `before` / `after` (which keep the root identifier).
+        #[cfg_attr(feature = "serde", serde(default))]
+        before_paths: Vec<Expression>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        after_paths: Vec<Expression>,
+        span: Span,
+    },
     Soft(Box<ConstraintItem>),
     Block(Vec<ConstraintItem>),
     /// LRM §18.5.5 `unique {expr_list}` where the list could not be fully
@@ -953,7 +1647,10 @@ pub enum ConstraintItem {
     /// naming a whole array, whose element count is only known at solve
     /// time (`unique {gpr}` over `rand reg_t gpr[4]`). Multi-expression
     /// lists are still desugared by the parser and never reach this variant.
-    Unique { exprs: Vec<Expression>, span: Span },
+    Unique {
+        exprs: Vec<Expression>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -961,6 +1658,18 @@ pub enum ConstraintItem {
 pub enum ConstraintRange {
     Value(Expression),
     Range { lo: Expression, hi: Expression },
+}
+
+impl ConstraintRange {
+    pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        match self {
+            ConstraintRange::Value(e) => f(e),
+            ConstraintRange::Range { lo, hi } => {
+                f(lo);
+                f(hi);
+            }
+        }
+    }
 }
 
 /// LRM §18.5.4 weight specifier in `dist { item := w, item :/ w }`.
@@ -1036,4 +1745,19 @@ pub enum PackageItem {
     /// import-declaration shape (package `*` spells the export-everything
     /// form). Appended last for bincode index stability.
     Export(ImportDeclaration),
+    /// `timeunit`/`timeprecision` inside a package (LRM §3.14.2.2): the
+    /// package's own time unit, overriding the file's `timescale for the
+    /// delays in its classes, tasks and functions. Appended last for bincode
+    /// index stability.
+    TimeunitsDecl(crate::ast::decl::TimeunitsDeclaration),
+    /// §19.3 a covergroup declared in a package, or at file scope (then
+    /// carried as `Description::PackageItem`). Appended last for bincode
+    /// index stability.
+    Covergroup(CovergroupDeclaration),
+    /// IEEE 1800 §6.7: a net declaration at compilation-unit ($unit) / file
+    /// scope, e.g. `wire x2[2];`. Distinct from `Data` (a variable): a net's
+    /// name must enter the same hoisted symbol table so in-module references
+    /// resolve, but it is a net, not a variable. Appended last for bincode
+    /// index stability.
+    Net(NetDeclaration),
 }

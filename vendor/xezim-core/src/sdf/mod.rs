@@ -7,6 +7,8 @@
 //! Supported constructs:
 //!   - IOPATH delays (rise/fall, min:typ:max)
 //!   - INTERCONNECT delays
+//!   - TIMINGCHECK limits (SETUP, HOLD, SETUPHOLD, RECOVERY, REMOVAL, RECREM,
+//!     SKEW, WIDTH, PERIOD, NOCHANGE)
 //!   - TIMESCALE
 //!   - CELL/INSTANCE hierarchy
 
@@ -46,6 +48,34 @@ pub enum SdfDelay {
         rise: DelayTriple,
         fall: DelayTriple,
     },
+    /// TIMINGCHECK entry (`SETUP`, `HOLD`, `SETUPHOLD`, ...) with its ports
+    /// in SDF order and its limit values; an empty `()` value is `None`.
+    TimingCheck {
+        kind: String,
+        ports: Vec<SdfTimingPort>,
+        values: Vec<Option<DelayTriple>>,
+    },
+}
+
+/// A TIMINGCHECK port: `D`, `(posedge CK)` or `(COND expr (posedge CK))`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SdfTimingPort {
+    pub port: String,
+    /// Edge identifier as written (`posedge`, `negedge`, `01`, ...).
+    pub edge: Option<String>,
+    /// `COND` expression text.
+    pub cond: Option<String>,
+}
+
+/// A TIMINGCHECK limit for one cell instance, scaled to simulation ticks.
+#[derive(Debug, Clone)]
+pub struct SdfTimingLimit {
+    pub cell_type: String,
+    /// Instance path as written (`*` for every instance of `cell_type`).
+    pub instance: String,
+    pub kind: String,
+    pub ports: Vec<SdfTimingPort>,
+    pub limits: Vec<Option<i64>>,
 }
 
 /// A min:typ:max delay triple. Values in SDF timescale units.
@@ -57,8 +87,20 @@ pub struct DelayTriple {
 }
 
 impl DelayTriple {
-    pub fn zero() -> Self { Self { min: 0.0, typ: 0.0, max: 0.0 } }
-    pub fn single(v: f64) -> Self { Self { min: v, typ: v, max: v } }
+    pub fn zero() -> Self {
+        Self {
+            min: 0.0,
+            typ: 0.0,
+            max: 0.0,
+        }
+    }
+    pub fn single(v: f64) -> Self {
+        Self {
+            min: v,
+            typ: v,
+            max: v,
+        }
+    }
 }
 
 /// Which delay value to use from the min:typ:max triple.
@@ -87,6 +129,8 @@ pub struct SdfAnnotation {
     pub signal_delays: HashMap<String, u64>,
     /// Detailed per-pin delays: (instance.output) → Vec<(input_pin, rise_delay, fall_delay)>
     pub pin_delays: HashMap<String, Vec<PinDelay>>,
+    /// TIMINGCHECK limits, applied to the matching specify timing checks.
+    pub timing_limits: Vec<SdfTimingLimit>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +148,11 @@ impl Default for SdfAnnotation {
 
 impl SdfAnnotation {
     pub fn new() -> Self {
-        Self { signal_delays: HashMap::new(), pin_delays: HashMap::new() }
+        Self {
+            signal_delays: HashMap::new(),
+            pin_delays: HashMap::new(),
+            timing_limits: Vec::new(),
+        }
     }
 
     /// Get the maximum delay for an output signal (conservative for settle).
@@ -129,7 +177,9 @@ struct SdfParser<'a> {
 }
 
 impl<'a> SdfParser<'a> {
-    fn new(input: &'a str) -> Self { Self { input, pos: 0 } }
+    fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
 
     fn skip_ws(&mut self) {
         while self.pos < self.input.len() {
@@ -145,7 +195,10 @@ impl<'a> SdfParser<'a> {
                 // Block comment
                 self.pos += 2;
                 while self.pos + 1 < self.input.len() {
-                    if self.input[self.pos..].starts_with("*/") { self.pos += 2; break; }
+                    if self.input[self.pos..].starts_with("*/") {
+                        self.pos += 2;
+                        break;
+                    }
                     self.pos += 1;
                 }
             } else {
@@ -160,8 +213,12 @@ impl<'a> SdfParser<'a> {
 
     fn expect_char(&mut self, ch: char) -> Result<(), String> {
         self.skip_ws();
-        if self.peek() == Some(ch) { self.pos += 1; Ok(()) }
-        else { Err(format!("SDF: expected '{}' at pos {}", ch, self.pos)) }
+        if self.peek() == Some(ch) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!("SDF: expected '{}' at pos {}", ch, self.pos))
+        }
     }
 
     fn read_token(&mut self) -> String {
@@ -169,8 +226,14 @@ impl<'a> SdfParser<'a> {
         let start = self.pos;
         while self.pos < self.input.len() {
             let ch = self.input.as_bytes()[self.pos];
-            if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r'
-                || ch == b'(' || ch == b')' || ch == b'"' {
+            if ch == b' '
+                || ch == b'\t'
+                || ch == b'\n'
+                || ch == b'\r'
+                || ch == b'('
+                || ch == b')'
+                || ch == b'"'
+            {
                 break;
             }
             self.pos += 1;
@@ -180,14 +243,18 @@ impl<'a> SdfParser<'a> {
 
     fn read_quoted_string(&mut self) -> Result<String, String> {
         self.skip_ws();
-        if self.peek() != Some('"') { return Err(format!("SDF: expected '\"' at pos {}", self.pos)); }
+        if self.peek() != Some('"') {
+            return Err(format!("SDF: expected '\"' at pos {}", self.pos));
+        }
         self.pos += 1;
         let start = self.pos;
         while self.pos < self.input.len() && self.input.as_bytes()[self.pos] != b'"' {
             self.pos += 1;
         }
         let s = self.input[start..self.pos].to_string();
-        if self.pos < self.input.len() { self.pos += 1; } // skip closing "
+        if self.pos < self.input.len() {
+            self.pos += 1;
+        } // skip closing "
         Ok(s)
     }
 
@@ -196,18 +263,29 @@ impl<'a> SdfParser<'a> {
         let start = self.pos;
         while self.pos < self.input.len() {
             let ch = self.input.as_bytes()[self.pos];
-            if ch.is_ascii_digit() || ch == b'.' || ch == b'-' || ch == b'+' || ch == b'e' || ch == b'E' {
+            if ch.is_ascii_digit()
+                || ch == b'.'
+                || ch == b'-'
+                || ch == b'+'
+                || ch == b'e'
+                || ch == b'E'
+            {
                 self.pos += 1;
-            } else { break; }
+            } else {
+                break;
+            }
         }
         self.input[start..self.pos].parse().unwrap_or(0.0)
     }
 
-    fn at_end(&self) -> bool { self.pos >= self.input.len() }
+    fn at_end(&self) -> bool {
+        self.pos >= self.input.len()
+    }
 
     fn parse(&mut self) -> Result<SdfFile, String> {
         let mut file = SdfFile {
-            version: String::new(), design: String::new(),
+            version: String::new(),
+            design: String::new(),
             timescale: 1e-9, // default 1ns
             cells: Vec::new(),
         };
@@ -215,20 +293,34 @@ impl<'a> SdfParser<'a> {
         self.skip_ws();
         self.expect_char('(')?;
         let keyword = self.read_token();
-        if keyword != "DELAYFILE" { return Err(format!("SDF: expected DELAYFILE, got {}", keyword)); }
+        if keyword != "DELAYFILE" {
+            return Err(format!("SDF: expected DELAYFILE, got {}", keyword));
+        }
 
         loop {
             self.skip_ws();
-            if self.at_end() { break; }
+            if self.at_end() {
+                break;
+            }
             match self.peek() {
-                Some(')') => { self.pos += 1; break; }
+                Some(')') => {
+                    self.pos += 1;
+                    break;
+                }
                 Some('(') => {
                     self.pos += 1;
                     let kw = self.read_token();
                     match kw.as_str() {
-                        "SDFVERSION" => { file.version = self.read_quoted_string()?; self.expect_char(')')?; }
-                        "DESIGN" => { file.design = self.read_quoted_string()?; self.expect_char(')')?; }
-                        "DATE" | "VENDOR" | "PROGRAM" | "VERSION" | "DIVIDER" | "VOLTAGE" | "PROCESS" | "TEMPERATURE" => {
+                        "SDFVERSION" => {
+                            file.version = self.read_quoted_string()?;
+                            self.expect_char(')')?;
+                        }
+                        "DESIGN" => {
+                            file.design = self.read_quoted_string()?;
+                            self.expect_char(')')?;
+                        }
+                        "DATE" | "VENDOR" | "PROGRAM" | "VERSION" | "DIVIDER" | "VOLTAGE"
+                        | "PROCESS" | "TEMPERATURE" => {
                             // Skip value
                             self.skip_to_close_paren();
                         }
@@ -241,10 +333,14 @@ impl<'a> SdfParser<'a> {
                                 file.cells.push(cell);
                             }
                         }
-                        _ => { self.skip_to_close_paren(); }
+                        _ => {
+                            self.skip_to_close_paren();
+                        }
                     }
                 }
-                _ => { self.pos += 1; }
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
 
@@ -257,7 +353,12 @@ impl<'a> SdfParser<'a> {
             match self.input.as_bytes()[self.pos] {
                 b'(' => depth += 1,
                 b')' => depth -= 1,
-                b'"' => { self.pos += 1; while self.pos < self.input.len() && self.input.as_bytes()[self.pos] != b'"' { self.pos += 1; } }
+                b'"' => {
+                    self.pos += 1;
+                    while self.pos < self.input.len() && self.input.as_bytes()[self.pos] != b'"' {
+                        self.pos += 1;
+                    }
+                }
                 _ => {}
             }
             self.pos += 1;
@@ -281,32 +382,52 @@ impl<'a> SdfParser<'a> {
     }
 
     fn parse_cell(&mut self) -> Result<SdfCell, String> {
-        let mut cell = SdfCell { cell_type: String::new(), instance: String::new(), delays: Vec::new() };
+        let mut cell = SdfCell {
+            cell_type: String::new(),
+            instance: String::new(),
+            delays: Vec::new(),
+        };
 
         loop {
             self.skip_ws();
             match self.peek() {
-                Some(')') => { self.pos += 1; break; }
+                Some(')') => {
+                    self.pos += 1;
+                    break;
+                }
                 Some('(') => {
                     self.pos += 1;
                     let kw = self.read_token();
                     match kw.as_str() {
-                        "CELLTYPE" => { cell.cell_type = self.read_quoted_string()?; self.expect_char(')')?; }
+                        "CELLTYPE" => {
+                            cell.cell_type = self.read_quoted_string()?;
+                            self.expect_char(')')?;
+                        }
                         "INSTANCE" => {
                             self.skip_ws();
                             // Instance can be empty (for wildcard) or a path
-                            if self.peek() == Some(')') { self.pos += 1; }
-                            else {
+                            if self.peek() == Some(')') {
+                                self.pos += 1;
+                            } else {
                                 cell.instance = self.read_token();
                                 self.expect_char(')')?;
                             }
                         }
-                        "DELAY" => { self.parse_delay_section(&mut cell)?; }
-                        _ => { self.skip_to_close_paren(); }
+                        "DELAY" => {
+                            self.parse_delay_section(&mut cell)?;
+                        }
+                        "TIMINGCHECK" => {
+                            self.parse_timingcheck_section(&mut cell)?;
+                        }
+                        _ => {
+                            self.skip_to_close_paren();
+                        }
                     }
                 }
                 None => break,
-                _ => { self.pos += 1; }
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
 
@@ -317,7 +438,10 @@ impl<'a> SdfParser<'a> {
         loop {
             self.skip_ws();
             match self.peek() {
-                Some(')') => { self.pos += 1; return Ok(()); }
+                Some(')') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
                 Some('(') => {
                     self.pos += 1;
                     let kw = self.read_token();
@@ -325,11 +449,15 @@ impl<'a> SdfParser<'a> {
                         "ABSOLUTE" | "INCREMENT" => {
                             self.parse_delay_entries(cell)?;
                         }
-                        _ => { self.skip_to_close_paren(); }
+                        _ => {
+                            self.skip_to_close_paren();
+                        }
                     }
                 }
                 None => return Ok(()),
-                _ => { self.pos += 1; }
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
     }
@@ -338,7 +466,10 @@ impl<'a> SdfParser<'a> {
         loop {
             self.skip_ws();
             match self.peek() {
-                Some(')') => { self.pos += 1; return Ok(()); }
+                Some(')') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
                 Some('(') => {
                     self.pos += 1;
                     let kw = self.read_token();
@@ -349,7 +480,12 @@ impl<'a> SdfParser<'a> {
                             let rise = self.parse_delay_value()?;
                             let fall = self.parse_delay_value()?;
                             self.expect_char(')')?;
-                            cell.delays.push(SdfDelay::IoPath { input, output, rise, fall });
+                            cell.delays.push(SdfDelay::IoPath {
+                                input,
+                                output,
+                                rise,
+                                fall,
+                            });
                         }
                         "INTERCONNECT" => {
                             let source = self.read_token();
@@ -357,15 +493,136 @@ impl<'a> SdfParser<'a> {
                             let rise = self.parse_delay_value()?;
                             let fall = self.parse_delay_value()?;
                             self.expect_char(')')?;
-                            cell.delays.push(SdfDelay::Interconnect { source, dest, rise, fall });
+                            cell.delays.push(SdfDelay::Interconnect {
+                                source,
+                                dest,
+                                rise,
+                                fall,
+                            });
                         }
-                        _ => { self.skip_to_close_paren(); }
+                        _ => {
+                            self.skip_to_close_paren();
+                        }
                     }
                 }
                 None => return Ok(()),
-                _ => { self.pos += 1; }
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
+    }
+
+    /// `(TIMINGCHECK tchk ...)`: each check's ports and values; trailing
+    /// SCOND/CCOND and unknown checks are skipped.
+    fn parse_timingcheck_section(&mut self, cell: &mut SdfCell) -> Result<(), String> {
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(')') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some('(') => {
+                    self.pos += 1;
+                    let kind = self.read_token().to_ascii_uppercase();
+                    let (n_ports, n_values) = match kind.as_str() {
+                        "SETUP" | "HOLD" | "RECOVERY" | "REMOVAL" | "SKEW" => (2, 1),
+                        "SETUPHOLD" | "RECREM" | "NOCHANGE" => (2, 2),
+                        "WIDTH" | "PERIOD" => (1, 1),
+                        _ => {
+                            self.skip_to_close_paren();
+                            continue;
+                        }
+                    };
+                    let mut ports = Vec::with_capacity(n_ports);
+                    for _ in 0..n_ports {
+                        ports.push(self.parse_timing_port()?);
+                    }
+                    let mut values = Vec::with_capacity(n_values);
+                    for _ in 0..n_values {
+                        self.skip_ws();
+                        values.push(if self.input[self.pos..].starts_with("()") {
+                            self.pos += 2;
+                            None
+                        } else {
+                            Some(self.parse_delay_value()?)
+                        });
+                    }
+                    self.skip_to_close_paren();
+                    cell.delays.push(SdfDelay::TimingCheck {
+                        kind,
+                        ports,
+                        values,
+                    });
+                }
+                None => return Ok(()),
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    /// `port`, `(edge port)` or `(COND [name] expr port_spec)`.
+    fn parse_timing_port(&mut self) -> Result<SdfTimingPort, String> {
+        self.skip_ws();
+        if self.peek() != Some('(') {
+            return Ok(SdfTimingPort {
+                port: self.read_token(),
+                edge: None,
+                cond: None,
+            });
+        }
+        let open = self.pos;
+        self.pos += 1;
+        let kw = self.read_token();
+        if kw.eq_ignore_ascii_case("COND") {
+            // Balanced body; the port spec is its last element.
+            let start = self.pos;
+            self.skip_to_close_paren();
+            let body = self.input[start..self.pos - 1].trim();
+            let (cond, spec) = match body.strip_suffix(')') {
+                Some(inner) => {
+                    let mut depth = 0i32;
+                    let mut at = None;
+                    for (i, c) in inner.char_indices().rev() {
+                        match c {
+                            ')' => depth += 1,
+                            '(' if depth == 0 => {
+                                at = Some(i);
+                                break;
+                            }
+                            '(' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    let at = at.ok_or_else(|| format!("SDF: bad COND at pos {}", open))?;
+                    (&body[..at], &body[at..])
+                }
+                None => match body.rfind(char::is_whitespace) {
+                    Some(i) => (&body[..i], &body[i + 1..]),
+                    None => return Err(format!("SDF: bad COND at pos {}", open)),
+                },
+            };
+            let mut sub = SdfParser::new(spec);
+            let mut p = sub.parse_timing_port()?;
+            let cond = cond.trim();
+            // An optional QSTRING name precedes the condition.
+            let cond = match cond.strip_prefix('"').and_then(|c| c.split_once('"')) {
+                Some((_, rest)) => rest.trim(),
+                None => cond,
+            };
+            p.cond = Some(cond.to_string());
+            return Ok(p);
+        }
+        let port = self.read_token();
+        self.expect_char(')')?;
+        Ok(SdfTimingPort {
+            port,
+            edge: Some(kw.to_ascii_lowercase()),
+            cond: None,
+        })
     }
 
     /// Parse a delay value: either (min:typ:max) or (value)
@@ -396,13 +653,20 @@ impl<'a> SdfParser<'a> {
             let max = self.read_number();
             self.skip_ws();
             self.expect_char(')')?;
-            Ok(DelayTriple { min: first, typ, max })
+            Ok(DelayTriple {
+                min: first,
+                typ,
+                max,
+            })
         } else if self.peek() == Some(')') {
             // Single value
             self.pos += 1;
             Ok(DelayTriple::single(first))
         } else {
-            Err(format!("SDF: unexpected char in delay value at pos {}", self.pos))
+            Err(format!(
+                "SDF: unexpected char in delay value at pos {}",
+                self.pos
+            ))
         }
     }
 }
@@ -414,18 +678,19 @@ impl<'a> SdfParser<'a> {
 /// Annotate an elaborated design with SDF delays.
 /// `sim_timescale` is the simulation timescale in seconds (e.g., 1e-9 for 1ns).
 /// `delay_select` chooses min/typ/max from the SDF triples.
-pub fn annotate_sdf(
-    sdf: &SdfFile,
-    sim_timescale: f64,
-    delay_select: DelaySelect,
-) -> SdfAnnotation {
+pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect) -> SdfAnnotation {
     let mut annotation = SdfAnnotation::new();
     let scale = sdf.timescale / sim_timescale;
 
     for cell in &sdf.cells {
         for delay in &cell.delays {
             match delay {
-                SdfDelay::IoPath { input, output, rise, fall } => {
+                SdfDelay::IoPath {
+                    input,
+                    output,
+                    rise,
+                    fall,
+                } => {
                     let out_signal = format!("{}.{}", cell.instance, output);
                     let in_pin = format!("{}.{}", cell.instance, input);
                     let rise_ticks = (delay_select.pick(rise) * scale).round() as u64;
@@ -433,19 +698,50 @@ pub fn annotate_sdf(
                     let max_delay = rise_ticks.max(fall_ticks);
 
                     // Store max delay for the output signal (used by settle)
-                    let existing = annotation.signal_delays.entry(out_signal.clone()).or_insert(0);
+                    let existing = annotation
+                        .signal_delays
+                        .entry(out_signal.clone())
+                        .or_insert(0);
                     *existing = (*existing).max(max_delay);
 
                     // Store per-pin delay
-                    annotation.pin_delays.entry(out_signal).or_default()
-                        .push(PinDelay { input_pin: in_pin, rise: rise_ticks, fall: fall_ticks });
+                    annotation
+                        .pin_delays
+                        .entry(out_signal)
+                        .or_default()
+                        .push(PinDelay {
+                            input_pin: in_pin,
+                            rise: rise_ticks,
+                            fall: fall_ticks,
+                        });
                 }
-                SdfDelay::Interconnect { source: _, dest, rise, fall } => {
+                SdfDelay::Interconnect {
+                    source: _,
+                    dest,
+                    rise,
+                    fall,
+                } => {
                     let rise_ticks = (delay_select.pick(rise) * scale).round() as u64;
                     let fall_ticks = (delay_select.pick(fall) * scale).round() as u64;
                     let max_delay = rise_ticks.max(fall_ticks);
                     let existing = annotation.signal_delays.entry(dest.clone()).or_insert(0);
                     *existing = (*existing).max(max_delay);
+                }
+                SdfDelay::TimingCheck {
+                    kind,
+                    ports,
+                    values,
+                } => {
+                    annotation.timing_limits.push(SdfTimingLimit {
+                        cell_type: cell.cell_type.clone(),
+                        instance: cell.instance.clone(),
+                        kind: kind.clone(),
+                        ports: ports.clone(),
+                        limits: values
+                            .iter()
+                            .map(|v| v.map(|t| (delay_select.pick(&t) * scale).round() as i64))
+                            .collect(),
+                    });
                 }
             }
         }
@@ -483,12 +779,20 @@ mod tests {
         assert_eq!(sdf.cells[0].cell_type, "INV");
         assert_eq!(sdf.cells[0].instance, "u1");
         assert_eq!(sdf.cells[0].delays.len(), 1);
-        if let SdfDelay::IoPath { input, output, rise, fall } = &sdf.cells[0].delays[0] {
+        if let SdfDelay::IoPath {
+            input,
+            output,
+            rise,
+            fall,
+        } = &sdf.cells[0].delays[0]
+        {
             assert_eq!(input, "A");
             assert_eq!(output, "Y");
             assert!((rise.typ - 0.1).abs() < 1e-9);
             assert!((fall.typ - 0.08).abs() < 1e-9);
-        } else { panic!("expected IoPath"); }
+        } else {
+            panic!("expected IoPath");
+        }
     }
 
     #[test]
@@ -515,5 +819,48 @@ mod tests {
         // With ps timescale (1e-12), 0.25ns = 250ps = 250 ticks
         let ann_ps = annotate_sdf(&sdf, 1e-12, DelaySelect::Typ);
         assert_eq!(ann_ps.get_delay("top.buf1.X"), 250);
+    }
+
+    #[test]
+    fn test_timingcheck_entries() {
+        let sdf_content = r#"
+(DELAYFILE
+  (TIMESCALE 1ns)
+  (CELL
+    (CELLTYPE "DFF")
+    (INSTANCE top.u1)
+    (TIMINGCHECK
+      (SETUPHOLD D (posedge CK) (0.3:0.4:0.5) (-0.1))
+      (HOLD (COND SE==0 D) (posedge CK) ())
+      (WIDTH (negedge CK) (1.2))
+      (BIDIRECTSKEW A B (1) (1))
+    )
+  )
+)
+"#;
+        let sdf = parse_sdf(sdf_content).unwrap();
+        assert_eq!(sdf.cells[0].delays.len(), 3);
+        let ann = annotate_sdf(&sdf, 1e-12, DelaySelect::Typ);
+        let l = &ann.timing_limits;
+        assert_eq!(l.len(), 3);
+        assert_eq!(
+            (l[0].kind.as_str(), l[0].instance.as_str()),
+            ("SETUPHOLD", "top.u1")
+        );
+        assert_eq!(
+            l[0].ports[0],
+            SdfTimingPort {
+                port: "D".into(),
+                edge: None,
+                cond: None
+            }
+        );
+        assert_eq!(l[0].ports[1].edge.as_deref(), Some("posedge"));
+        assert_eq!(l[0].limits, vec![Some(400), Some(-100)]);
+        assert_eq!(l[1].ports[0].cond.as_deref(), Some("SE==0"));
+        assert_eq!(l[1].ports[0].port, "D");
+        assert_eq!(l[1].limits, vec![None]);
+        assert_eq!(l[2].ports[0].edge.as_deref(), Some("negedge"));
+        assert_eq!(l[2].limits, vec![Some(1200)]);
     }
 }

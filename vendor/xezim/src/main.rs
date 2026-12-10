@@ -1,9 +1,52 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+#[macro_use]
+mod stdio;
+
 // Opt-in end-of-run statistics footer (`--report-stats` / XEZIM_REPORT_STATS).
 // CLI-only plumbing, so it lives in the binary, not the library.
 mod report;
+
+// Other simulators' command-line spellings (`-do`, `-g`, `-sv_seed`, ...).
+mod cli_compat;
+mod cli_files;
+mod uvm_dir;
+
+/// The library's `chatter!` for the CLI: internal lines (run banner, `[PHASE]`
+/// timings) print only under `--verbose`/`--profile`/`--sim-debug`.
+macro_rules! chatter {
+    ($($arg:tt)*) => {
+        if xezim::verbose() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
+/// Stdout twin of `chatter!`, for the banner lines that have always gone to
+/// stdout.
+macro_rules! chatter_out {
+    ($($arg:tt)*) => {
+        if xezim::verbose() {
+            println!($($arg)*);
+        }
+    };
+}
+
+/// `run -all`: no time cap short of $finish or an empty event queue. Large,
+/// yet small enough that the simulator's conversion to ticks at a 1 fs
+/// precision still leaves room above it.
+const RUN_ALL_NS: u64 = 9_000_000_000_000;
+
+/// The one line every simulating run ends with. Scripts grep its
+/// `Simulation finished at time N` prefix.
+fn print_finish_line(time: u64, finished: bool) {
+    if finished {
+        println!("Simulation finished at time {} ($finish called)", time);
+    } else {
+        println!("Simulation finished at time {}", time);
+    }
+}
 
 // The `#[global_allocator]` lives in `xezim-core/src/lib.rs`, not here: Rust
 // allows only one per binary, and declaring it in the shared library covers the
@@ -17,7 +60,10 @@ fn default_design_cache_dir() -> PathBuf {
         return PathBuf::from(path).join("xezim").join("designs");
     }
     if let Some(home) = env::var_os("HOME").filter(|p| !p.is_empty()) {
-        return PathBuf::from(home).join(".cache").join("xezim").join("designs");
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("xezim")
+            .join("designs");
     }
     PathBuf::from(".xezim-cache")
 }
@@ -31,10 +77,14 @@ fn design_dependency_files(
     let default_exts = ["v".to_string(), "sv".to_string(), "V".to_string()];
     let exts = lib_exts.unwrap_or(&default_exts);
     for dir in lib_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(ext) = path.extension().and_then(|s| s.to_str()) else { continue };
+            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
             if path.is_file() && exts.iter().any(|candidate| candidate == ext) {
                 files.push(path);
             }
@@ -73,31 +123,76 @@ fn spawn_memory_watchdog() {
         _ => return, // /proc unavailable (non-Linux); skip silently
     };
     let limit_kb = total_kb / 4 * 3;
-    std::thread::spawn(move || {
-        let pid = std::process::id();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if let Some(rss_kb) = proc_kb("/proc/self/status", "VmRSS") {
-                if rss_kb > limit_kb {
-                    eprintln!(
-                        "[xezim][mem-watchdog] RSS {} MiB exceeds 3/4 of system memory ({} MiB of {} MiB) — killing pid {} to prevent OOM. Set XEZIM_NO_MEM_WATCHDOG=1 to disable.",
-                        rss_kb / 1024,
-                        limit_kb / 1024,
-                        total_kb / 1024,
-                        pid,
-                    );
-                    // SIGKILL self — bypasses panic handlers, no Drop runs,
-                    // but ensures the process actually exits even if a thread
-                    // is stuck inside a long allocation.
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
+    let watchdog = std::thread::Builder::new()
+        .name("xezim-memwatch".to_string())
+        .spawn(move || {
+            let pid = std::process::id();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if let Some(rss_kb) = proc_kb("/proc/self/status", "VmRSS") {
+                    if rss_kb > limit_kb {
+                        eprintln!(
+                            "[xezim][mem-watchdog] RSS {} MiB exceeds 3/4 of system memory ({} MiB of {} MiB) — killing pid {} to prevent OOM. Set XEZIM_NO_MEM_WATCHDOG=1 to disable.",
+                            rss_kb / 1024,
+                            limit_kb / 1024,
+                            total_kb / 1024,
+                            pid,
+                        );
+                        // SIGKILL self — bypasses panic handlers, no Drop runs,
+                        // but ensures the process actually exits even if a thread
+                        // is stuck inside a long allocation.
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGKILL);
+                        }
+                        // Fallback if libc isn't available somehow.
+                        std::process::exit(137);
                     }
-                    // Fallback if libc isn't available somehow.
-                    std::process::exit(137);
+                }
+            }
+        });
+    if let Err(e) = watchdog {
+        eprintln!("Warning: cannot spawn memory watchdog ({e}); running without it");
+    }
+}
+
+/// `-xezim_env <file>`: set (or with `unsetenv`, remove) the `XEZIM_*`
+/// variables a file lists, overriding the shell environment. Files apply in
+/// command-line order; a later setting wins.
+fn apply_xezim_env_files() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let files = match cli_files::env_files_in_args(&args) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    for f in files {
+        let text = match std::fs::read_to_string(&f) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("Error: cannot read -xezim_env file '{}': {}", f, e);
+                std::process::exit(1);
+            }
+        };
+        let settings = match cli_files::parse_env_file(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: -xezim_env file '{}': {}", f, e);
+                std::process::exit(1);
+            }
+        };
+        for (name, value) in settings {
+            // SAFETY: called first thing in `main`, before any other thread
+            // exists, so nothing reads the environment concurrently.
+            unsafe {
+                match value {
+                    Some(v) => env::set_var(&name, v),
+                    None => env::remove_var(&name),
                 }
             }
         }
-    });
+    }
 }
 
 fn print_usage() {
@@ -107,29 +202,92 @@ fn print_usage() {
     eprintln!("  --compile        Parse + elaborate, report diagnostics (no simulation)");
     eprintln!("  --simulate       Parse + elaborate + simulate (default)");
     eprintln!("Options:");
-    eprintln!("  -v               Verbose output");
     eprintln!("  -V               Print version and exit");
     eprintln!("  -I <dir>         Add directory to include search path");
     eprintln!("  -D <name>[=val]  Define a macro");
-    eprintln!("  -s <topmodule>   Specify the top-level module to elaborate");
+    eprintln!("  -uvm, --uvm      Add the UVM library named by XEZIM_UVM_DIR (its src include");
+    eprintln!("                   dir and uvm_pkg.sv); XEZIM_UVM_VERSION picks a release");
+    eprintln!("  -s, -top <top>   Specify the top-level module to elaborate");
     eprintln!("  --no-sim         Alias for --compile (deprecated)");
     eprintln!("  --preprocess     Run the preprocessor only; emit expanded text");
     eprintln!("  --dump-tokens    With --parse, print the token stream");
     eprintln!("  --dump-ast       With --parse, print the AST");
-    eprintln!("  --max-time <n>[ps|ns|us|ms|s]   Maximum simulation time; bare <n> is ns (default: 100000)");
-    eprintln!("  --sim-debug      Enable simulator [DEBUG]/[OPT] output (alias: --sim_debug)");
+    eprintln!(
+        "  --max-time <n>[fs|ps|ns|us|ms|s]   Maximum simulation time; bare <n> is ns (default: 100ms)"
+    );
+    eprintln!("  --save-at <time>[,<file>]  Save a checkpoint at the end of the last time slot at");
+    eprintln!(
+        "                   or before <time> (<n>[fs|ps|ns|us|ms|s], bare <n> is ns; file default"
+    );
+    eprintln!("                   xezim.ckpt); repeatable. The run continues after saving");
+    eprintln!("  --restore <file> Start from a checkpoint ($save, --save-at) of the same design,");
+    eprintln!("                   built by the same xezim");
+    eprintln!("  --sim-debug      Enable simulator [DEBUG]/[OPT] output (alias: --sim_debug);");
+    eprintln!("                   implies the --verbose engine lines");
     eprintln!("  --strict-top     Error out if -s names a module that does not exist (default)");
     eprintln!("  --no-strict-top  Warn and auto-detect the design root instead when -s names");
     eprintln!("                   a module that does not exist (for generated corpora whose");
     eprintln!("                   recorded top names are known-stale)");
-    eprintln!("  --error-exit     Exit nonzero if any $error was reported ($fatal always does)
+    eprintln!("  --profile        Print the [PROF] end-of-run profile report (edge-block, settle");
+    eprintln!("                   and timing counters) plus the --verbose engine lines ([PHASE]");
+    eprintln!("                   timings etc.). Same as XEZIM_PROFILE_REPORT=1. Adds overhead.");
+    eprintln!(
+        "  --error-exit     Exit nonzero if any $error was reported ($fatal always does)
   --relax-implicit-static  Accept `int x = ...;` inside a static subroutine
                    (§6.21) with a warning instead of an error. Also enabled by
-                   XEZIM_ALLOW_IMPLICIT_STATIC=1.");
-    eprintln!("  --verbose        Per-file compile progress: each file as it is parsed and the");
-    eprintln!("                   definitions (modules/interfaces/packages/...) it contributed");
+                   XEZIM_ALLOW_IMPLICIT_STATIC=1.
+  --relax-driver-conflicts  Report a variable written by conflicting drivers
+                   (two continuous assigns, continuous plus procedural writes,
+                   an always_comb/always_latch/always_ff variable written by
+                   another process; §6.5, §9.2.2) as a warning instead of an
+                   error. Also enabled by XEZIM_RELAX_DRIVER_CONFLICTS=1."
+    );
+    for f in sv_parser::relax_flags() {
+        eprintln!("  --relax-{}  Accept, with a warning: {}.", f.name, f.help);
+        eprintln!("                   Also enabled by {}=1.", f.env);
+    }
+    eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
+    eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
+    eprintln!("                   Also XEZIM_KEYWORDS=<ver>.");
+    eprintln!("  --no-config-keywords  Read the configuration keywords (`instance`, `cell`,");
+    eprintln!("                   `use`, ...) as names outside `begin_keywords` regions.");
+    eprintln!("                   Also XEZIM_NO_CONFIG_KEYWORDS=1.");
+    eprintln!("  --code-coverage[=<kinds>]  Collect code coverage: <kinds> is a comma list of");
+    eprintln!("                   stmt, branch, toggle (or all, the default). Counts go to");
+    eprintln!("                   xezim_cov.json (XEZIM_COV_DB) with the functional coverage;");
+    eprintln!("                   --verbose prints a summary. XEZIM_CODE_COVERAGE=<kinds> too.");
+    eprintln!("  --code-coverage-scope <path>[,<path>...]  Only instrument these instance");
+    eprintln!("                   subtrees (tb.dut) and packages. Repeatable.");
+    eprintln!("  --verbose        Internal engine lines, off by default: the version banner,");
+    eprintln!("                   [PHASE] timings, end-of-run engine counters ([PROF]/[FUSE]/");
+    eprintln!("                   [EVENT-EDGE]/[COV]), compile-time optimisation notes and");
+    eprintln!("                   --compile's design summary; plus per-file compile progress");
+    eprintln!("                   (each file as it is parsed and the definitions it contributed).");
+    eprintln!("                   Same as XEZIM_VERBOSE=1.");
     eprintln!("  --dump-files-list  Print the full resolved file list (after -f expansion):");
     eprintln!("                     sources in parse order, -v library files, -y library dirs");
+    eprintln!(
+        "  --upf <file>             Load IEEE 1801 power intent (repeatable): supply nets, power"
+    );
+    eprintln!(
+        "                           switches, domain corruption, isolation; UPF package functions"
+    );
+    eprintln!(
+        "  --upf-top <path>         Instance the UPF scope applies to (default: first instance of"
+    );
+    eprintln!("                           the set_design_top module)");
+    eprintln!(
+        "  --work=<lib>             VHDL library for the .vhd/.vhdl files that follow (default work)"
+    );
+    eprintln!("  --std=08|19              VHDL revision: VHDL-2008 (the default) or VHDL-2019");
+    eprintln!(
+        "  --ieee-asserts=<m>       VHDL assertions of the IEEE packages: enable (default), disable,"
+    );
+    eprintln!("                           disable-at-0 (as GHDL)");
+    eprintln!(
+        "  --assert-level=<s>       VHDL severity that stops the simulation: note, warning, error,"
+    );
+    eprintln!("                           failure (default), none (as GHDL)");
     eprintln!("  --dump-merged-sv <file>  Write the sources, fully preprocessed (`ifdef");
     eprintln!("                     resolved, macros expanded, `includes inlined), into one");
     eprintln!("                     self-contained .sv file — a standalone repro for");
@@ -140,6 +298,13 @@ fn print_usage() {
     eprintln!("  --dump-timescales  Print each module's timescale before the run (no source");
     eprintln!("                     $printtimescale needed); flags modules with no `timescale.");
     eprintln!("  --dpi-lib <so>   Load a DPI shared library (.so/.dylib/.dll)");
+    eprintln!("  <file>.c/.cc/.cpp/.cxx/.C  A DPI C/C++ source, on the command line or in a -f");
+    eprintln!("                   list: compiled with $CC/$CXX (else clang/clang++, else cc/c++)");
+    eprintln!("                   with xezim's svdpi.h and vpi_user.h on the include path,");
+    eprintln!("                   linked with any listed .o/.a into one library cached under");
+    eprintln!("                   $XEZIM_CACHE_DIR, $XDG_CACHE_HOME or ~/.cache (xezim/dpi),");
+    eprintln!("                   and loaded like --dpi-lib. A listed .so/.dylib/.dll is loaded");
+    eprintln!("                   as --dpi-lib");
     eprintln!("  --show-env-avail Print every XEZIM_* environment variable with a description");
     eprintln!("  --vpi-lib <so>   Load a VPI module and run its vlog_startup_routines (-m)");
     eprintln!("  --x-warn         Warn when a signal holding a valid 0/1 value takes an x bit");
@@ -153,23 +318,40 @@ fn print_usage() {
     eprintln!("                   XEZIM_TRACE_SIGNAL=name[,name...]  Trace elaboration");
     eprintln!("                   signal-table writes for matching names (debug).");
     eprintln!("                   XEZIM_TRACE_TYPE=name[,name...]  Trace typedef-width table");
-    eprintln!("                   writes and type-width resolutions for matching type names (debug).");
+    eprintln!(
+        "                   writes and type-width resolutions for matching type names (debug)."
+    );
     eprintln!("                   Also settable as X_WARN_LIMIT=N.");
     eprintln!("  --module-timescale <unit>/<prec>            Timescale for every module with no");
-    eprintln!("                     [mod1,mod2=]<unit>/<prec>   explicit source-level timescale (the");
-    eprintln!("                     named form limits it to the listed modules). Repeatable. Never");
-    eprintln!("                     overrides a `timeunit`/`timeprecision` decl or an active `timescale.");
+    eprintln!(
+        "                     [mod1,mod2=]<unit>/<prec>   explicit source-level timescale (the"
+    );
+    eprintln!(
+        "                     named form limits it to the listed modules). Repeatable. Never"
+    );
+    eprintln!(
+        "                     overrides a `timeunit`/`timeprecision` decl or an active `timescale."
+    );
     eprintln!("  --timescale <unit>/<prec>  Alias for the un-named --module-timescale form,");
     eprintln!("  -timescale <unit>/<prec>     spelled as other simulators spell it. Same rule:");
     eprintln!("                     it is a DEFAULT for design elements with no timescale");
     eprintln!("                     directive, and never overrides an explicit one.");
+    eprintln!("  -override_timescale <unit>/<prec>  One timescale for EVERY design element,");
+    eprintln!("                     package and compilation unit: every `timescale directive,");
+    eprintln!("                     `timeunit`/`timeprecision` decl and --module-timescale is");
+    eprintln!("                     ignored (e.g. 1ns/1ns, 1ps/1ps). Unit-suffixed literals");
+    eprintln!("                     such as #3ns keep their absolute value.");
     eprintln!("  --report-stats[=json]  Print an end-of-run statistics footer on stderr");
     eprintln!("                   (human text; '=json' emits one JSON line instead). Off by");
     eprintln!("                   default. XEZIM_REPORT_STATS=1|json enables it too; the");
     eprintln!("                   flag wins over the environment.");
-    eprintln!("  --cache          Enable the EXPERIMENTAL warm-start design cache (off by default;");
+    eprintln!(
+        "  --cache          Enable the EXPERIMENTAL warm-start design cache (off by default;"
+    );
     eprintln!("                   also enabled by XEZIM_ENABLE_CACHE=1 or --cache-dir).");
-    eprintln!("  --cache-dir <dir> Store/reuse content-addressed elaborated designs (implies --cache)");
+    eprintln!(
+        "  --cache-dir <dir> Store/reuse content-addressed elaborated designs (implies --cache)"
+    );
     eprintln!("                    (default: $XEZIM_CACHE_DIR or $XDG_CACHE_HOME/xezim/designs).");
     eprintln!("  --no-cache       Force-disable the design cache (default; XEZIM_NO_CACHE=1 too).");
     eprintln!("  --artifact-compression <none|1-22>  -o artifact compression: 'none' writes raw");
@@ -180,16 +362,20 @@ fn print_usage() {
     eprintln!("                   Can also be set via XEZIM_CACHE_COMPRESSION_LEVEL=N.");
     eprintln!("  --cache-stats    Print compression statistics when reading/writing cache files.");
     eprintln!("                   Can also be set via XEZIM_CACHE_STATS=1.");
-    eprintln!("  -l, --log <file> Redirect all stdout/stderr (including DPI output) to <file>
+    eprintln!(
+        "  -l, --log <file> Redirect all stdout/stderr (including DPI output) to <file>
   -v <file>        Library file: modules compiled only to resolve instantiations
   --primitive-verbose  Show parse/adoption diagnostics for explicit -v files
   -y <dir>         Library directory: <module>.<ext> loaded on demand
   +libext+<ext>+.. Extension list for -y search (replaces default .v/.sv/.V)
-  +nospecify       Suppress specify-block path delays (zero-delay gate sim)
+  +nospecify       Suppress specify-block path delays and timing checks (zero-delay gate sim)
   +delay_mode_zero Force all structural (specify/SDF) delays to 0 (fast functional GLS)
   +delay_mode_unit Collapse every nonzero structural delay to 1 time unit
   +mindelays/+typdelays/+maxdelays  min:typ:max selection (specify + SDF; default typ)
-  +notimingcheck   Accepted no-op (specify timing checks are not modeled)");
+  +notimingcheck   Disable specify timing checks ($setup, $hold, $width, ...)
+  +no_notifier     Report timing violations without toggling notifiers
+  +no_tchk_msg     Toggle notifiers without printing timing violations"
+    );
     eprintln!("  --xtrace <file>  Emit an XTrace dump to <file> (compliance Level 0:");
     eprintln!("                   dictionary + time + signal deltas + event records).");
     eprintln!("                   A '.zst'/'.zstd' suffix zstd-compresses the stream.");
@@ -203,6 +389,8 @@ fn print_usage() {
     eprintln!("  --xtrace-profile <name>  @profile header value (default: minimal).");
     eprintln!("  --xtrace-compress <none|zstd>  Compress the XTrace stream (declared in");
     eprintln!("                   the @compression header; forces a '.zst' file name).");
+    eprintln!("  --tee <file>     Copy stdout/stderr to <file> and retain console output");
+    eprintln!("  -vcd [dumpon]    Enable source-driven VCD dumping (same as --wave)");
     eprintln!("  --wave           Compile the model WITH waveform support, enabling the");
     eprintln!("                   `$dumpfile`/`$dumpvars` VCD tasks. Off by default: an");
     eprintln!("                   active dump forces loops onto the slower AST path and");
@@ -211,6 +399,27 @@ fn print_usage() {
     eprintln!("  --fst <file>     Emit an FST (GTKWave binary) waveform dump to <file>.");
     eprintln!("  --fst-scope <hier>  Restrict the FST dump to signals under <hier>");
     eprintln!("                   (exact name or '<hier>.' prefix). Repeatable.");
+    eprintln!("  -fst_scope_file <file>  (--fst-scope-file) FST scopes from a file: one or");
+    eprintln!("                   more per line, '#' or '//' comments. Adds to --fst-scope.");
+    eprintln!("  --wave-suppress <entry>  EXCLUDE signals from the VCD, FST and XTrace dumps.");
+    eprintln!("                   Repeatable, and the two entry forms may be mixed: a bare name");
+    eprintln!("                   is a MODULE definition, so every instance of it at any depth");
+    eprintln!("                   goes; a dotted name is one hierarchical path, with or without");
+    eprintln!("                   the top-module prefix: an instance, an instance array, a");
+    eprintln!("                   generate block or one variable. A bare name that is no module");
+    eprintln!("                   is a path below the top module.");
+    eprintln!("  --wave-suppress-module <name>  --wave-suppress, reading <name> as a module");
+    eprintln!("                   definition even if an instance carries the same name.");
+    eprintln!("  -wave_suppress_file <file>  (--wave-suppress-file) Exclusions from a file: one");
+    eprintln!(
+        "                   or more per line, '#' or '//' comments. Adds to --wave-suppress."
+    );
+    eprintln!("  --fst-repack[=N] gzip-wrap the finished FST on a clean close (GTKWave's");
+    eprintln!("                   repack-on-close; deflate level N, 1..9, default 6). About");
+    eprintln!("                   1.5x smaller; readers inflate it on open.");
+    eprintln!("  -xezim_env <file>  (--xezim-env) Set XEZIM_* variables from a file before");
+    eprintln!("                   anything reads them: NAME=value, export NAME=value,");
+    eprintln!("                   setenv NAME value, unsetenv NAME. Overrides the shell.");
     eprintln!("  --sv2017         Parse as IEEE 1800-2017 (default is 1800-2023)");
     eprintln!("  --sv2023         Parse as IEEE 1800-2023 (default; kept for back-compat)");
     eprintln!("  --no-strict      Disable strict negative-test diagnostics (accept LRM-illegal");
@@ -225,6 +434,44 @@ fn print_usage() {
     eprintln!("                   (same seed -> byte-identical run; affects e.g. the");
     eprintln!("                   number of packets a random UVM test collects)");
     eprintln!("  -f/-c filelist   Recursive; options inside filelist are supported");
+    eprintln!("Other simulators' spellings (also accepted inside -f files):");
+    eprintln!("  <top> ...        A bare design-unit name (or work.<top>) that is not a file");
+    eprintln!("                   names a top module, like -s; repeat for several tops");
+    eprintln!("  -F <file>        Args file; +incdir+ paths resolve against the args file's");
+    eprintln!("                   directory, else as given. -file = -f");
+    eprintln!(
+        "  -do \"<cmds>\"     Also -do <file.do>. Subset: run -all (until $finish), run <n><unit>"
+    );
+    eprintln!(
+        "                   (summed; --max-time still caps), quit [-f], exit [-f], do <file>."
+    );
+    eprintln!(
+        "                   Other commands are an error. No run before quit = elaborate only"
+    );
+    eprintln!(
+        "  -gNAME=VAL       Parameter default for every module declaring an overridable NAME"
+    );
+    eprintln!("                   (instance values still win); -g/<top>/NAME=VAL: one module only");
+    eprintln!("  -GNAME=VAL       Same, and it also replaces instance and defparam values");
+    eprintln!("  -sv_seed <n|random>  Same as +seed=<n|random>; also -svseed, -seed and the");
+    eprintln!("                   =<n> forms (-sv_seed=5), on the command line or in -f files");
+    eprintln!("  -sv_lib <name>, -sv_root <dir>  DPI library <dir>/<name>.so (see --dpi-lib)");
+    eprintln!("  -CFLAGS \"<args>\", -LDFLAGS \"<args>\"  Extra compiler / linker arguments");
+    eprintln!("                   for the DPI C/C++ sources (-ccflags, -ldflags are the same)");
+    eprintln!("  -logfile <file>  Same as -l (redirects; the terminal gets nothing)");
+    eprintln!("  -c               With no file after it: accepted (batch mode is the only mode)");
+    eprintln!(
+        "  -work/-L/-Lf/-lib <lib>  Ignored with one warning: every run compiles from source"
+    );
+    eprintln!("  -sv12compat, -sv17compat  Same as --sv2017 (-sv05compat/-sv09compat warn)");
+    eprintln!("  +cover[=<letters>], -coverage  Code coverage (see --code-coverage): s, b, t");
+    eprintln!("                   = stmt, branch, toggle; bare = all three. Other letters are");
+    eprintln!("                   ignored with a warning");
+    eprintln!("  -sv, -mfcu, -quiet, -64, -batch, -nologo, +acc[=..], -<step>args=..,");
+    eprintln!("  -suppress <ids>, +fcover, -sva,");
+    eprintln!("  -assertdebug     Accepted, no effect");
+    eprintln!("  -sfcu, -t <res>, -wlf <file>  Accepted with a warning (one compilation unit;");
+    eprintln!("                   finest precision; waveforms come from --fst/--wave)");
 }
 
 fn print_version() {
@@ -232,8 +479,21 @@ fn print_version() {
     // parsed by scripts. The build provenance follows in the same shape the
     // run banner uses, so a log and a `-V` can be matched by eye.
     println!("xezim version {}", env!("CARGO_PKG_VERSION"));
-    println!("git {} ({})", env!("XEZIM_GIT_HASH"), env!("XEZIM_GIT_DATE"));
+    println!(
+        "git {} ({})",
+        env!("XEZIM_GIT_HASH"),
+        env!("XEZIM_GIT_DATE")
+    );
     println!("tag {}", env!("XEZIM_GIT_TAG"));
+}
+
+fn print_simulation_banner() {
+    println!("=== xezim {} ===", env!("CARGO_PKG_VERSION"));
+    println!(
+        "git {} ({})",
+        env!("XEZIM_GIT_HASH"),
+        env!("XEZIM_GIT_DATE")
+    );
 }
 
 /// Parse a SystemVerilog time literal (`1ns`, `10ns`, `100ps`) to a power-of-
@@ -246,7 +506,12 @@ fn parse_time_literal(s: &str) -> Result<i32, String> {
         "1" => 0,
         "10" => 1,
         "100" => 2,
-        other => return Err(format!("invalid time mantissa '{}' (must be 1, 10, or 100)", other)),
+        other => {
+            return Err(format!(
+                "invalid time mantissa '{}' (must be 1, 10, or 100)",
+                other
+            ));
+        }
     };
     let unit_exp = match unit.trim() {
         "s" => 0,
@@ -263,7 +528,10 @@ fn parse_time_literal(s: &str) -> Result<i32, String> {
 /// Parse a `<unit>/<precision>` timescale value, checking precision <= unit.
 fn parse_timescale_value(d: &str) -> Result<(i32, i32), String> {
     let (u, p) = d.split_once('/').ok_or_else(|| {
-        format!("invalid --module-timescale value '{}' (expected <unit>/<precision>)", d)
+        format!(
+            "invalid --module-timescale value '{}' (expected <unit>/<precision>)",
+            d
+        )
     })?;
     let ue = parse_time_literal(u)?;
     let pe = parse_time_literal(p)?;
@@ -283,14 +551,19 @@ fn parse_timescale_value(d: &str) -> Result<(i32, i32), String> {
 /// Build the `--module-timescale` configuration from raw option strings,
 /// validating units and detecting conflicting named assignments.
 /// Parse a `--max-time` value: a bare number is NANOSECONDS (historical
-/// default), an attached suffix selects the unit: `30000000ps`, `30us`,
+/// default), an attached suffix selects the unit: `925000000000fs`, `30us`,
 /// `1ms`, `2s` (case-insensitive; `us` or `µs`). Returns nanoseconds.
 /// A customer run set `--max-time 30000000` intending picoseconds under a
 /// 1ps timescale and got 30 ms — the unit was invisible and unspellable.
 fn parse_max_time(raw: &str) -> Result<u64, String> {
     let t = raw.trim();
     let lower = t.to_ascii_lowercase();
-    let (num_str, factor_ns): (&str, f64) = if let Some(n) = lower.strip_suffix("ps") {
+    let (num_str, factor_ns): (&str, f64) = if let Some(n) = lower
+        .strip_suffix("fs")
+        .filter(|n| n.trim().parse::<f64>().is_ok())
+    {
+        (n, 1e-6)
+    } else if let Some(n) = lower.strip_suffix("ps") {
         (n, 1e-3)
     } else if let Some(n) = lower.strip_suffix("ns") {
         (n, 1.0)
@@ -305,15 +578,34 @@ fn parse_max_time(raw: &str) -> Result<u64, String> {
     } else {
         (lower.as_str(), 1.0)
     };
-    let num: f64 = num_str
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid --max-time value '{}' (expected <n>[ps|ns|us|ms|s])", raw))?;
+    let num: f64 = num_str.trim().parse().map_err(|_| {
+        format!(
+            "invalid --max-time value '{}' (expected <n>[fs|ps|ns|us|ms|s])",
+            raw
+        )
+    })?;
     if !(num > 0.0) {
         return Err(format!("--max-time must be positive, got '{}'", raw));
     }
-    let ns = num * factor_ns;
-    let rounded = ns.round();
+    // Keep integer femtoseconds exact above f64's 53-bit mantissa. Rounding
+    // to whole ns happens once, after the unit conversion (#1113).
+    if let Some(fs) = lower
+        .strip_suffix("fs")
+        .and_then(|value| value.trim().parse::<u128>().ok())
+    {
+        let ns = fs / 1_000_000 + u128::from(fs % 1_000_000 >= 500_000);
+        if ns >= u64::MAX as u128 {
+            return Ok(u64::MAX);
+        }
+        if ns == 0 {
+            return Err(format!(
+                "--max-time '{}' is below 1 ns; the cap is tracked in whole nanoseconds",
+                raw
+            ));
+        }
+        return Ok(ns as u64);
+    }
+    let rounded = (num * factor_ns).round();
     if rounded < 1.0 {
         return Err(format!(
             "--max-time '{}' is below 1 ns; the cap is tracked in whole nanoseconds",
@@ -323,9 +615,62 @@ fn parse_max_time(raw: &str) -> Result<u64, String> {
     Ok(rounded as u64)
 }
 
+/// Parse a `--save-at` time: like `--max-time`, a bare number is
+/// nanoseconds, but zero and anything below 1 ns are also accepted.
+/// Returns seconds.
+fn parse_save_time(raw: &str) -> Result<f64, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let units = [
+        ("fs", 1e-15),
+        ("ps", 1e-12),
+        ("ns", 1e-9),
+        ("µs", 1e-6),
+        ("us", 1e-6),
+        ("ms", 1e-3),
+        ("s", 1.0),
+    ];
+    let (num, scale) = units
+        .iter()
+        .find_map(|(u, f)| lower.strip_suffix(u).map(|n| (n, *f)))
+        .unwrap_or((lower.as_str(), 1e-9));
+    match num.trim().parse::<f64>() {
+        Ok(n) if n >= 0.0 => Ok(n * scale),
+        _ => Err(format!(
+            "invalid --save-at time '{}' (expected <n>[fs|ps|ns|us|ms|s])",
+            raw
+        )),
+    }
+}
+
+/// Marks an `-override_timescale` value inside the `--module-timescale`
+/// argument list (a module name cannot start with `+`).
+const OVERRIDE_TIMESCALE_TAG: &str = "+force+";
+
+/// The `<unit>/<prec>` value of an `-override_timescale` spelling at `t`
+/// (`-override_timescale`, `--override_timescale`, `-override-timescale`,
+/// `--override-timescale`, each with a following value or `=value`), as
+/// `Some(Some(value))`; `Some(None)` when the value is the next token; `None`
+/// when `t` is not one of these spellings.
+fn override_timescale_flag(t: &str) -> Option<Option<&str>> {
+    let body = t.strip_prefix("--").or_else(|| t.strip_prefix('-'))?;
+    let (name, value) = match body.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (body, None),
+    };
+    matches!(name, "override_timescale" | "override-timescale").then_some(value)
+}
+
 fn build_module_timescale_cli(raw: &[String]) -> Result<xezim::ModuleTimescaleCli, String> {
     let mut cli = xezim::ModuleTimescaleCli::default();
     for spec in raw {
+        // `-override_timescale`: the last one given wins.
+        if let Some(v) = spec.strip_prefix(OVERRIDE_TIMESCALE_TAG) {
+            cli.force = Some(
+                parse_timescale_value(v)
+                    .map_err(|e| e.replace("--module-timescale", "-override_timescale"))?,
+            );
+            continue;
+        }
         let (modules, value) = match spec.split_once('=') {
             Some((m, v)) => (Some(m), v),
             None => (None, spec.as_str()),
@@ -385,6 +730,35 @@ fn push_plus_libext(arg: &str, lib_exts: &mut Option<Vec<String>>) {
     }
 }
 
+/// The opt-in parser relaxations (`--relax-<name>`, one per
+/// `sv_parser::RelaxFlag`), `--no-config-keywords` and `--keywords=<ver>`
+/// (#608, #622-#629). True when `flag` is one of them.
+fn handle_relax_flag(flag: &str) -> bool {
+    if let Some(name) = flag.strip_prefix("--relax-")
+        && let Some(f) = sv_parser::relax_flags().into_iter().find(|f| f.name == name)
+    {
+        f.set(true);
+        return true;
+    }
+    if flag == "--no-config-keywords" {
+        sv_parser::lexer::scanner::set_no_config_keywords(true);
+        return true;
+    }
+    if let Some(v) = flag.strip_prefix("--keywords=") {
+        set_keywords(v);
+        return true;
+    }
+    false
+}
+
+/// `--keywords <version>`: the §22.14 keyword set outside `begin_keywords`.
+fn set_keywords(version: &str) {
+    if let Err(e) = sv_parser::lexer::scanner::set_default_keywords(version) {
+        eprintln!("Error: --keywords: {e}");
+        std::process::exit(1);
+    }
+}
+
 /// Recognize the commercial gate-level-simulation (GLS) delay/timing flag
 /// family so it never falls silently into the generic
 /// plusarg bucket. Returns true if `flag` was consumed here.
@@ -396,9 +770,9 @@ fn push_plus_libext(arg: &str, lib_exts: &mut Option<Vec<String>>) {
 /// - Flags whose effect xezim cannot model (`+delay_mode_distributed`, pulse
 ///   control, transport/multisource interconnect delays) warn ONCE so the user
 ///   knows the timing is approximated — never silent.
-/// - Timing-check controls (`+no_notifier`, `+neg_tchk`, …) are recognized
-///   no-ops: xezim does not model specify timing checks, so there is nothing to
-///   toggle (same rationale as `+notimingcheck`).
+/// - `+no_notifier` / `+no_tchk_msg` split a timing violation's two effects
+///   (notifier toggle, message). The other timing-check controls (`+neg_tchk`,
+///   …) are recognized no-ops.
 fn handle_gls_flag(flag: &str) -> bool {
     // `+pulse_e/0`, `+pulse_r/95` etc. carry a trailing value.
     let head = flag.split('/').next().unwrap_or(flag);
@@ -412,10 +786,17 @@ fn handle_gls_flag(flag: &str) -> bool {
         // Path delays are what xezim already uses when a specify block is
         // present — recognized, no behavior change.
         "+delay_mode_path" | "-delay_mode_path" => {}
-        // Timing-check control: nothing to disable (checks aren't modeled).
-        "+no_notifier" | "+no_tchk_msg" | "+neg_tchk" | "+nonegdelay"
-        | "+old_ntc" | "+ntc_warn" | "+nosdferror" | "+nocelldefinepragma"
-        | "+sdf_verbose" | "+sdfverbose" => {}
+        "+no_notifier" => xezim::compiler::simulator::set_no_notifier(true),
+        "+no_tchk_msg" => xezim::compiler::simulator::set_no_tchk_msg(true),
+        // Negative limits are always honored; the rest have no xezim analogue.
+        "+neg_tchk"
+        | "+nonegdelay"
+        | "+old_ntc"
+        | "+ntc_warn"
+        | "+nosdferror"
+        | "+nocelldefinepragma"
+        | "+sdf_verbose"
+        | "+sdfverbose" => {}
         // Behavior xezim cannot model — warn once, don't pretend.
         "+delay_mode_distributed" | "-delay_mode_distributed" => {
             eprintln!(
@@ -425,8 +806,12 @@ fn handle_gls_flag(flag: &str) -> bool {
                 flag
             );
         }
-        "+pulse_e" | "+pulse_r" | "+pulse_int_e" | "+pulse_int_r"
-        | "+transport_int_delays" | "+transport_path_delays"
+        "+pulse_e"
+        | "+pulse_r"
+        | "+pulse_int_e"
+        | "+pulse_int_r"
+        | "+transport_int_delays"
+        | "+transport_path_delays"
         | "+multisource_int_delays" => {
             eprintln!(
                 "Warning: {} (pulse/transport/multisource delay control) is not modeled by xezim; \
@@ -449,6 +834,24 @@ fn push_plus_define(arg: &str, defines: &mut Vec<(String, Option<String>)>) {
     }
 }
 
+/// `-F`'s `+incdir+` rule: a relative directory names one next to the args
+/// file first, and only falls back to the path as given when there is none.
+/// resolve_rel()'s as-given-first order cannot do this: `.` always exists, so
+/// `+incdir+.` in an args file elsewhere meant the working directory, never
+/// the file's own.
+fn resolve_rel_file_first(base: &Path, p: &str) -> String {
+    let pp = Path::new(p);
+    if pp.is_absolute() {
+        return p.to_string();
+    }
+    let joined = base.join(pp);
+    if joined.exists() || !pp.exists() {
+        joined.to_string_lossy().to_string()
+    } else {
+        p.to_string()
+    }
+}
+
 fn resolve_rel(base: &Path, p: &str) -> String {
     let pp = Path::new(p);
     if pp.is_absolute() {
@@ -460,43 +863,34 @@ fn resolve_rel(base: &Path, p: &str) -> String {
     }
 }
 
+/// Per source: where each line of its preprocessed text came from.
+type LineMaps = Vec<Option<xezim::sv_parser::source_map::LineMap>>;
+
+/// Preprocessed text of each source and its line map. On failure, the
+/// rendered preprocessor diagnostics.
 fn preprocess_sources(
     sources: &[String],
     source_files: &[String],
     include_dirs: &[String],
     defines: &[(String, Option<String>)],
-) -> Result<Vec<String>, String> {
-    let mut pp = xezim::preprocessor::Preprocessor::new();
-    for dir in include_dirs {
-        pp.add_include_dir(std::path::PathBuf::from(dir));
+) -> Result<(Vec<String>, LineMaps, xezim_core::PreprocessedSources), Vec<String>> {
+    // The same pass elaboration runs; its result is handed to the simulate
+    // path (see `xezim::stash_preprocessed`) so the design is not
+    // preprocessed a second time.
+    let mut pre = xezim_core::preprocess_design(sources, source_files, include_dirs, defines);
+    // §22 strict-mode directive errors (`\`line`/`\`pragma`/`\`resetall`/…)
+    // and failed `include`s; a non-empty list fails the run.
+    if !pre.errors.is_empty() {
+        return Err(std::mem::take(&mut pre.errors));
     }
-    for (name, val) in defines {
-        pp.define(
-            name.clone(),
-            xezim::preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: val.clone().unwrap_or_default(),
-            },
-        );
-    }
-
-    let mut preprocessed = Vec::with_capacity(sources.len());
-    for (i, source) in sources.iter().enumerate() {
-        let source_path = source_files.get(i).map(|p| std::path::PathBuf::from(p));
-        preprocessed.push(pp.preprocess_file(source, source_path.as_deref()));
-    }
-    // §22 strict-mode directive errors (`\`line`/`\`pragma`/`\`resetall`/…).
-    // Collected only when strict checks are on; a non-empty list fails the run.
-    if !pp.errors().is_empty() {
-        return Err(pp.errors().join("; "));
-    }
-    Ok(preprocessed)
+    let texts = std::mem::take(&mut pre.texts);
+    let maps = std::mem::take(&mut pre.line_maps);
+    Ok((texts, maps, pre))
 }
 
 /// Expand `$VAR` and `${VAR}` style references against the process
 /// environment. Unknown variables expand to empty (matching the typical
-/// VCS / Xcelium / Verilator behaviour on `-f` filelists). Used so that
+/// behaviour of other simulators on `-f` filelists). Used so that
 /// command files like core-v-verif's `${DV_UVML_HRTBT_PATH}/pkg.flist`
 /// resolve without requiring callers to pre-substitute.
 fn expand_env_vars(s: &str) -> String {
@@ -572,6 +966,7 @@ fn split_filelist_line(line: &str) -> Vec<String> {
 fn process_command_file(
     path: &str,
     source_files: &mut Vec<String>,
+    top_modules: &mut Vec<String>,
     include_dirs: &mut Vec<String>,
     defines: &mut Vec<(String, Option<String>)>,
     lib_dirs: &mut Vec<String>,
@@ -581,6 +976,8 @@ fn process_command_file(
     nospecify: &mut bool,
     primitive_verbose: &mut bool,
     module_timescale_args: &mut Vec<String>,
+    compat: &mut cli_compat::CompatArgs,
+    incdir_rel: bool,
 ) -> Result<(), String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read command file '{}': {}", path, e))?;
@@ -621,7 +1018,28 @@ fn process_command_file(
         let mut i = 0usize;
         while i < toks.len() {
             let t = toks[i].as_str();
+            let used = cli_compat::handle_flag(&toks, i, compat, plusargs)
+                .map_err(|e| format!("{} (in args file '{}')", e, path))?;
+            if used > 0 {
+                i += used;
+                continue;
+            }
             match t {
+                "-s" | "-top" => {
+                    i += 1;
+                    let top = toks
+                        .get(i)
+                        .filter(|top| !top.is_empty() && !top.starts_with('-'))
+                        .ok_or_else(|| {
+                            format!("{} requires a top module (in args file '{}')", t, path)
+                        })?;
+                    top_modules.push(top.clone());
+                }
+                // `-c` with no file after it: batch-mode switch, nothing to do.
+                "-c" if !cli_compat::c_takes_file(
+                    toks.get(i + 1).map(|s| s.as_str()),
+                    &compat.libs,
+                ) => {}
                 "-I" => {
                     i += 1;
                     if i < toks.len() {
@@ -654,14 +1072,60 @@ fn process_command_file(
                 "+nospecify" | "-nospecify" => {
                     *nospecify = true;
                 }
-                "+notimingcheck" | "+notimingchecks" | "-notimingchecks" => {}
-                "-f" | "-c" => {
+                "+notimingcheck" | "+notimingchecks" | "-notimingchecks" => {
+                    xezim::compiler::simulator::set_no_timing_checks(true);
+                }
+                // `-F` differs from `-f` only in resolving `+incdir+` paths
+                // against the args file's own directory, else as given (see
+                // resolve_rel_file_first). `-file` is a long spelling of `-f`.
+                // `--fst-scope-file <file>` (path relative to this args
+                // file); ahead of the `-f<file>` prefix form below.
+                _ if cli_files::option_value(t, cli_files::FST_SCOPE_FILE_NAMES).is_some() => {
+                    let v = match cli_files::option_value(t, cli_files::FST_SCOPE_FILE_NAMES) {
+                        Some(Some(v)) => Some(v.to_string()),
+                        _ => {
+                            i += 1;
+                            toks.get(i).map(|s| s.to_string())
+                        }
+                    };
+                    if let Some(v) = v {
+                        compat.fst_scope_files.push(resolve_rel(base, &v));
+                    }
+                }
+                // `-wave_suppress_file <file>` (path relative to this args
+                // file); one `--wave-suppress` entry per line.
+                _ if cli_files::option_value(t, cli_files::WAVE_SUPPRESS_FILE_NAMES).is_some() => {
+                    let v = match cli_files::option_value(t, cli_files::WAVE_SUPPRESS_FILE_NAMES) {
+                        Some(Some(v)) => Some(v.to_string()),
+                        _ => {
+                            i += 1;
+                            toks.get(i).map(|s| s.to_string())
+                        }
+                    };
+                    if let Some(v) = v {
+                        compat.wave_suppress_files.push(resolve_rel(base, &v));
+                    }
+                }
+                // `-xezim_env` must be on the command line: the environment
+                // is set before any args file is read.
+                _ if cli_files::option_value(t, cli_files::XEZIM_ENV_NAMES).is_some() => {
+                    if cli_files::option_value(t, cli_files::XEZIM_ENV_NAMES) == Some(None) {
+                        i += 1;
+                    }
+                    eprintln!(
+                        "Warning: -xezim_env in args file '{}' is ignored; give it on the command line",
+                        path
+                    );
+                }
+                "-f" | "-c" | "-F" | "-file" => {
+                    let nested_rel = t == "-F";
                     i += 1;
                     if i < toks.len() {
                         let nested = resolve_rel(base, &toks[i]);
                         process_command_file(
                             &nested,
                             source_files,
+                            top_modules,
                             include_dirs,
                             defines,
                             lib_dirs,
@@ -671,6 +1135,8 @@ fn process_command_file(
                             nospecify,
                             primitive_verbose,
                             module_timescale_args,
+                            compat,
+                            nested_rel,
                         )?;
                     }
                 }
@@ -690,6 +1156,7 @@ fn process_command_file(
                     process_command_file(
                         &nested,
                         source_files,
+                        top_modules,
                         include_dirs,
                         defines,
                         lib_dirs,
@@ -699,10 +1166,18 @@ fn process_command_file(
                         nospecify,
                         primitive_verbose,
                         module_timescale_args,
+                        compat,
+                        false,
                     )?;
                 }
                 _ if t.starts_with("+incdir+") => {
+                    let first = include_dirs.len();
                     push_plus_incdir(t, include_dirs);
+                    if incdir_rel {
+                        for d in &mut include_dirs[first..] {
+                            *d = resolve_rel_file_first(base, d);
+                        }
+                    }
                 }
                 "--primitive-verbose" => {
                     *primitive_verbose = true;
@@ -716,10 +1191,21 @@ fn process_command_file(
                 "--no-strict-top" => {
                     xezim::set_strict_top(false);
                 }
+                "--relax-driver-conflicts" => {
+                    xezim_core::elaborate::set_relax_driver_conflicts(true);
+                }
                 _ if t.starts_with("+define+") => {
                     push_plus_define(t, defines);
                 }
                 _ if handle_gls_flag(t) => {}
+                _ if handle_relax_flag(t) => {}
+                "--keywords" => {
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| format!("--keywords requires a version (in args file '{}')", path))?;
+                    set_keywords(v);
+                }
                 // `--module-timescale <v>` / `--module-timescale=<v>` inside an
                 // args file (a customer args file used the `=` form; it was
                 // silently ignored and every no-`timescale module fell back to
@@ -749,20 +1235,22 @@ fn process_command_file(
                 _ if t.starts_with("--timescale=") => {
                     module_timescale_args.push(t["--timescale=".len()..].to_string());
                 }
-                // commercial-simulator-compatible seed aliases: `-svseed <n>` / `-svseed=<n>`
-                // (and `-seed` likewise) lower onto the `+seed=` plusarg the
-                // simulator already consumes.
-                "-svseed" | "-seed" => {
-                    if i + 1 < toks.len() {
-                        i += 1;
-                        plusargs.push(format!("+seed={}", toks[i]));
+                // `-override_timescale <unit>/<prec>`: one timescale for every
+                // design element, replacing all source-level timescales.
+                _ if override_timescale_flag(t).is_some() => match override_timescale_flag(t) {
+                    Some(Some(v)) => {
+                        module_timescale_args.push(format!("{}{}", OVERRIDE_TIMESCALE_TAG, v))
                     }
-                }
-                _ if t.starts_with("-svseed=") => {
-                    plusargs.push(format!("+seed={}", &t["-svseed=".len()..]));
-                }
-                _ if t.starts_with("-seed=") => {
-                    plusargs.push(format!("+seed={}", &t["-seed=".len()..]));
+                    _ => {
+                        if i + 1 < toks.len() {
+                            i += 1;
+                            module_timescale_args
+                                .push(format!("{}{}", OVERRIDE_TIMESCALE_TAG, toks[i]));
+                        }
+                    }
+                },
+                _ if t.starts_with("-s") && t.len() > 2 => {
+                    top_modules.push(t[2..].to_string());
                 }
                 _ if t.starts_with('+') => {
                     plusargs.push(t.to_string());
@@ -777,8 +1265,16 @@ fn process_command_file(
                         t, path
                     );
                 }
+                // A design-unit name that is not a file (relative to the
+                // args file) names a top, as on the command line (#601).
                 _ => {
-                    source_files.push(resolve_rel(base, t));
+                    let file = resolve_rel(base, t);
+                    match cli_compat::bare_top_name(t, &compat.libs)
+                        .filter(|_| !Path::new(&file).exists())
+                    {
+                        Some(top) => top_modules.push(top),
+                        None => source_files.push(file),
+                    }
                 }
             }
             i += 1;
@@ -824,16 +1320,188 @@ fn redirect_stdio_to_log(path: &str) -> std::io::Result<()> {
     ))
 }
 
+/// Mirror both descriptors through a helper process. The helper survives
+/// simulator exit/abort and drains C stdio written during exit handlers.
+#[cfg(unix)]
+static LOG_TEE_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn finish_log_tee() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        libc::close(libc::STDOUT_FILENO);
+        libc::close(libc::STDERR_FILENO);
+        let pid = LOG_TEE_PID.load(std::sync::atomic::Ordering::Relaxed);
+        // An inherited descriptor in a background child must not hang exit.
+        for _ in 0..100 {
+            if libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0 {
+                break;
+            }
+            let delay = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            libc::nanosleep(&delay, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tee_stdio_to_log(path: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    fn pair() -> std::io::Result<[OwnedFd; 2]> {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = unsafe { [OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])] };
+        for fd in &result {
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(result)
+    }
+    unsafe fn copy_bytes(fd: libc::c_int, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            if n > 0 {
+                bytes = &bytes[n as usize..];
+            } else if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    }
+    let log = std::fs::File::create(path)?;
+    let stdout_pipe = pair()?;
+    let stderr_pipe = pair()?;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+    }
+    let parent = unsafe { libc::getpid() };
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // Only descriptor syscalls after fork: do not touch inherited Rust
+        // locks or run destructors in the helper.
+        unsafe {
+            libc::close(stdout_pipe[1].as_raw_fd());
+            libc::close(stderr_pipe[1].as_raw_fd());
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            // Terminal/group termination belongs to the simulator. Keep the
+            // helper alive long enough to drain the simulator's final output.
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let mut polls = [
+                libc::pollfd {
+                    fd: stdout_pipe[0].as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stderr_pipe[0].as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let mut buf = [0u8; 8192];
+            let mut open = 2;
+            while open != 0 {
+                let ready = libc::poll(polls.as_mut_ptr(), 2, 250);
+                if ready < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if ready == 0 && libc::getppid() != parent {
+                    break;
+                }
+                for (i, p) in polls.iter_mut().enumerate() {
+                    if p.fd < 0 || p.revents == 0 {
+                        continue;
+                    }
+                    let n = libc::read(p.fd, buf.as_mut_ptr().cast(), buf.len());
+                    if n > 0 {
+                        copy_bytes(log.as_raw_fd(), &buf[..n as usize]);
+                        copy_bytes(
+                            if i == 0 {
+                                libc::STDOUT_FILENO
+                            } else {
+                                libc::STDERR_FILENO
+                            },
+                            &buf[..n as usize],
+                        );
+                    } else if n == 0 {
+                        libc::close(p.fd);
+                        p.fd = -1;
+                        open -= 1;
+                    } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        libc::close(p.fd);
+                        p.fd = -1;
+                        open -= 1;
+                    }
+                }
+            }
+            libc::_exit(0);
+        }
+    }
+    if unsafe { libc::dup2(stdout_pipe[1].as_raw_fd(), libc::STDOUT_FILENO) } < 0
+        || unsafe { libc::dup2(stderr_pipe[1].as_raw_fd(), libc::STDERR_FILENO) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // C output must already be in the pipe when a fatal signal bypasses exit.
+    unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            unsafe extern "C" {
+                static mut stdout: *mut libc::FILE;
+                static mut stderr: *mut libc::FILE;
+            }
+            libc::setvbuf(stdout, std::ptr::null_mut(), libc::_IONBF, 0);
+            libc::setvbuf(stderr, std::ptr::null_mut(), libc::_IONBF, 0);
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            unsafe extern "C" {
+                static mut __stdoutp: *mut libc::FILE;
+                static mut __stderrp: *mut libc::FILE;
+            }
+            libc::setvbuf(__stdoutp, std::ptr::null_mut(), libc::_IONBF, 0);
+            libc::setvbuf(__stderrp, std::ptr::null_mut(), libc::_IONBF, 0);
+        }
+        LOG_TEE_PID.store(pid, std::sync::atomic::Ordering::Relaxed);
+        libc::atexit(finish_log_tee);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tee_stdio_to_log(_path: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "--tee is only supported on unix",
+    ))
+}
+
 /// Post-elaboration design summary (vendor-elaborator style). xezim inlines
 /// the hierarchy into one flat module, so the left column counts FLATTENED
 /// runtime objects and the right column counts unique parsed definitions —
 /// a sanity check that the whole design was analyzed.
 fn print_design_summary(
-    defs: &std::collections::HashMap<
-        String,
-        xezim::SourceDefinition,
-        impl std::hash::BuildHasher,
-    >,
+    defs: &std::collections::HashMap<String, xezim::SourceDefinition, impl std::hash::BuildHasher>,
     elab: &xezim::compiler::ElaboratedModule,
 ) {
     use xezim::SourceDefinition as SD;
@@ -977,9 +1645,7 @@ fn emit_run_stats(
 /// but `package`s, which is where classes normally live) — otherwise an ANSI
 /// port list's `interface foo_if.mp p` would register `foo_if` as *defined* by
 /// the instantiating file and misroute every reference to it.
-fn scan_units_and_refs(
-    text: &str,
-) -> (Vec<String>, std::collections::HashSet<String>, bool) {
+fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<String>, bool) {
     use xezim::lexer::TokenKind as TK;
     let toks = xezim::lexer::Lexer::new(text).tokenize();
     let mut declared = Vec::new();
@@ -990,14 +1656,15 @@ fn scan_units_and_refs(
     let mut top_level_bind = false;
     // Open unit keywords, innermost last.
     let mut stack: Vec<&str> = Vec::new();
-    let mut prev: &str = "";
+    let mut prev_was_typedef = false;
     let mut i = 0usize;
     while i < toks.len() {
-        let t = &toks[i];
-        let text_s = t.text.as_str();
+        let t = toks[i];
+        let text_cow = toks.text(t);
+        let text_s = text_cow.as_ref();
         if matches!(t.kind, TK::Identifier | TK::EscapedIdentifier) {
             refs.insert(text_s.to_string());
-            prev = text_s;
+            prev_was_typedef = false;
             i += 1;
             continue;
         }
@@ -1015,11 +1682,11 @@ fn scan_units_and_refs(
             // `interface class C` is a CLASS declaration — don't also open an
             // interface scope for it, or the missing `endinterface` unbalances
             // everything that follows.
-            let iface_class = kind == "interface"
-                && toks.get(i + 1).is_some_and(|n| n.text == "class");
+            let iface_class =
+                kind == "interface" && toks.get(i + 1).is_some_and(|n| toks.text(n) == "class");
             // `typedef class C;` is a §6.18 forward declaration, not a
             // definition; the real one may live in another file entirely.
-            let fwd = kind == "class" && prev == "typedef";
+            let fwd = kind == "class" && prev_was_typedef;
             if !iface_class && !fwd {
                 let top_level = stack.iter().all(|s| *s == "package");
                 if top_level {
@@ -1027,13 +1694,13 @@ fn scan_units_and_refs(
                     // the name (`module automatic m`, `class static C`).
                     let mut j = i + 1;
                     while toks.get(j).is_some_and(|n| {
-                        matches!(n.text.as_str(), "static" | "automatic" | "virtual")
+                        matches!(toks.text(n).as_ref(), "static" | "automatic" | "virtual")
                     }) {
                         j += 1;
                     }
                     if let Some(n) = toks.get(j) {
                         if matches!(n.kind, TK::Identifier | TK::EscapedIdentifier) {
-                            declared.push(n.text.clone());
+                            declared.push(toks.text(n).into_owned());
                         }
                     }
                 }
@@ -1055,7 +1722,7 @@ fn scan_units_and_refs(
         } else if text_s == "bind" && stack.is_empty() {
             top_level_bind = true;
         }
-        prev = text_s;
+        prev_was_typedef = t.kind == TK::KwTypedef;
         i += 1;
     }
     (declared, refs, top_level_bind)
@@ -1119,6 +1786,60 @@ fn merged_sv_files_for_top(top: &str, texts: &[String]) -> Option<Vec<usize>> {
 }
 
 /// Record — and, for a repeat, STRIP — compilation-unit-scope (`$unit`)
+/// non-forward `typedef` definitions in `text`.
+///
+/// Mirrors [`strip_duplicate_unit_subroutines`] so adopted `-v`/`-y` library
+/// files that each carry a `$unit` typedef of the same name leave a merged
+/// dump that still compiles standalone (§3.13, §6.18).
+fn strip_duplicate_unit_typedefs(
+    text: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> (String, usize) {
+    let tokens = xezim::lexer::Lexer::new(text).tokenize();
+    let mut parser = sv_parser::parse::Parser::new(tokens);
+    let ast = parser.parse_source_text();
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    for desc in &ast.descriptions {
+        let td = match desc {
+            xezim::ast::Description::TypedefDecl(td) => td,
+            xezim::ast::Description::PackageItem(xezim::ast::decl::PackageItem::Typedef(td)) => td,
+            _ => continue,
+        };
+        if td.forward || matches!(td.data_type, xezim::ast::types::DataType::Void(_)) {
+            continue;
+        }
+        if !seen.insert(td.name.name.clone())
+            && td.span.start < td.span.end
+            && td.span.end <= text.len()
+            && text.is_char_boundary(td.span.start)
+            && text.is_char_boundary(td.span.end)
+        {
+            spans.push((td.span.start, td.span.end, td.name.name.clone()));
+        }
+    }
+    if spans.is_empty() {
+        return (text.to_string(), 0);
+    }
+    spans.sort_by_key(|(s, _, _)| *s);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut stripped = 0usize;
+    for (start, end, name) in spans {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&format!(
+            "/* [xezim] duplicate $unit typedef '{name}' suppressed; first definition kept */"
+        ));
+        cursor = end;
+        stripped += 1;
+    }
+    out.push_str(&text[cursor..]);
+    (out, stripped)
+}
+
+/// Record — and, for a repeat, STRIP — compilation-unit-scope (`$unit`)
 /// `task`/`function` definitions in `text`.
 ///
 /// `--dump-merged-sv` concatenates whole adopted library files, but a `-v`/`-y`
@@ -1138,17 +1859,21 @@ fn strip_duplicate_unit_subroutines(
     // first `(` or `;` minus qualifiers and the return type, i.e. the LAST
     // identifier token ("automatic logic [7:0] foo" -> "foo").
     fn header_name(rest: &str) -> Option<String> {
-        let head = rest
-            .split(['(', ';'])
-            .next()
-            .unwrap_or("");
+        let head = rest.split(['(', ';']).next().unwrap_or("");
         head.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
             .filter(|t| !t.is_empty() && !t.chars().next().is_some_and(|c| c.is_ascii_digit()))
             .next_back()
             .map(|t| t.to_string())
     }
     const OPENERS: [&str; 8] = [
-        "module", "macromodule", "interface", "package", "program", "class", "checker", "primitive",
+        "module",
+        "macromodule",
+        "interface",
+        "package",
+        "program",
+        "class",
+        "checker",
+        "primitive",
     ];
     const CLOSERS: [&str; 8] = [
         "endmodule",
@@ -1207,7 +1932,11 @@ fn strip_duplicate_unit_subroutines(
                         out.push_str(&format!(
                             "// [xezim] duplicate $unit {first} '{name}' suppressed; first definition kept\n"
                         ));
-                        let end_kw = if first == "task" { "endtask" } else { "endfunction" };
+                        let end_kw = if first == "task" {
+                            "endtask"
+                        } else {
+                            "endfunction"
+                        };
                         // A one-liner closes on this very line; only a
                         // multi-line body needs the skip state.
                         if !closes_here(t, end_kw) {
@@ -1254,17 +1983,19 @@ fn append_adopted_libs_to_merged(
     // Seed from the primary sources already in the file, so a library copy of
     // a task the design itself defines is suppressed too.
     let mut seen_subs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_typedefs: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(primary) = std::fs::read_to_string(merged_out) {
         let _ = strip_duplicate_unit_subroutines(&primary, &mut seen_subs);
+        let _ = strip_duplicate_unit_typedefs(&primary, &mut seen_typedefs);
     }
     for (path, mods) in &adopted {
-        // Preprocess with the SAME context the -v/-y indexing pass used
-        // (fresh preprocessor, run include dirs, post-primary macro
-        // snapshot) so the appended text has its includes inlined and
-        // macros expanded. Raw bytes broke the standalone re-compile the
-        // moment merged.sv left the original directory: the library's
-        // relative include paths no longer resolved and its macros came
-        // out undefined.
+        // The text the -v/-y indexing pass preprocessed the file to (run
+        // include dirs, and the macros the design and the library files
+        // read before it left, §22.5.1), so the appended text has its
+        // includes inlined and macros expanded. Raw bytes broke the
+        // standalone re-compile the moment merged.sv left the original
+        // directory: the library's relative include paths no longer
+        // resolved and its macros came out undefined.
         let (text, how) = match xezim::preprocess_adopted_lib(path) {
             Some(t) => (t, "preprocessed"),
             None => match std::fs::read(path) {
@@ -1291,14 +2022,17 @@ fn append_adopted_libs_to_merged(
             let (_decl, refs, _bind) = scan_units_and_refs(&text);
             lib_refs.extend(refs);
         }
-        let (text, nstrip) = strip_duplicate_unit_subroutines(&text, &mut seen_subs);
-        nstripped += nstrip;
+        let (text, nt) = strip_duplicate_unit_typedefs(&text, &mut seen_typedefs);
+        let (text, ns) = strip_duplicate_unit_subroutines(&text, &mut seen_subs);
+        nstripped += nt + ns;
         extra.push_str(&format!(
             "\n// ===== adopted library file: {} ({}; needed for: {}) =====\n",
             path.display(),
             how,
             mods.join(", ")
         ));
+        // Each adopted library starts its own directive context (§22.2).
+        extra.push_str("`default_nettype wire\n");
         extra.push_str(&text);
         if !extra.ends_with('\n') {
             extra.push('\n');
@@ -1312,7 +2046,10 @@ fn append_adopted_libs_to_merged(
     // further dropped primaries). Mirrors elaboration order — a name declared
     // by a primary resolves there before any library fallback.
     if let Some(kept) = kept {
-        let scanned: Vec<_> = primary_texts.iter().map(|t| scan_units_and_refs(t)).collect();
+        let scanned: Vec<_> = primary_texts
+            .iter()
+            .map(|t| scan_units_and_refs(t))
+            .collect();
         let mut owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (fi, (declared, _, _)) in scanned.iter().enumerate() {
             for name in declared {
@@ -1338,9 +2075,9 @@ fn append_adopted_libs_to_merged(
         }
         added.sort_unstable();
         for fi in &added {
-            let (text, nstrip) =
-                strip_duplicate_unit_subroutines(&primary_texts[*fi], &mut seen_subs);
-            nstripped += nstrip;
+            let (text, nt) = strip_duplicate_unit_typedefs(&primary_texts[*fi], &mut seen_typedefs);
+            let (text, ns) = strip_duplicate_unit_subroutines(&text, &mut seen_subs);
+            nstripped += nt + ns;
             extra.push_str(&format!(
                 "
 // ===== primary file re-added: {} (referenced only from an adopted library) =====
@@ -1364,7 +2101,10 @@ fn append_adopted_libs_to_merged(
         .open(merged_out)
         .and_then(|mut f| std::io::Write::write_all(&mut f, extra.as_bytes()))
     {
-        eprintln!("Warning: cannot append libraries to '{}': {}", merged_out, e);
+        eprintln!(
+            "Warning: cannot append libraries to '{}': {}",
+            merged_out, e
+        );
         return;
     }
     println!(
@@ -1373,14 +2113,53 @@ fn append_adopted_libs_to_merged(
         nmods,
         merged_out,
         if nstripped > 0 {
-            format!(" (suppressed {nstripped} duplicate $unit task/function definition(s))")
+            format!(" (suppressed {nstripped} duplicate $unit definition(s))")
         } else {
             String::new()
         }
     );
 }
 
+fn smaller_worker_stacks(requested_mb: usize) -> impl Iterator<Item = usize> {
+    [1024, 512, 256, 128, 64]
+        .into_iter()
+        .filter(move |&size_mb| size_mb < requested_mb)
+}
+
+#[test]
+fn smaller_worker_stack_ladder() {
+    for (requested, expected) in [
+        (1536, vec![1024, 512, 256, 128, 64]),
+        (1024, vec![512, 256, 128, 64]),
+        (512, vec![256, 128, 64]),
+        (256, vec![128, 64]),
+        (128, vec![64]),
+        (64, vec![]),
+        (32, vec![]),
+    ] {
+        // Exhausting this iterator selects the current-thread fallback.
+        assert_eq!(
+            smaller_worker_stacks(requested).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
 fn main() {
+    // `-xezim_env <file>` before anything reads an `XEZIM_*` variable (this
+    // very function reads XEZIM_HUGEPAGE and XEZIM_STACK_MB). The process is
+    // still single-threaded here, so setting the environment is sound.
+    apply_xezim_env_files();
+    // Standalone informational commands need neither compilation nor a worker
+    // stack. Keep their output available even under a tight address-space limit.
+    if env::args().len() == 1
+        || matches!(
+            env::args().nth(1).as_deref(),
+            Some("-V" | "-h" | "--help" | "--show-env-avail")
+        )
+    {
+        std::process::exit(run_main());
+    }
     // FIRST thing, before any large allocation: a parent can disable transparent
     // huge pages for its whole descendant tree with prctl(PR_SET_THP_DISABLE, 1),
     // and the flag is inherited across fork+exec. While set, madvise(MADV_HUGEPAGE)
@@ -1403,7 +2182,6 @@ fn main() {
             libc::prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
         }
     }
-    spawn_memory_watchdog();
     // Install the SIGUSR1 hang-report handler before compile: a user poking a
     // seemingly-hung run during a long elaboration must not kill it (the
     // default SIGUSR1 action is termination).
@@ -1415,26 +2193,62 @@ fn main() {
     // aborts with "thread 'main' has overflowed its stack"). Do what rustc
     // does: run the whole compile+simulate on a worker thread with a large
     // stack. The memory is virtual — pages commit only if actually used —
-    // so the big default costs nothing. XEZIM_STACK_MB overrides.
+    // but the reservation still counts against address-space limits.
+    // XEZIM_STACK_MB overrides; retry smaller workers before the main stack.
     let stack_mb: usize = std::env::var("XEZIM_STACK_MB")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1024);
     if stack_mb > 0 {
-        let code = std::thread::Builder::new()
-            .name("xezim-main".to_string())
-            .stack_size(stack_mb * 1024 * 1024)
-            .spawn(run_main)
-            .expect("spawn simulation thread")
-            .join()
-            .unwrap_or_else(|_| 101);
-        std::process::exit(code);
+        let mut first_error = None;
+        for size_mb in std::iter::once(stack_mb).chain(smaller_worker_stacks(stack_mb)) {
+            let Some(stack_bytes) = size_mb
+                .checked_mul(1024 * 1024)
+                .filter(|&bytes| bytes <= isize::MAX as usize)
+            else {
+                first_error.get_or_insert_with(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "requested stack size is too large",
+                    )
+                });
+                continue;
+            };
+            let warning = first_error.as_ref().map(|e| {
+                format!(
+                    "Warning: cannot spawn the simulation thread with a {stack_mb} MiB stack ({e}); running with a {size_mb} MiB stack (set XEZIM_STACK_MB to a size that fits)"
+                )
+            });
+            match std::thread::Builder::new()
+                .name(xezim::CLI_WORKER_THREAD.to_string())
+                .stack_size(stack_bytes)
+                .spawn(move || {
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
+                    spawn_memory_watchdog();
+                    run_main()
+                }) {
+                Ok(worker) => std::process::exit(worker.join().unwrap_or(101)),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        eprintln!(
+            "Warning: cannot spawn the simulation thread with a {stack_mb} MiB stack ({}); running on the current thread (set XEZIM_STACK_MB to a size that fits, or raise `ulimit -s`)",
+            first_error.unwrap()
+        );
+        // Keep simulate_multi here too, without changing what children inherit.
+        xezim::CLI_CURRENT_THREAD.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    spawn_memory_watchdog();
     let code = run_main();
     std::process::exit(code);
 }
 
 fn run_main() -> i32 {
+    let _oom_trace = xezim_core::oom_trace::session();
     let compile_wall_start = std::time::Instant::now();
 
     // Default to IEEE 1800-2023 mode. SV-2023 is additive over -2017, so
@@ -1449,13 +2263,15 @@ fn run_main() -> i32 {
     }
 
     let mut source_files: Vec<String> = Vec::new();
-    let mut top_module: Option<String> = None;
     // All `-s <top>` modules, in order. UVM testbenches commonly declare two
     // unconnected roots (e.g. `hdl_top` + `hvl_top`); when more than one is
     // given we synthesize a wrapper module that instantiates them all and
     // elaborate that instead (a single root reaching every requested top).
     let mut top_modules: Vec<String> = Vec::new();
-    let mut max_time: u64 = 100_000;
+    // Default cap: 100 ms of simulated time, in ns. Long enough for UVM tests
+    // that run tens of milliseconds; a design that never calls `$finish`
+    // still stops.
+    let mut max_time: u64 = 100_000_000;
     let mut dump_tokens = false;
     let mut dump_ast = false;
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1470,7 +2286,6 @@ fn run_main() -> i32 {
     // §20.10 / issue #107: opt-in promotion of `$error` occurrences to a
     // failing exit status. `$fatal` always fails regardless of this flag.
     let mut error_exit = false;
-    let mut sv2023_mode = true;
     let mut strict_checks = true;
     let mut source_delay_select: u8 = 1;
     // Warm-start design cache is EXPERIMENTAL and OFF by default — every run
@@ -1483,7 +2298,7 @@ fn run_main() -> i32 {
     // Cache compression settings
     let mut cache_compression_level: Option<i32> = None;
     let mut cache_stats = false;
-    
+
     // Check environment variables for cache compression settings
     if let Ok(level_str) = env::var("XEZIM_CACHE_COMPRESSION_LEVEL") {
         if let Ok(level) = level_str.parse::<i32>() {
@@ -1501,6 +2316,7 @@ fn run_main() -> i32 {
     let mut primitive_verbose = false;
     let mut nospecify = false;
     let mut log_file: Option<String> = None;
+    let mut log_tee = false;
     let mut settle_limit: Option<u32> = None;
     let mut activity_mon = false;
     let mut dump_timescales = false;
@@ -1519,23 +2335,33 @@ fn run_main() -> i32 {
     let mut xtrace_profile: Option<String> = None;
     let mut xtrace_compress: Option<String> = None;
     let mut wave = false;
+    // `--code-coverage[=<kinds>]` / `--code-coverage-scope`.
+    let mut code_cov_kinds: Option<u8> = None;
+    let mut code_cov_scopes: Vec<String> = Vec::new();
     let mut fst_file: Option<String> = None;
+    let mut fst_repack: Option<u8> = None;
     let mut fst_scopes: Vec<String> = Vec::new();
+    // `--wave-suppress` / `--wave-suppress-module` / `--wave-suppress-file`:
+    // the waveform EXCLUDE list, shared by VCD, FST and XTrace.
+    let mut wave_suppress: Vec<String> = Vec::new();
     let mut sim_debug = false;
     let mut dump_files_list = false;
     let mut dump_merged_sv: Option<String> = None;
+    let mut upf_files: Vec<String> = Vec::new();
+    // VHDL design library of the VHDL files that follow (`--work=<lib>`).
+    let mut vhdl_work = String::from("work");
+    let mut vhdl_options = xezim_core::vhdl::VhdlOptions::default();
+    let mut vhdl_file_libs: Vec<(String, String)> = Vec::new();
     let mut dpi_libs: Vec<String> = Vec::new();
     let mut vpi_libs: Vec<String> = Vec::new();
     let mut module_timescale_args: Vec<String> = Vec::new();
     let mut plusargs: Vec<String> = Vec::new();
+    let mut direct_plusarg_positions: Vec<usize> = Vec::new();
     let mut emit_hypergraph: Option<String> = None;
     let mut load_partition: Option<String> = None;
     let mut write_profile: Option<String> = None;
     let mut profile_input: Option<String> = None;
     let mut collapse_islands: bool = false;
-    let mut pdes_c910_stub: Option<String> = None;
-    let mut pdes_c910_ticks: u64 = 100;
-    let mut multikernel_scope: Option<String> = None;
     // `--report-stats[=json]`; None = no flag given, fall back to the
     // XEZIM_REPORT_STATS environment switch (resolved after the loop).
     let mut report_stats_cli: Option<report::ReportMode> = None;
@@ -1543,9 +2369,26 @@ fn run_main() -> i32 {
     let mut include_dirs: Vec<String> = Vec::new();
     let mut defines: Vec<(String, Option<String>)> = Vec::new();
 
+    let mut compat = cli_compat::CompatArgs::default();
+    let mut max_time_explicit = false;
+    let mut save_at: Vec<(f64, String)> = Vec::new();
+
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
+        // Other simulators' spellings first: several (`-sv_seed`, `-suppress`,
+        // `-lib`) would otherwise read as the glued `-s<top>` / `-l<file>`.
+        match cli_compat::handle_flag(&args, i, &mut compat, &mut plusargs) {
+            Ok(0) => {}
+            Ok(n) => {
+                i += n;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
@@ -1573,6 +2416,25 @@ fn run_main() -> i32 {
             _ if arg.starts_with("-D") && arg.len() > 2 => {
                 push_define_token(&arg[2..], &mut defines);
             }
+            // `-override_timescale <unit>/<prec>` (ahead of the `-o<file>` prefix
+            // form, which would take it): one timescale for every
+            // design element, replacing every `timescale directive and
+            // `timeunit`/`timeprecision` declaration.
+            _ if override_timescale_flag(arg).is_some() => match override_timescale_flag(arg) {
+                Some(Some(v)) => {
+                    module_timescale_args.push(format!("{}{}", OVERRIDE_TIMESCALE_TAG, v))
+                }
+                _ => {
+                    i += 1;
+                    if i < args.len() {
+                        module_timescale_args
+                            .push(format!("{}{}", OVERRIDE_TIMESCALE_TAG, args[i]));
+                    } else {
+                        eprintln!("Error: -override_timescale requires <unit>/<precision>");
+                        std::process::exit(1);
+                    }
+                }
+            },
             "-o" => {
                 i += 1;
                 if i < args.len() {
@@ -1582,7 +2444,21 @@ fn run_main() -> i32 {
             _ if arg.starts_with("-o") && arg.len() > 2 => {
                 _output_file = Some(arg[2..].to_string());
             }
-            "-l" | "--log" => {
+            "--tee" => {
+                i += 1;
+                if let Some(path) = args.get(i) {
+                    log_file = Some(path.clone());
+                    log_tee = true;
+                } else {
+                    eprintln!("Error: --tee requires <file>");
+                    std::process::exit(1);
+                }
+            }
+            _ if arg.starts_with("--tee=") => {
+                log_file = Some(arg["--tee=".len()..].to_string());
+                log_tee = true;
+            }
+            "-l" | "--log" | "-logfile" => {
                 i += 1;
                 if i < args.len() {
                     log_file = Some(args[i].clone());
@@ -1594,23 +2470,87 @@ fn run_main() -> i32 {
             _ if arg.starts_with("-l") && arg.len() > 2 => {
                 log_file = Some(arg[2..].to_string());
             }
-            "-s" => {
+            "-s" | "-top" => {
                 i += 1;
                 if i < args.len() {
-                    top_module = Some(args[i].clone());
                     top_modules.push(args[i].clone());
                 }
             }
             _ if arg.starts_with("-s") && arg.len() > 2 => {
-                top_module = Some(arg[2..].to_string());
                 top_modules.push(arg[2..].to_string());
             }
-            "-c" | "-f" => {
+            // `-c` with no file after it: batch-mode switch, nothing to do.
+            "-c" if !cli_compat::c_takes_file(
+                args.get(i + 1).map(|s| s.as_str()),
+                &compat.libs,
+            ) => {}
+            // `-F` also resolves `+incdir+` paths against the args file's
+            // directory first (resolve_rel_file_first); `-file` is `-f`.
+            // `--fst-scope-file <file>`: one `--fst-scope` per listed scope.
+            // Ahead of the `-f<file>` args-file prefix form, which would
+            // otherwise take `-fst_scope_file`.
+            _ if cli_files::option_value(arg, cli_files::FST_SCOPE_FILE_NAMES).is_some() => {
+                let path = match cli_files::option_value(arg, cli_files::FST_SCOPE_FILE_NAMES) {
+                    Some(Some(v)) => v.to_string(),
+                    _ => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(v) => v.clone(),
+                            None => {
+                                eprintln!("Error: -fst_scope_file requires a file");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => fst_scopes.extend(cli_files::parse_scope_file(&text)),
+                    Err(e) => {
+                        eprintln!("Error: cannot read -fst_scope_file '{}': {}", path, e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            // `--wave-suppress-file <file>`: one `--wave-suppress` entry per
+            // line — module names and hierarchical paths may be mixed freely.
+            // Ahead of the `-f<file>` args-file prefix form, which would
+            // otherwise take `-wave_suppress_file`.
+            _ if cli_files::option_value(arg, cli_files::WAVE_SUPPRESS_FILE_NAMES).is_some() => {
+                let path = match cli_files::option_value(arg, cli_files::WAVE_SUPPRESS_FILE_NAMES) {
+                    Some(Some(v)) => v.to_string(),
+                    _ => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(v) => v.clone(),
+                            None => {
+                                eprintln!("Error: -wave_suppress_file requires a file");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => wave_suppress.extend(cli_files::parse_scope_file(&text)),
+                    Err(e) => {
+                        eprintln!("Error: cannot read -wave_suppress_file '{}': {}", path, e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            // `-xezim_env <file>` was applied at start-up (apply_xezim_env_files).
+            _ if cli_files::option_value(arg, cli_files::XEZIM_ENV_NAMES).is_some() => {
+                if cli_files::option_value(arg, cli_files::XEZIM_ENV_NAMES) == Some(None) {
+                    i += 1;
+                }
+            }
+            "-c" | "-f" | "-F" | "-file" => {
+                let incdir_rel = arg == "-F";
                 i += 1;
                 if i < args.len() {
                     match process_command_file(
                         &args[i],
                         &mut source_files,
+                        &mut top_modules,
                         &mut include_dirs,
                         &mut defines,
                         &mut lib_dirs,
@@ -1620,6 +2560,8 @@ fn run_main() -> i32 {
                         &mut nospecify,
                         &mut primitive_verbose,
                         &mut module_timescale_args,
+                        &mut compat,
+                        incdir_rel,
                     ) {
                         Ok(()) => {}
                         Err(e) => {
@@ -1633,6 +2575,7 @@ fn run_main() -> i32 {
                 match process_command_file(
                     &arg[2..],
                     &mut source_files,
+                    &mut top_modules,
                     &mut include_dirs,
                     &mut defines,
                     &mut lib_dirs,
@@ -1642,6 +2585,8 @@ fn run_main() -> i32 {
                     &mut nospecify,
                     &mut primitive_verbose,
                     &mut module_timescale_args,
+                    &mut compat,
+                    false,
                 ) {
                     Ok(()) => {}
                     Err(e) => {
@@ -1678,10 +2623,8 @@ fn run_main() -> i32 {
                 push_plus_libext(arg, &mut lib_exts);
             }
             // Commercial GLS flags. `+nospecify` suppresses specify-block path
-            // delays (zero-delay gate sim). `+notimingcheck(s)` is accepted as a
-            // documented no-op: xezim does not model specify timing checks, so
-            // they are permanently "disabled" already. Xcelium's `-` spellings
-            // are accepted too.
+            // delays (zero-delay gate sim) and timing checks; `+notimingcheck(s)`
+            // only the timing checks. The `-` spellings are accepted too.
             "+nospecify" | "-nospecify" => {
                 nospecify = true;
             }
@@ -1709,9 +2652,20 @@ fn run_main() -> i32 {
                 }
             }
             "+notimingcheck" | "+notimingchecks" | "-notimingchecks" => {
-                // no-op by design; recognized so flows don't carry a mystery plusarg
+                xezim::compiler::simulator::set_no_timing_checks(true);
             }
             _ if handle_gls_flag(arg) => {}
+            _ if handle_relax_flag(arg) => {}
+            "--keywords" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => set_keywords(v),
+                    None => {
+                        eprintln!("Error: --keywords requires a version (IEEE 1800-2023 §22.14)");
+                        std::process::exit(1);
+                    }
+                }
+            }
             _ if arg.starts_with('+') => {
                 // `+X_WARN` is both a plusarg (so `$test$plusargs` can see it)
                 // and the switch itself — this arm runs before the explicit
@@ -1727,9 +2681,10 @@ fn run_main() -> i32 {
                     xezim::compiler::simulator::set_warn_x(true);
                     xezim::compiler::simulator::set_warn_x_limit(n);
                 }
+                direct_plusarg_positions.push(i);
                 plusargs.push(arg.clone());
             }
-            // `-v <file>` — a library FILE (Verilog-XL/VCS semantics): its
+            // `-v <file>` — a library FILE (traditional library semantics): its
             // modules are compiled on demand to satisfy unresolved
             // instantiations and are never top-module candidates. The old
             // "verbose" meaning of -v (which controlled nothing) moved to
@@ -1752,6 +2707,22 @@ fn run_main() -> i32 {
             // forward that is not "edit a vendor's source tree".
             "--relax-implicit-static" => {
                 xezim_core::elaborate::set_relax_implicit_static(true);
+            }
+            // §6.5/§9.2.2: downgrade a conflicting variable driver (two
+            // continuous assigns, continuous plus procedural, an always_comb/
+            // always_latch/always_ff variable written by another process) to
+            // a warning, for existing designs written against tools that
+            // accept them.
+            "--relax-driver-conflicts" => {
+                xezim_core::elaborate::set_relax_driver_conflicts(true);
+            }
+            // The end-of-run [PROF] report (edge-block, settle and timing
+            // counters). Every reader consults the environment switch, so
+            // the flag sets it before the simulator is constructed.
+            "--profile" => {
+                // SAFETY: argument parsing runs single-threaded, before any
+                // simulator thread exists.
+                unsafe { std::env::set_var("XEZIM_PROFILE_REPORT", "1") };
             }
             "--verbose" => {
                 verbose = true;
@@ -1812,11 +2783,9 @@ fn run_main() -> i32 {
             "--sv2023" => {
                 // No-op now (default), kept for back-compat with existing scripts.
                 sv_parser::set_sv2023(true);
-                sv2023_mode = true;
             }
             "--sv2017" => {
                 sv_parser::set_sv2023(false);
-                sv2023_mode = false;
             }
             // Strict negative-test diagnostics (reject LRM-illegal constructs).
             // ON by default; `--no-strict` (alias `--lenient`) turns it off.
@@ -1873,7 +2842,10 @@ fn run_main() -> i32 {
                 i += 1;
                 if i < args.len() {
                     match parse_max_time(&args[i]) {
-                        Ok(v) => max_time = v,
+                        Ok(v) => {
+                            max_time = v;
+                            max_time_explicit = true;
+                        }
                         Err(e) => {
                             eprintln!("{}", e);
                             std::process::exit(1);
@@ -1883,11 +2855,39 @@ fn run_main() -> i32 {
             }
             _ if arg.starts_with("--max-time=") => {
                 match parse_max_time(&arg["--max-time=".len()..]) {
-                    Ok(v) => max_time = v,
+                    Ok(v) => {
+                        max_time = v;
+                        max_time_explicit = true;
+                    }
                     Err(e) => {
                         eprintln!("{}", e);
                         std::process::exit(1);
                     }
+                }
+            }
+            "--save-at" => {
+                i += 1;
+                if i < args.len() {
+                    let (t, file) = match args[i].split_once(',') {
+                        Some((t, f)) => (t, f.to_string()),
+                        None => (args[i].as_str(), "xezim.ckpt".to_string()),
+                    };
+                    match parse_save_time(t) {
+                        Ok(secs) => {
+                            save_at.push((secs, file));
+                            xezim::compiler::simulator::set_checkpoint_save_at(save_at.clone());
+                        }
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            "--restore" => {
+                i += 1;
+                if i < args.len() {
+                    xezim::compiler::simulator::set_checkpoint_restore(Some(args[i].clone()));
                 }
             }
             "--settle-limit" => {
@@ -1992,6 +2992,54 @@ fn run_main() -> i32 {
             "--wave" => {
                 wave = true;
             }
+            "-vcd" => {
+                wave = true;
+                if args.get(i + 1).is_some_and(|a| a == "dumpon") {
+                    i += 1;
+                }
+            }
+            "--code-coverage" => {
+                code_cov_kinds = Some(
+                    xezim::compiler::simulator::KIND_STATEMENT
+                        | xezim::compiler::simulator::KIND_BRANCH
+                        | xezim::compiler::simulator::KIND_TOGGLE,
+                );
+            }
+            _ if arg.starts_with("--code-coverage=") => {
+                match xezim::compiler::simulator::parse_code_coverage_kinds(
+                    &arg["--code-coverage=".len()..],
+                ) {
+                    Ok(k) => code_cov_kinds = Some(k),
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--code-coverage-scope" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => code_cov_scopes.extend(
+                        v.split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(String::from),
+                    ),
+                    None => {
+                        eprintln!("Error: --code-coverage-scope requires an instance path");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ if arg.starts_with("--code-coverage-scope=") => {
+                code_cov_scopes.extend(
+                    arg["--code-coverage-scope=".len()..]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(String::from),
+                );
+            }
             "--fst" => {
                 i += 1;
                 if i < args.len() {
@@ -2000,6 +3048,19 @@ fn run_main() -> i32 {
             }
             _ if arg.starts_with("--fst=") => {
                 fst_file = Some(arg["--fst=".len()..].to_string());
+            }
+            "--fst-repack" => {
+                fst_repack = Some(6);
+            }
+            _ if arg.starts_with("--fst-repack=") => {
+                let v = &arg["--fst-repack=".len()..];
+                match v.parse::<u8>() {
+                    Ok(level) if (1..=9).contains(&level) => fst_repack = Some(level),
+                    _ => {
+                        eprintln!("Error: --fst-repack level must be 1..=9, got '{}'", v);
+                        std::process::exit(2);
+                    }
+                }
             }
             "--fst-scope" => {
                 i += 1;
@@ -2010,12 +3071,108 @@ fn run_main() -> i32 {
             _ if arg.starts_with("--fst-scope=") => {
                 fst_scopes.push(arg["--fst-scope=".len()..].to_string());
             }
+            // ── `--wave-suppress`: the waveform EXCLUDE list ──────────────
+            // A bare identifier names a MODULE — every instance of it, at every
+            // depth — and a dotted name names one hierarchical subtree, with or
+            // without the top-module prefix. `--wave-suppress-module` forces the
+            // module reading, so the two rules are never ambiguous. The list is
+            // one matcher shared by the VCD, FST and XTrace dumps.
+            "--wave-suppress" => {
+                i += 1;
+                if i < args.len() {
+                    wave_suppress.push(args[i].clone());
+                }
+            }
+            _ if arg.starts_with("--wave-suppress=") && !arg.starts_with("--wave-suppress-m") => {
+                wave_suppress.push(arg["--wave-suppress=".len()..].to_string());
+            }
+            "--wave-suppress-module" => {
+                i += 1;
+                if i < args.len() {
+                    wave_suppress.push(format!("module:{}", args[i]));
+                }
+            }
+            _ if arg.starts_with("--wave-suppress-module=") => {
+                wave_suppress.push(format!(
+                    "module:{}",
+                    &arg["--wave-suppress-module=".len()..]
+                ));
+            }
             // `--sim_debug` kept as a compatibility alias for existing scripts.
             "--sim-debug" | "--sim_debug" => {
                 sim_debug = true;
             }
             "--dump-files-list" => {
                 dump_files_list = true;
+            }
+            "--upf" => {
+                i += 1;
+                if i < args.len() {
+                    upf_files.push(args[i].clone());
+                    xezim_core::upf::add_upf_file(args[i].clone());
+                } else {
+                    eprintln!("Error: --upf requires a UPF file name");
+                    std::process::exit(1);
+                }
+            }
+            _ if arg.starts_with("--work=") => {
+                vhdl_work = arg["--work=".len()..].to_ascii_lowercase();
+                if vhdl_work.is_empty() {
+                    eprintln!("Error: --work= requires a VHDL library name");
+                    std::process::exit(1);
+                }
+            }
+            _ if arg.starts_with("--ieee-asserts=") => {
+                vhdl_options.ieee_asserts = match &arg["--ieee-asserts=".len()..] {
+                    "enable" => 0,
+                    "disable" => 1,
+                    "disable-at-0" => 2,
+                    v => {
+                        eprintln!(
+                            "Error: --ieee-asserts={}: expected enable, disable or disable-at-0",
+                            v
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            }
+            _ if arg.starts_with("--assert-level=") => {
+                vhdl_options.assert_level = match &arg["--assert-level=".len()..] {
+                    "note" => 0,
+                    "warning" => 1,
+                    "error" => 2,
+                    "failure" => 3,
+                    "none" => 4,
+                    v => {
+                        eprintln!(
+                            "Error: --assert-level={}: expected note, warning, error, failure or none",
+                            v
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            }
+            _ if arg.starts_with("--std=") => {
+                let v = &arg["--std=".len()..];
+                match xezim_core::vhdl::VhdlStd::from_arg(v) {
+                    Some(s) => vhdl_options.std = s,
+                    None => {
+                        eprintln!(
+                            "Error: --std={}: only VHDL-2008 (--std=08) and VHDL-2019 (--std=19) are supported",
+                            v
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--upf-top" => {
+                i += 1;
+                if i < args.len() {
+                    xezim_core::upf::set_upf_top(args[i].clone());
+                } else {
+                    eprintln!("Error: --upf-top requires an instance path");
+                    std::process::exit(1);
+                }
             }
             "--dump-merged-sv" => {
                 i += 1;
@@ -2042,7 +3199,10 @@ fn run_main() -> i32 {
                 if fmt == "json" {
                     report_stats_cli = Some(report::ReportMode::Json);
                 } else {
-                    eprintln!("Error: --report-stats={}: unknown format (expected 'json')", fmt);
+                    eprintln!(
+                        "Error: --report-stats={}: unknown format (expected 'json')",
+                        fmt
+                    );
                     std::process::exit(1);
                 }
             }
@@ -2076,7 +3236,9 @@ fn run_main() -> i32 {
                     _ => match v.parse::<i32>() {
                         Ok(n) if (1..=22).contains(&n) => xezim_core::set_zstd_level(n),
                         _ => {
-                            eprintln!("Error: --artifact-compression takes 'none' or a zstd level 1-22");
+                            eprintln!(
+                                "Error: --artifact-compression takes 'none' or a zstd level 1-22"
+                            );
                             std::process::exit(1);
                         }
                     },
@@ -2089,7 +3251,9 @@ fn run_main() -> i32 {
                     _ => match v.parse::<i32>() {
                         Ok(n) if (1..=22).contains(&n) => xezim_core::set_zstd_level(n),
                         _ => {
-                            eprintln!("Error: --artifact-compression takes 'none' or a zstd level 1-22");
+                            eprintln!(
+                                "Error: --artifact-compression takes 'none' or a zstd level 1-22"
+                            );
                             std::process::exit(1);
                         }
                     },
@@ -2101,7 +3265,9 @@ fn run_main() -> i32 {
                     if let Ok(level) = args[i].parse::<i32>() {
                         cache_compression_level = Some(level);
                     } else {
-                        eprintln!("Error: --cache-compression-level requires a number between 1 and 22");
+                        eprintln!(
+                            "Error: --cache-compression-level requires a number between 1 and 22"
+                        );
                         std::process::exit(1);
                     }
                 } else {
@@ -2113,7 +3279,9 @@ fn run_main() -> i32 {
                 if let Ok(level) = arg["--cache-compression-level=".len()..].parse::<i32>() {
                     cache_compression_level = Some(level);
                 } else {
-                    eprintln!("Error: --cache-compression-level requires a number between 1 and 22");
+                    eprintln!(
+                        "Error: --cache-compression-level requires a number between 1 and 22"
+                    );
                     std::process::exit(1);
                 }
             }
@@ -2137,37 +3305,6 @@ fn run_main() -> i32 {
             }
             _ if arg.starts_with("--load-partition=") => {
                 load_partition = Some(arg["--load-partition=".len()..].to_string());
-            }
-            "--pdes-c910-stub" => {
-                i += 1;
-                if i < args.len() {
-                    pdes_c910_stub = Some(args[i].clone());
-                }
-            }
-            _ if arg.starts_with("--pdes-c910-stub=") => {
-                pdes_c910_stub = Some(arg["--pdes-c910-stub=".len()..].to_string());
-            }
-            "--pdes-c910-ticks" => {
-                i += 1;
-                if i < args.len() {
-                    if let Ok(n) = args[i].parse::<u64>() {
-                        pdes_c910_ticks = n;
-                    }
-                }
-            }
-            _ if arg.starts_with("--pdes-c910-ticks=") => {
-                if let Ok(n) = arg["--pdes-c910-ticks=".len()..].parse::<u64>() {
-                    pdes_c910_ticks = n;
-                }
-            }
-            "--multikernel-scope" => {
-                i += 1;
-                if i < args.len() {
-                    multikernel_scope = Some(args[i].clone());
-                }
-            }
-            _ if arg.starts_with("--multikernel-scope=") => {
-                multikernel_scope = Some(arg["--multikernel-scope=".len()..].to_string());
             }
             "--write-profile" => {
                 i += 1;
@@ -2231,27 +3368,140 @@ fn run_main() -> i32 {
             _ if arg.starts_with("--timescale=") => {
                 module_timescale_args.push(arg["--timescale=".len()..].to_string());
             }
-            // commercial-simulator-compatible seed aliases (undocumented): lower onto `+seed=`.
-            "-svseed" | "-seed" => {
-                i += 1;
-                if i < args.len() {
-                    plusargs.push(format!("+seed={}", args[i]));
-                }
-            }
-            _ if arg.starts_with("-svseed=") => {
-                plusargs.push(format!("+seed={}", &arg["-svseed=".len()..]));
-            }
-            _ if arg.starts_with("-seed=") => {
-                plusargs.push(format!("+seed={}", &arg["-seed=".len()..]));
-            }
             _ if arg.starts_with('-') => {
                 eprintln!("Warning: unknown flag '{}' (ignored)", arg);
             }
-            _ => {
-                source_files.push(arg.clone());
-            }
+            // A design-unit name that is not a file names a top, as `-s` does.
+            _ => match cli_compat::bare_top_name(arg, &compat.libs) {
+                Some(top) => {
+                    top_modules.push(top);
+                }
+                None => {
+                    if xezim_core::vhdl::is_vhdl_path(arg) {
+                        vhdl_file_libs.push((arg.clone(), vhdl_work.clone()));
+                    }
+                    source_files.push(arg.clone())
+                }
+            },
         }
         i += 1;
+    }
+    // `--sv2017`/`--sv2023`, or a `-sv*compat` flag here or in an args file.
+    let sv2023_mode = sv_parser::is_sv2023();
+    dpi_libs.extend(cli_compat::resolve_sv_libs(&compat));
+    if !compat.param_overrides.is_empty() {
+        xezim_core::set_param_overrides(
+            compat
+                .param_overrides
+                .iter()
+                .map(|(module, name, value, force)| xezim_core::ParamOverride {
+                    module: module.clone(),
+                    name: name.clone(),
+                    value: value.clone(),
+                    force: *force,
+                })
+                .collect(),
+        );
+    }
+    // `-do`: its `run` commands set how long the run goes. An explicit
+    // `--max-time` stays a hard cap on top of them.
+    if !compat.do_scripts.is_empty() {
+        let plan = cli_compat::plan_do_scripts(&compat.do_scripts).map(|p| {
+            for w in &p.warnings {
+                eprintln!("Warning: {}", w);
+            }
+            p.run
+        });
+        match plan {
+            Ok(cli_compat::DoRun::All) => {
+                if !max_time_explicit {
+                    max_time = RUN_ALL_NS;
+                }
+            }
+            Ok(cli_compat::DoRun::For(0)) => {
+                eprintln!("Error: -do: a total run time of 0 is not supported");
+                std::process::exit(1);
+            }
+            Ok(cli_compat::DoRun::For(ns)) => {
+                if !max_time_explicit || ns <= max_time {
+                    max_time = ns;
+                    xezim::compiler::simulator::set_run_length_requested(true);
+                }
+            }
+            // Loaded and quit without a `run`: elaborate only.
+            Ok(cli_compat::DoRun::Load) => {
+                if !mode_explicit {
+                    mode = Mode::Compile;
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Code coverage: `--code-coverage` wins over XEZIM_CODE_COVERAGE, which
+    // wins over other simulators' `+cover` / `-coverage`.
+    let cover_request = cli_compat::cover_request(&compat);
+    if let (Some(spec), Some((kinds, unsupported))) = (&compat.cover, &cover_request) {
+        if !unsupported.is_empty() {
+            let names: Vec<String> = unsupported
+                .chars()
+                .map(|c| match c {
+                    'c' => "condition (c)".to_string(),
+                    'e' => "expression (e)".to_string(),
+                    'f' => "FSM (f)".to_string(),
+                    'x' => "extended toggle (x)".to_string(),
+                    _ => format!("'{}'", c),
+                })
+                .collect();
+            let kept: Vec<&str> = [
+                (xezim::compiler::simulator::KIND_STATEMENT, "statement"),
+                (xezim::compiler::simulator::KIND_BRANCH, "branch"),
+                (xezim::compiler::simulator::KIND_TOGGLE, "toggle"),
+            ]
+            .iter()
+            .filter(|(k, _)| kinds & k != 0)
+            .map(|(_, n)| *n)
+            .collect();
+            eprintln!(
+                "Warning: +cover={}: xezim has no {} coverage; collecting {}",
+                spec,
+                names.join(", "),
+                if kept.is_empty() {
+                    "no code coverage".to_string()
+                } else {
+                    format!("{} coverage", kept.join(", "))
+                }
+            );
+        }
+    }
+    let env_cov = match env::var("XEZIM_CODE_COVERAGE") {
+        Ok(v) if !v.is_empty() && v != "0" => {
+            match xezim::compiler::simulator::parse_code_coverage_kinds(&v) {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    eprintln!("Error: XEZIM_CODE_COVERAGE: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
+    let code_cov = code_cov_kinds
+        .or(env_cov)
+        .or(cover_request.map(|(k, _)| k))
+        .unwrap_or(0);
+    if code_cov != 0 {
+        xezim::compiler::simulator::set_code_coverage(Some(
+            xezim::compiler::simulator::CodeCoverage {
+                kinds: code_cov,
+                scopes: code_cov_scopes,
+            },
+        ));
+    } else if !code_cov_scopes.is_empty() {
+        eprintln!("Warning: --code-coverage-scope has no effect without --code-coverage");
     }
 
     // Opt-in statistics footer: the CLI flag wins over XEZIM_REPORT_STATS.
@@ -2260,8 +3510,82 @@ fn run_main() -> i32 {
         report::mode_from_env_value(env::var("XEZIM_REPORT_STATS").ok().as_deref())
     });
 
+    // XEZIM_VERBOSE=1 is `--verbose` for scripts that cannot add a flag.
+    if env::var("XEZIM_VERBOSE").ok().as_deref() == Some("1") {
+        verbose = true;
+    }
     if verbose {
         xezim::set_compile_verbose(true);
+    }
+    // Internal engine chatter (run banner, [PHASE] timings, end-of-run engine
+    // counters) is off by default: a plain run prints the design's own
+    // output, warnings/errors and the final result line. `--profile` sets
+    // XEZIM_PROFILE_REPORT while parsing, so both spellings turn it on, and
+    // XEZIM_PROFILE_TIMING's timers are only ever read from those lines.
+    let env_on = |k: &str| env::var(k).ok().as_deref() == Some("1");
+    xezim::set_verbose(
+        verbose || sim_debug || env_on("XEZIM_PROFILE_REPORT") || env_on("XEZIM_PROFILE_TIMING"),
+    );
+
+    // `--fst-scope-file` given inside an args file.
+    for f in std::mem::take(&mut compat.fst_scope_files) {
+        match std::fs::read_to_string(&f) {
+            Ok(text) => fst_scopes.extend(cli_files::parse_scope_file(&text)),
+            Err(e) => {
+                eprintln!("Error: cannot read -fst_scope_file '{}': {}", f, e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // `--wave-suppress-file` given inside an args file: the same list, the same
+    // rules, just read relative to the args file that named it.
+    for f in std::mem::take(&mut compat.wave_suppress_files) {
+        match std::fs::read_to_string(&f) {
+            Ok(text) => wave_suppress.extend(cli_files::parse_scope_file(&text)),
+            Err(e) => {
+                eprintln!("Error: cannot read -wave_suppress_file '{}': {}", f, e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // `-uvm`: add the UVM library that `XEZIM_UVM_DIR` names (its `src`
+    // include directory and `uvm_pkg.sv`; src/uvm_dir.rs). Before
+    // `--dump-files-list`, so the list shows what was added.
+    match uvm_dir::apply_uvm_dir(
+        compat.uvm,
+        env::var("XEZIM_UVM_DIR").ok().as_deref(),
+        env::var("XEZIM_UVM_VERSION").ok().as_deref(),
+        &mut source_files,
+        &mut include_dirs,
+    ) {
+        uvm_dir::UvmDirAction::Added(src) if verbose => {
+            eprintln!(
+                "[xezim] -uvm: added {}/uvm_pkg.sv and its include directory",
+                src.display()
+            );
+        }
+        uvm_dir::UvmDirAction::Error(why) => {
+            eprintln!("Error: {}", why);
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+
+    // C/C++ DPI sources, object files, archives and shared libraries named
+    // among the design files, on the command line or in a `-f` list, are not
+    // HDL: they are built into (or are) DPI libraries and loaded as
+    // `--dpi-lib` is (src/dpi_sources.rs).
+    let foreign = xezim::dpi_sources::ForeignInputs::take_from(&mut source_files);
+    // A compiled artifact holds the elaborated design only, as it holds no
+    // `--dpi-lib` library: the run that loads it must name the files again.
+    if mode == Mode::Compile && _output_file.is_some() && !foreign.is_empty() {
+        eprintln!(
+            "[xezim][warning] the compiled artifact does not include the DPI C/C++ file(s) {}; \
+             name them again when running it",
+            foreign.files().collect::<Vec<_>>().join(", ")
+        );
     }
 
     // `--dump-files-list`: the fully resolved compilation file set, after every
@@ -2278,6 +3602,12 @@ fn run_main() -> i32 {
                 sf,
                 if exists { "" } else { "   [NOT FOUND]" }
             );
+        }
+        if !foreign.is_empty() {
+            println!("--- DPI C/C++ file(s): {} ---", foreign.files().count());
+            for f in foreign.files() {
+                println!("  {}", f);
+            }
         }
         if !lib_files.is_empty() {
             println!("--- -v library file(s): {} ---", lib_files.len());
@@ -2304,6 +3634,32 @@ fn run_main() -> i32 {
         eprintln!("Error: no source files specified");
         print_usage();
         std::process::exit(1);
+    }
+    // VHDL sources go to the VHDL front end, each into the library the
+    // last `--work=` before it named (args-file entries: `work`).
+    let (vhdl_sources, sv_sources): (Vec<String>, Vec<String>) = std::mem::take(&mut source_files)
+        .into_iter()
+        .partition(|f| xezim_core::vhdl::is_vhdl_path(f));
+    source_files = sv_sources;
+    // A VPI library (a cocotb testbench) drives the VHDL top's ports.
+    vhdl_options.expose_ports = !vpi_libs.is_empty();
+    xezim_core::vhdl::configure_with(
+        vhdl_sources
+            .into_iter()
+            .map(|path| {
+                let library = vhdl_file_libs
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or_else(|| "work".to_string(), |(_, l)| l.clone());
+                xezim_core::vhdl::VhdlFile { path, library }
+            })
+            .collect(),
+        vhdl_options,
+    );
+    // A VHDL simulation runs until no events are left (IEEE 1076-2008
+    // §14.7.5), as GHDL does: no default run-length limit.
+    if xezim_core::vhdl::configured() && !max_time_explicit {
+        max_time = RUN_ALL_NS;
     }
 
     // XTrace option validation. Every one of these degrades to what we really
@@ -2377,19 +3733,71 @@ suppressed but the explicit SDF annotation still applies."
     }
 
     if let Some(ref path) = log_file {
-        if let Err(e) = redirect_stdio_to_log(path) {
+        let result = if log_tee {
+            tee_stdio_to_log(path)
+        } else {
+            redirect_stdio_to_log(path)
+        };
+        if let Err(e) = result {
             eprintln!("Error: cannot open log file '{}': {}", path, e);
             std::process::exit(1);
         }
     }
 
+    // Print build identity before loading, compiling, or running the design so
+    // every simulation log identifies the exact binary that produced it.
+    if mode == Mode::Simulate {
+        print_simulation_banner();
+    }
+
+    // The DPI C/C++ sources: compiled and linked into one cached library,
+    // loaded after the `--dpi-lib` libraries, with the shared libraries
+    // named among the files. Only a simulation loads DPI code.
+    if mode == Mode::Simulate && !foreign.is_empty() {
+        let built = if foreign.needs_build() {
+            xezim::dpi_sources::default_cache_dir().and_then(|cache| {
+                xezim::dpi_sources::build_library(
+                    &foreign,
+                    &compat.dpi_cflags,
+                    &compat.dpi_ldflags,
+                    &cache,
+                )
+            })
+        } else {
+            Ok(None)
+        };
+        match built {
+            Ok(lib) => dpi_libs.extend(lib.map(|p| p.to_string_lossy().into_owned())),
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        dpi_libs.extend(
+            foreign
+                .shared_libraries
+                .iter()
+                .map(|p| xezim::dpi_sources::loadable_path(p)),
+        );
+    }
+
     if design_cache_enabled && mode == Mode::Simulate {
-        let directory = design_cache_dir.clone().unwrap_or_else(default_design_cache_dir);
+        let directory = design_cache_dir
+            .clone()
+            .unwrap_or_else(default_design_cache_dir);
         let dependency_files = design_dependency_files(&lib_files, &lib_dirs, lib_exts.as_deref());
         let semantic_salt = format!(
-            "sv2023={};strict={};delay_select={};module_timescale={:?};lib_dirs={:?};lib_files={:?};lib_exts={:?};nospecify={}",
-            sv2023_mode, strict_checks, source_delay_select, module_timescale_args,
-            lib_dirs, lib_files, lib_exts, nospecify,
+            "sv2023={};strict={};delay_select={};module_timescale={:?};lib_dirs={:?};lib_files={:?};lib_exts={:?};nospecify={};param_overrides={:?};vhdl={:?}",
+            sv2023_mode,
+            strict_checks,
+            source_delay_select,
+            module_timescale_args,
+            lib_dirs,
+            lib_files,
+            lib_exts,
+            nospecify,
+            compat.param_overrides,
+            xezim_core::vhdl::cache_digest(),
         );
         // Set cache compression settings before cache is used
         if let Some(level) = cache_compression_level {
@@ -2398,7 +3806,7 @@ suppressed but the explicit SDF annotation still applies."
         if cache_stats {
             xezim_core::set_compression_stats(true);
         }
-        
+
         xezim::set_design_cache(Some(xezim::DesignCacheConfig {
             directory,
             semantic_salt,
@@ -2406,6 +3814,26 @@ suppressed but the explicit SDF annotation still applies."
         }));
     } else {
         xezim::set_design_cache(None);
+    }
+
+    // An artifact is a whole elaborated design: nothing can be added to it,
+    // and it is not source text, so it must be the only file of a run.
+    if source_files.len() > 1 || mode != Mode::Simulate {
+        for sf in &source_files {
+            let mut head = [0u8; 8];
+            let is_artifact = std::fs::File::open(sf)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+                .is_ok()
+                && head[..7] == xezim::XEZIM_BYTECODE_MAGIC[..7];
+            if is_artifact {
+                eprintln!(
+                    "Error: '{}' is a compiled artifact: it can only be run, as the \
+                     one file on the command line; sources cannot be added to it",
+                    sf
+                );
+                std::process::exit(1);
+            }
+        }
     }
 
     // Fast path: if the only source file is a xezim compiled artifact, load
@@ -2416,19 +3844,24 @@ suppressed but the explicit SDF annotation still applies."
             .as_ref()
             .map(|v| v.iter().take(8).copied().collect::<Vec<u8>>())
         {
-            if head.len() == 8 && &head[..] == xezim::XEZIM_BYTECODE_MAGIC {
+            // Recognize the artifact family before checking its version.
+            // The loader must diagnose an older/newer layout rather than
+            // send binary payload bytes to the source parser.
+            if head.len() == 8 && head[..7] == xezim::XEZIM_BYTECODE_MAGIC[..7] {
                 match xezim::read_compiled(sf) {
                     Ok(Some(elab)) => {
-                        println!("=== xezim {} ===", env!("CARGO_PKG_VERSION"));
-                        println!("git {} ({})", env!("XEZIM_GIT_HASH"), env!("XEZIM_GIT_DATE"));
-                        println!("Loaded compiled: {}", sf);
-                        println!("Max time: {} ns", max_time);
-                        println!("------------------------------");
-                        let total_start = std::time::Instant::now();
+                        xezim::compiler::fst_sink::set_fst_repack(fst_repack);
+                        chatter_out!("Loaded compiled: {}", sf);
+                        chatter_out!("Max time: {} ns", max_time);
+                        chatter_out!("------------------------------");
+                        let total_start = xezim::WallTimer::now();
                         xezim::compiler::simulator::set_sim_debug(sim_debug);
                         xezim::compiler::simulator::set_dump_timescales(dump_timescales);
                         xezim::compiler::simulator::set_dpi_libs(&dpi_libs);
                         xezim::compiler::simulator::set_vpi_libs(&vpi_libs);
+                        // The exclusion list applies to a compiled artifact's
+                        // dumps as well.
+                        xezim::compiler::simulator::set_wave_suppress(&wave_suppress);
                         let mut sim = xezim::compiler::Simulator::new(elab, max_time);
                         if let Some(limit) = settle_limit {
                             sim.settle_limit = limit;
@@ -2444,37 +3877,44 @@ suppressed but the explicit SDF annotation still applies."
                         // Pass the full CLI invocation (binary name +
                         // all args + plusargs) so vpi_get_vlog_info
                         // can hand the same argv back to UVM.
-                        sim.set_args(&args);
-                        let compilation_start = std::time::Instant::now();
+                        sim.set_args(&cli_files::runtime_argv(
+                            &args,
+                            &plusargs,
+                            &direct_plusarg_positions,
+                        ));
+                        let compilation_start = xezim::WallTimer::now();
                         sim.compile();
-                        eprintln!(
+                        if !sim.compile_errors.is_empty() {
+                            for e in &sim.compile_errors {
+                                eprintln!("Error: {}", e);
+                            }
+                            std::process::exit(1);
+                        }
+                        chatter!(
                             "[PHASE] compilation: {:.1}ms",
                             compilation_start.elapsed().as_secs_f64() * 1000.0
                         );
-                        let simulation_start = std::time::Instant::now();
+                        let simulation_start = xezim::WallTimer::now();
                         sim.simulate();
-                        eprintln!(
+                        chatter!(
                             "[PHASE] simulation: {:.1}ms",
                             simulation_start.elapsed().as_secs_f64() * 1000.0
                         );
-                        eprintln!(
+                        chatter!(
                             "[PHASE] total: {:.1}ms",
                             total_start.elapsed().as_secs_f64() * 1000.0
                         );
-                        println!("------------------------------");
-                        println!("Simulation finished at time {}", sim.time);
-            {
-                let (hits, last_t) = sim.settle_limit_report();
-                if hits > 0 {
-                    eprintln!(
-                        "[WARN] settle limit was exhausted {} time(s) during this run (last at time {}) — results in those slots may not have converged; raise --settle-limit.",
-                        hits, last_t
-                    );
-                }
-            }
-                        if sim.finished {
-                            println!("($finish called)");
+                        chatter_out!("------------------------------");
+                        {
+                            let (hits, last_t) = sim.settle_limit_report();
+                            if hits > 0 {
+                                eprintln!(
+                                    "[WARN] settle limit was exhausted {} time(s) during this run (last at time {}) — results in those slots may not have converged; raise --settle-limit.",
+                                    hits, last_t
+                                );
+                            }
                         }
+                        print_finish_line(sim.time, sim.finished);
                         // Footer before the exit-status checks so it also
                         // appears for runs that end with a nonzero status.
                         emit_run_stats(report_mode, compile_wall_start, Some(sim.time));
@@ -2511,7 +3951,10 @@ suppressed but the explicit SDF annotation still applies."
         match std::fs::read(path) {
             Ok(bytes) => {
                 file_labels.push(sf.clone());
-                sources.push(String::from_utf8_lossy(&bytes).into_owned());
+                sources.push(
+                    String::from_utf8(bytes)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                );
             }
             Err(e) => {
                 eprintln!("Error: cannot read '{}': {}", sf, e);
@@ -2520,12 +3963,14 @@ suppressed but the explicit SDF annotation still applies."
         }
     }
 
+    let mut top_module = top_modules.last().cloned();
     // Multi-top: synthesize a single wrapper root that instantiates every
     // requested `-s` top, so all of them elaborate (UVM hdl_top + hvl_top etc.).
     // Appended after the real sources so the instantiated modules are already
     // declared; the wrapper has no macros/includes, so preprocessing is a no-op.
     if top_modules.len() > 1 {
-        let wrap_name = "__xz_multitop__";
+        // The core's own multi-top root name, so every printed path drops it.
+        let wrap_name = xezim_core::MULTI_TOP_WRAPPER;
         let mut body = format!("module {wrap_name};\n");
         // Instance name = module name (legal — separate namespaces), so each
         // top keeps its identity in hierarchical paths: `tb.u_m.u_i` from a
@@ -2543,11 +3988,14 @@ suppressed but the explicit SDF annotation still applies."
         top_module = Some(wrap_name.to_string());
     }
 
-    let preprocessed_sources =
+    let (mut preprocessed_sources, mut line_maps, mut pp_state) =
         match preprocess_sources(&sources, &source_files, &include_dirs, &defines) {
             Ok(v) => v,
-            Err(e) => {
-                eprintln!("Error: preprocessing failed: {}", e);
+            Err(errors) => {
+                for e in &errors {
+                    eprintln!("{}", e);
+                }
+                eprintln!("Error: preprocessing failed ({} error(s))", errors.len());
                 std::process::exit(1);
             }
         };
@@ -2641,9 +4089,13 @@ suppressed but the explicit SDF annotation still applies."
     // stay pure source text. The simulate path adds its own Max-time lines
     // below. Build identity in --compile/--parse logs matters for exactly the
     // situation those modes are used in: debugging with a specific build.
-    if mode != Mode::Preprocess {
-        println!("=== xezim {} ===", env!("CARGO_PKG_VERSION"));
-        println!("git {} ({})", env!("XEZIM_GIT_HASH"), env!("XEZIM_GIT_DATE"));
+    if mode != Mode::Preprocess && mode != Mode::Simulate {
+        chatter_out!("=== xezim {} ===", env!("CARGO_PKG_VERSION"));
+        chatter_out!(
+            "git {} ({})",
+            env!("XEZIM_GIT_HASH"),
+            env!("XEZIM_GIT_DATE")
+        );
     }
 
     if mode == Mode::Preprocess {
@@ -2680,10 +4132,18 @@ suppressed but the explicit SDF annotation still applies."
         let mut total_desc = 0;
         let mut total_err = 0;
         let mut total_warn = 0;
-        for (fi, (label, source)) in file_labels.iter().zip(preprocessed_sources.iter()).enumerate() {
+        for (fi, (label, source)) in file_labels
+            .iter()
+            .zip(preprocessed_sources.iter())
+            .enumerate()
+        {
             xezim::progress_status(&format!(
                 "[{}] parsing {}/{}: {}",
-                if mode == Mode::Parse { "parse" } else { "compile" },
+                if mode == Mode::Parse {
+                    "parse"
+                } else {
+                    "compile"
+                },
                 fi + 1,
                 file_labels.len(),
                 label.rsplit('/').next().unwrap_or(label)
@@ -2692,13 +4152,8 @@ suppressed but the explicit SDF annotation still applies."
             let mut parser = sv_parser::parse::Parser::new(tokens);
             let source_ast = parser.parse_source_text();
             let diags = parser.diagnostics().to_vec();
-            for err in diags
-                .iter()
-                .filter(|d| d.severity == xezim::diagnostics::Severity::Error)
-            {
-                let (line, col) = byte_to_line_col(source, err.span.start);
-                eprintln!("[{}] {}:{}: error: {}", label, line, col, err.message);
-            }
+            drop(parser);
+            report_parse_diagnostics(&diags, source, line_maps[fi].as_ref(), label);
             total_desc += source_ast.descriptions.len();
             total_err += diags
                 .iter()
@@ -2732,10 +4187,18 @@ suppressed but the explicit SDF annotation still applies."
         let mut total_err = 0;
         let mut total_warn = 0;
 
-        for (fi, (label, source)) in file_labels.iter().zip(preprocessed_sources.iter()).enumerate() {
+        for (fi, (label, source)) in file_labels
+            .iter()
+            .zip(preprocessed_sources.iter())
+            .enumerate()
+        {
             xezim::progress_status(&format!(
                 "[{}] parsing {}/{}: {}",
-                if mode == Mode::Parse { "parse" } else { "compile" },
+                if mode == Mode::Parse {
+                    "parse"
+                } else {
+                    "compile"
+                },
                 fi + 1,
                 file_labels.len(),
                 label.rsplit('/').next().unwrap_or(label)
@@ -2744,13 +4207,8 @@ suppressed but the explicit SDF annotation still applies."
             let mut parser = sv_parser::parse::Parser::new(tokens);
             let source_ast = parser.parse_source_text();
             let diags = parser.diagnostics().to_vec();
-            for err in diags
-                .iter()
-                .filter(|d| d.severity == xezim::diagnostics::Severity::Error)
-            {
-                let (line, col) = byte_to_line_col(source, err.span.start);
-                eprintln!("[{}] {}:{}: error: {}", label, line, col, err.message);
-            }
+            drop(parser);
+            report_parse_diagnostics(&diags, source, line_maps[fi].as_ref(), label);
             total_desc += source_ast.descriptions.len();
             total_err += diags
                 .iter()
@@ -2774,17 +4232,31 @@ suppressed but the explicit SDF annotation still applies."
         }
 
         // §9.4.5 intra-assignment delay canonicalization — keep the compiled
-        // artifact consistent with the simulate path (see xezim::intra_delay).
+        // artifact consistent with the simulate path (see xezim::intra_delay):
+        // rewrite the PREPROCESSED texts too, so a delay spliced in by
+        // `include or a macro is a timing control here as well (#567).
         let sources: Vec<String> = sources
             .iter()
             .map(|s| xezim::intra_delay::rewrite_intra_assignment_delays(s))
             .collect();
-        match xezim::parse_and_elaborate_multi(
+        let mut pre = xezim_core::preprocess_design(&sources, &source_files, &include_dirs, &defines);
+        for t in pre.texts.iter_mut() {
+            let rewritten = xezim::intra_delay::rewrite_intra_assignment_delays(t);
+            if rewritten != *t {
+                *t = rewritten;
+            }
+        }
+        // A saved image can be loaded later with a VPI or DPI library (§38.34).
+        xezim_core::elaborate::set_vpi_net_drivers(
+            _output_file.is_some() || !vpi_libs.is_empty() || !dpi_libs.is_empty(),
+        );
+        match xezim_core::parse_and_elaborate_multi_preprocessed(
             &sources,
             top_module.as_deref(),
             &include_dirs,
             &source_files,
             &defines,
+            Some(pre),
         ) {
             Ok((_defs, mut elab)) => {
                 // Second-pass `should_fail` lint (additive — does not alter the
@@ -2811,8 +4283,12 @@ suppressed but the explicit SDF annotation still applies."
                         merged_kept.as_deref(),
                     );
                 }
-                print_design_summary(&_defs, &elab);
-                print_resource_usage(compile_wall_start);
+                // The flattened-design table and CPU/memory lines are
+                // engine detail; the verdict above is the mode's result.
+                if xezim::verbose() {
+                    print_design_summary(&_defs, &elab);
+                    print_resource_usage(compile_wall_start);
+                }
                 emit_run_stats(report_mode, compile_wall_start, None);
                 // §6.21: keep compiled artifacts consistent with the simulate
                 // path — re-issue static initializers that call simulation-time
@@ -2834,45 +4310,69 @@ suppressed but the explicit SDF annotation still applies."
                 }
             }
             Err(e) => {
-                eprintln!("Simulation error: {}", e);
+                report_fatal_error(&e);
                 std::process::exit(1);
             }
         }
         return 0;
     }
 
-    println!("Max time: {} ns", max_time);
-    println!("------------------------------");
+    chatter_out!("Max time: {} ns", max_time);
+    chatter_out!("------------------------------");
+    // Hand the preprocessing above to elaboration instead of redoing it. Kept
+    // local when --dump-merged-sv still needs the texts after the run.
+    if dump_merged_sv.is_none() {
+        pp_state.texts = std::mem::take(&mut preprocessed_sources);
+        pp_state.line_maps = std::mem::take(&mut line_maps);
+        xezim::stash_preprocessed(pp_state);
+    }
     xezim::compiler::simulator::set_sim_debug(sim_debug);
     xezim::compiler::simulator::set_dump_timescales(dump_timescales);
     xezim::compiler::simulator::set_dpi_libs(&dpi_libs);
     xezim::compiler::simulator::set_vpi_libs(&vpi_libs);
 
-    // PDES c910 stub mode: parse + elaborate + compile, then run the
-    // PdesCoordinator with stub blocks for `pdes_c910_ticks` ticks.
-    // Skips the regular event_loop. Front-half integration test for
-    // the worktree perlp-experiment branch.
-    if let Some(lp_a_prefix) = &pdes_c910_stub {
-        match xezim::pdes_c910_stub_multi(
-            &sources,
-            top_module.as_deref(),
-            &include_dirs,
-            &source_files,
-            &defines,
-            lp_a_prefix,
-            pdes_c910_ticks,
-        ) {
-            Ok(()) => {
-                println!("------------------------------");
-                println!("PDES c910 stub complete");
-            }
-            Err(e) => {
-                eprintln!("PDES stub error: {}", e);
-                std::process::exit(1);
-            }
-        }
-        return 0;
-    }
+    // The front-end pass's preprocessed texts are needed after the run only
+    // for `--dump-merged-sv`; the simulator preprocesses on its own. Don't
+    // keep a spare copy of the whole design resident through simulation.
+    let preprocessed_sources = if dump_merged_sv.is_some() {
+        preprocessed_sources
+    } else {
+        Vec::new()
+    };
+    drop(line_maps);
+
+    // Unobserved-port elision (xezim_core::elaborate::set_port_elision): the
+    // elaborator may leave out the nets of substituted input ports that the
+    // SOURCES cannot reach by name. Whatever reaches nets by name from
+    // outside the sources is ruled out here: waveform dumps (--wave, --fst,
+    // --xtrace), VPI and DPI libraries, SDF and UPF annotation, code
+    // coverage, x-warnings (they name the net that went x), the
+    // partition tooling, and XEZIM_KEEP_PORTS=1. Library callers never turn
+    // it on: they may look any signal up after the run.
+    xezim::compiler::fst_sink::set_fst_repack(fst_repack);
+    xezim_core::elaborate::set_port_elision(
+        !xezim::compiler::simulator::wave_enabled()
+            && fst_file.is_none()
+            && xtrace_file.is_none()
+            && vpi_libs.is_empty()
+            && dpi_libs.is_empty()
+            && sdf_file.is_none()
+            && upf_files.is_empty()
+            && !xezim_core::upf::upf_configured()
+            && code_cov == 0
+            && !xezim::compiler::simulator::warn_x_active()
+            && emit_hypergraph.is_none()
+            && load_partition.is_none()
+            && write_profile.is_none()
+            && profile_input.is_none()
+            && std::env::var("XEZIM_KEEP_PORTS").ok().as_deref() != Some("1"),
+    );
+
+    // `--wave-suppress[-file|-module]`: the waveform EXCLUDE list. It reaches
+    // the dump setup the same way the include lists do, and the same list is
+    // consulted by the VCD, FST and XTrace writers, so one design cannot get
+    // three different answers.
+    xezim::compiler::simulator::set_wave_suppress(&wave_suppress);
 
     match xezim::simulate_multi(
         &sources,
@@ -2897,10 +4397,9 @@ suppressed but the explicit SDF annotation still applies."
         write_profile.as_deref(),
         profile_input.as_deref(),
         collapse_islands,
-        multikernel_scope.as_deref(),
     ) {
         Ok(sim) => {
-            println!("------------------------------");
+            chatter_out!("------------------------------");
             if let Some(ref mo) = dump_merged_sv {
                 append_adopted_libs_to_merged(
                     mo,
@@ -2909,7 +4408,6 @@ suppressed but the explicit SDF annotation still applies."
                     merged_kept.as_deref(),
                 );
             }
-            println!("Simulation finished at time {}", sim.time);
             {
                 let (hits, last_t) = sim.settle_limit_report();
                 if hits > 0 {
@@ -2919,9 +4417,7 @@ suppressed but the explicit SDF annotation still applies."
                     );
                 }
             }
-            if sim.finished {
-                println!("($finish called)");
-            }
+            print_finish_line(sim.time, sim.finished);
             // Footer before the exit-status checks so it also appears for
             // runs that end with a nonzero status.
             emit_run_stats(report_mode, compile_wall_start, Some(sim.time));
@@ -2934,21 +4430,35 @@ suppressed but the explicit SDF annotation still applies."
             if code != 0 {
                 std::process::exit(code);
             }
-            0
+            // Exit here rather than returning: `main` exits with the code
+            // anyway, and returning would first drop the simulator (tens of
+            // millions of signal values, every side table, the elaborated
+            // module). On c910 that teardown is ~1.6 s after the last line of
+            // output. Everything with an observable side effect is already
+            // done: waves, traces and the `$display` writer are flushed and
+            // synced at the end of `simulate()`, the stats footer is printed,
+            // and `process::exit` flushes Rust's own stdout buffer.
+            std::process::exit(0);
         }
         Err(e) => {
-            eprintln!("Simulation error: {}", e);
+            report_fatal_error(&e);
             std::process::exit(1);
         }
     }
 }
 
 /// §20.10: translate end-of-run severity state into a process exit status.
-/// `$fatal` must never exit 0 — its finish_number is a diagnostics level, not
+/// A run that a signal stopped exits 128 + the signal number. `$fatal` must
+/// never exit 0 — its finish_number is a diagnostics level, not
 /// a success code, so any `$fatal` fails the run. `$error` only fails when the
 /// user opts in with `--error-exit` (matching the "promote errors" switch other
 /// simulators provide), so existing flows that tolerate errors keep working.
 fn exit_status_for_severities(sim: &xezim::compiler::Simulator, error_exit: bool) -> i32 {
+    // A run that SIGINT or SIGTERM stopped exits 128 + the signal (130,
+    // 143), after the dumps are finalized: it did not run to its end.
+    if let Some(code) = xezim::compiler::interrupted_exit_status() {
+        return code;
+    }
     if sim.saw_fatal {
         return 1;
     }
@@ -2958,19 +4468,58 @@ fn exit_status_for_severities(sim: &xezim::compiler::Simulator, error_exit: bool
     0
 }
 
-fn byte_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut col = 1;
-    for (i, ch) in source.char_indices() {
-        if i >= byte_offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
+/// Print one file's parser errors and warnings (and, under --verbose, its
+/// informational notes), each at its original `file:line:col` with the
+/// source line (identical repeats dropped).
+fn report_parse_diagnostics(
+    diags: &[xezim::diagnostics::Diagnostic],
+    source: &str,
+    map: Option<&xezim::sv_parser::source_map::LineMap>,
+    label: &str,
+) {
+    use xezim::diagnostics::Severity;
+    let notes = if xezim::verbose() {
+        Some(Severity::Info)
+    } else {
+        None
+    };
+    for sev in [Severity::Error, Severity::Warning]
+        .into_iter()
+        .chain(notes)
+    {
+        for d in xezim::render_parse_diagnostics(diags, sev, source, map, label) {
+            xezim::progress_clear();
+            eprintln!("{}", d);
         }
     }
-    (line, col)
+}
+
+/// Print a fatal parse/elaboration error. A message that is already a
+/// located diagnostic (`file:line:col: error: ...`, or a "Parse errors in"
+/// block of them) stands on its own; anything else gets the generic prefix.
+fn report_fatal_error(e: &str) {
+    let first = e.lines().next().unwrap_or("");
+    let located = first.starts_with("In file included from")
+        || first.starts_with("Parse errors in")
+        || first.starts_with("Strict check failed in")
+        || first.starts_with("Preprocessing failed in")
+        || first.contains(": error: ");
+    if located {
+        eprintln!("{}", e);
+    } else {
+        eprintln!("Simulation error: {}", e);
+    }
+}
+
+#[test]
+fn integer_femtosecond_limits_round_exactly() {
+    for (input, expected) in [
+        ("9007199255499999fs", 9_007_199_255),
+        ("9007199255500000fs", 9_007_199_256),
+        ("9007199256500001FS", 9_007_199_257),
+        ("18446744073709551614000000fs", u64::MAX - 1),
+        ("18446744073709551615000000fs", u64::MAX),
+    ] {
+        assert_eq!(parse_max_time(input).unwrap(), expected, "{input}");
+    }
 }

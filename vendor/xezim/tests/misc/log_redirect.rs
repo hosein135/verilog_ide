@@ -11,13 +11,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn xezim_bin() -> PathBuf {
-    // target/release/deps/<test binary> -> target/release/xezim
-    let mut p = std::env::current_exe().expect("current_exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("xezim")
+    // Cargo names the binary it built for the integration tests.
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_xezim"))
 }
 
 const SRC: &str = r#"
@@ -153,5 +148,9 @@ fn finish_line_is_not_printed_twice() {
         .lines()
         .filter(|l| l.contains("Simulation finished at time"))
         .count();
-    assert_eq!(n, 1, "result line must appear once, saw {}x:\n{}", n, logged);
+    assert_eq!(
+        n, 1,
+        "result line must appear once, saw {}x:\n{}",
+        n, logged
+    );
 }

@@ -12,14 +12,8 @@
 use std::process::Command;
 
 fn xezim() -> String {
-    // Resolve the sibling CLI binary from the test binary's own location so
-    // this works for both debug and release profiles.
-    let mut p = std::env::current_exe().expect("current_exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("xezim").to_string_lossy().into_owned()
+    // Cargo names the binary it built for the integration tests.
+    env!("CARGO_BIN_EXE_xezim").to_string()
 }
 
 fn run(src: &str, tag: &str) -> String {
@@ -48,7 +42,10 @@ fn bit_class_property_is_unsigned() {
 endmodule
 "#;
     let out = run(src, "unsigned");
-    assert!(out.contains("RESULT PASS"), "expected bit field unsigned\n{out}");
+    assert!(
+        out.contains("RESULT PASS"),
+        "expected bit field unsigned\n{out}"
+    );
 }
 
 #[test]
@@ -75,5 +72,8 @@ fn cross_process_wait_on_bit_member() {
 endmodule
 "#;
     let out = run(src, "xwait");
-    assert!(out.contains("RESULT PASS"), "expected cross-process bit wait to wake\n{out}");
+    assert!(
+        out.contains("RESULT PASS"),
+        "expected cross-process bit wait to wake\n{out}"
+    );
 }

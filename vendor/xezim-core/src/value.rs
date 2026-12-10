@@ -4,15 +4,14 @@
 //! Optimized representation: values ≤64 bits use inline u64 storage,
 //! avoiding heap allocation entirely. Wider values fall back to Vec<LogicBit>.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
-use serde::{Serialize, Deserialize};
 
 /// A single 4-state logic bit.
 ///
 /// `#[repr(u8)]` pins the discriminants to the 2-bit codes already used by
 /// `to_code`/`from_code` (Zero=0, One=1, X=2, Z=3). That makes one `LogicBit`
-/// exactly one byte with no padding, which `wide_bits_eq` relies on to compare
-/// `Wide` storage a machine word at a time instead of a byte at a time.
+/// exactly one byte with no padding and keeps packed-bit conversions stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum LogicBit {
@@ -49,7 +48,7 @@ impl LogicBit {
             0b00 => Self::Zero,
             0b01 => Self::One,
             0b10 => Self::X,
-            _ => Self::Z,  // 0b11
+            _ => Self::Z, // 0b11
         }
     }
 
@@ -78,6 +77,14 @@ impl fmt::Display for LogicBit {
 }
 
 /// Storage for value bits. Values ≤64 bits use inline u64 pair.
+/// Layout is explicit (`repr(C, u8)`): the discriminant byte sits at offset
+/// 0 (`Inline` = 0) and the inline planes at offsets 8 (`val_bits`) and 16
+/// (`xz_bits`), so a native code path can read a narrow signal's value with
+/// plain loads. Keep `Inline` the first variant. The explicit layout is
+/// opt-in (`native-layout` feature): the compiler's own layout runs the
+/// interpreter about 0.8 % fewer instructions, so only native-code builds
+/// pay for the fixed offsets.
+#[cfg_attr(feature = "native-layout", repr(C, u8))]
 #[derive(Debug, Clone, Eq, Hash, Serialize, Deserialize)]
 enum ValueStorage {
     /// Packed: val_bits holds 0/1, xz_bits marks X/Z.
@@ -114,7 +121,11 @@ impl WidePlanes {
     }
     pub fn zeroed(nbits: u32) -> Self {
         let n = Self::nwords(nbits);
-        Self { val: vec![0; n], xz: vec![0; n], nbits }
+        Self {
+            val: vec![0; n],
+            xz: vec![0; n],
+            nbits,
+        }
     }
     /// All bits set to `bit`.
     pub fn filled(nbits: u32, bit: LogicBit) -> Self {
@@ -125,7 +136,11 @@ impl WidePlanes {
             LogicBit::X => (0, u64::MAX),
             LogicBit::Z => (u64::MAX, u64::MAX),
         };
-        let mut p = Self { val: vec![v; n], xz: vec![x; n], nbits };
+        let mut p = Self {
+            val: vec![v; n],
+            xz: vec![x; n],
+            nbits,
+        };
         p.mask_top();
         p
     }
@@ -150,7 +165,11 @@ impl WidePlanes {
         for (i, w) in words.iter().take(n).enumerate() {
             val[i] = *w;
         }
-        let mut p = Self { val, xz: vec![0; n], nbits };
+        let mut p = Self {
+            val,
+            xz: vec![0; n],
+            nbits,
+        };
         p.mask_top();
         p
     }
@@ -254,65 +273,19 @@ impl WidePlanes {
     }
     /// Vec-compat: `bits.get(i).copied()` shape.
     pub fn get_opt(&self, i: usize) -> Option<LogicBit> {
-        if i < self.nbits as usize { Some(self.get(i)) } else { None }
+        if i < self.nbits as usize {
+            Some(self.get(i))
+        } else {
+            None
+        }
     }
     pub fn to_bit_vec(&self) -> Vec<LogicBit> {
         self.iter_bits().collect()
     }
 }
 
-/// Bit-vector equality for `Wide` storage, a machine word at a time.
-///
-/// `LogicBit` is not one of the primitive types std marks `BytewiseEq`, so the
-/// derived `Vec<LogicBit> == Vec<LogicBit>` lowers to `iter().zip().all()` —
-/// one byte compared per loop iteration, which is what showed up as the
-/// dominant cost of `signal_table[id] != val` change detection on wide buses.
-/// Because `LogicBit` is `#[repr(u8)]` (one byte, no padding, no provenance,
-/// and `==` is exactly byte equality) the two vectors can be compared as raw
-/// bytes, 8 at a time.
-#[inline]
-fn wide_bits_eq(a: &[LogicBit], b: &[LogicBit]) -> bool {
-    const _: () = assert!(std::mem::size_of::<LogicBit>() == 1);
-    let n = a.len();
-    if n != b.len() {
-        return false;
-    }
-    let pa = a.as_ptr().cast::<u8>();
-    let pb = b.as_ptr().cast::<u8>();
-    // SAFETY: `pa`/`pb` are the starts of two live byte ranges of `n` bytes
-    // each (LogicBit is one byte, so len == byte length). Every read below is
-    // an unaligned read fully inside `0..n` of its own range.
-    unsafe {
-        let mut i = 0usize;
-        while i + 8 <= n {
-            if pa.add(i).cast::<u64>().read_unaligned() != pb.add(i).cast::<u64>().read_unaligned()
-            {
-                return false;
-            }
-            i += 8;
-        }
-        if i < n {
-            if n >= 8 {
-                // Overlapping tail word — cheaper than a byte loop.
-                if pa.add(n - 8).cast::<u64>().read_unaligned()
-                    != pb.add(n - 8).cast::<u64>().read_unaligned()
-                {
-                    return false;
-                }
-            } else {
-                while i < n {
-                    if *pa.add(i) != *pb.add(i) {
-                        return false;
-                    }
-                    i += 1;
-                }
-            }
-        }
-    }
-    true
-}
-
 /// Mask selecting bit 0 of every byte of a `u64`.
+#[cfg(test)]
 const LSB_OF_EACH_BYTE: u64 = 0x0101_0101_0101_0101;
 
 /// Scatter the 8 bits of `b` into the low bit of 8 consecutive bytes
@@ -324,6 +297,7 @@ const LSB_OF_EACH_BYTE: u64 = 0x0101_0101_0101_0101;
 /// the `+ 0x7f7f…` / `>> 7` pair normalises "lane is nonzero" to 1 without any
 /// inter-lane carry (the largest lane value is `0x80 + 0x7f = 0xff`).
 #[inline(always)]
+#[cfg(test)]
 fn scatter_bits_to_bytes(b: u8) -> u64 {
     let lanes = (b as u64).wrapping_mul(LSB_OF_EACH_BYTE) & 0x8040_2010_0804_0201;
     (lanes.wrapping_add(0x7f7f_7f7f_7f7f_7f7f) >> 7) & LSB_OF_EACH_BYTE
@@ -341,6 +315,7 @@ fn scatter_bits_to_bytes(b: u8) -> u64 {
 /// similar bit-reversal constant: a `2^0` term would fold lane 7 back onto
 /// bit 0.)
 #[inline(always)]
+#[cfg(test)]
 fn gather_byte_lsbs(lanes: u64) -> u8 {
     ((lanes & LSB_OF_EACH_BYTE).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
 }
@@ -356,7 +331,7 @@ fn storage_eq_slow(a: &ValueStorage, b: &ValueStorage) -> bool {
 impl PartialEq for ValueStorage {
     /// Same result as the previous `#[derive(PartialEq)]` (Inline compares its
     /// two words, Wide compares its bits, mixed variants are never equal); only
-    /// the Wide arm is faster (see `wide_bits_eq`).
+    /// the Wide arm delegates to the two packed planes.
     ///
     /// The two-word arm is the one `signal_table[id] != val` runs on every
     /// signal write, so it stays in the caller; the `Wide` word-at-a-time
@@ -365,8 +340,14 @@ impl PartialEq for ValueStorage {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         if let (
-            ValueStorage::Inline { val_bits: av, xz_bits: ax },
-            ValueStorage::Inline { val_bits: bv, xz_bits: bx },
+            ValueStorage::Inline {
+                val_bits: av,
+                xz_bits: ax,
+            },
+            ValueStorage::Inline {
+                val_bits: bv,
+                xz_bits: bx,
+            },
         ) = (self, other)
         {
             return av == bv && ax == bx;
@@ -376,6 +357,10 @@ impl PartialEq for ValueStorage {
 }
 
 /// An arbitrary-width 4-state logic value.
+/// `repr(C)`: `storage` is at offset 0 (see `ValueStorage`), the whole value
+/// is 32 bytes; `Value::INLINE_VAL_OFFSET` / `INLINE_XZ_OFFSET` name the
+/// plane offsets for native readers (`native-layout` feature).
+#[cfg_attr(feature = "native-layout", repr(C))]
 #[derive(Debug, Clone, Eq, Hash, Serialize, Deserialize)]
 pub struct Value {
     storage: ValueStorage,
@@ -415,23 +400,53 @@ fn wide_filled_bits(width: u32, bit: LogicBit) -> ValueStorage {
 }
 
 impl Value {
-    /// The value an UNSIZED DECIMAL literal actually takes once §5.7.1's
-    /// signed, exactly-32-bit sizing is applied: `Some(wrapped)` when that
-    /// changes it, `None` when the literal is unaffected.
+    /// Byte offsets of the inline planes inside a `Value` (see the `repr`
+    /// notes on the type). `inline_layout_ok` verifies them at run time.
+    pub const INLINE_TAG_OFFSET: usize = 0;
+    pub const INLINE_VAL_OFFSET: usize = 8;
+    pub const INLINE_XZ_OFFSET: usize = 16;
+
+    /// True when a native reader can rely on the documented layout: size 32,
+    /// `Inline` tag byte 0 at offset 0, planes at 8 and 16, non-zero tag for
+    /// wide storage.
+    pub fn inline_layout_ok() -> bool {
+        if std::mem::size_of::<Value>() != 32 {
+            return false;
+        }
+        let v = Value::from_inline(0x1234_5678_9abc_def0, 0x0f0f_0f0f_f0f0_f0f0, 64);
+        let p = &v as *const Value as *const u8;
+        let tag = unsafe { *p.add(Self::INLINE_TAG_OFFSET) };
+        let val = unsafe { std::ptr::read_unaligned(p.add(Self::INLINE_VAL_OFFSET) as *const u64) };
+        let xz = unsafe { std::ptr::read_unaligned(p.add(Self::INLINE_XZ_OFFSET) as *const u64) };
+        let w = Value::new(100);
+        let wtag = unsafe { *(&w as *const Value as *const u8) };
+        tag == 0 && val == 0x1234_5678_9abc_def0 && xz == 0x0f0f_0f0f_f0f0_f0f0 && wtag != 0
+    }
+}
+
+impl Value {
+    /// The value an UNSIZED DECIMAL literal would read as if it were sized at
+    /// exactly 32 signed bits: `Some(wrapped)` when that changes it, `None`
+    /// when the literal is unaffected.
     ///
     /// `3000000000` comes back as `Some(-1294967296)`; `4294967297` as
     /// `Some(1)`. Anything below 2^31 fits and returns `None`, as does a sized
     /// literal (`64'd3000000000`) or a based one (`'hffffffff`), which §5.7.1
     /// makes unsigned.
     ///
-    /// This reports the wrap rather than avoiding it — see
-    /// `warn_unsized_decimal_wrap` in `elaborate.rs` for why the wrap itself
-    /// is deliberate.
+    /// Literals are not evaluated that way: §5.7.1 gives an unsized number
+    /// that needs more than 32 bits the width it needs, sign bit included
+    /// (`unsized_integer_width`). This only tells what a 32-bit reading
+    /// would have lost.
     pub fn unsized_decimal_wrap(size: Option<u32>, radix: u32, value: &str) -> Option<i32> {
         if size.is_some() || radix != 10 {
             return None;
         }
-        let magnitude = value.replace('_', "").parse::<u128>().ok()?;
+        let magnitude = if value.contains('_') {
+            value.replace('_', "").parse::<u128>().ok()?
+        } else {
+            value.parse::<u128>().ok()?
+        };
         if magnitude < (1u128 << 31) {
             return None;
         }
@@ -448,6 +463,18 @@ impl Value {
     /// width is under 32), so this only ever widens a constant that would have lost
     /// data.
     pub fn unsized_literal_width(value: &str, radix: u32) -> u32 {
+        Self::unsized_integer_width(value, radix, false)
+    }
+
+    /// IEEE 1800-2023 §5.7.1: "An unsized number that requires more than 32
+    /// bits shall have at least the minimum width needed to properly
+    /// represent the value, including a sign bit if the number is signed."
+    /// A signed decimal (`2000000000000`, `'sd3000000000`) is its magnitude's
+    /// bits plus a sign bit, at least 32: `2147483647` is 32 bits,
+    /// `2147483648` 33 and `2000000000000` 42. An unsigned decimal (`'d…`)
+    /// and a based number keep the width of their digits, as
+    /// `unsized_literal_width` describes.
+    pub fn unsized_integer_width(value: &str, radix: u32, signed: bool) -> u32 {
         // ONE byte pass where `chars().filter(..).count()` decoded UTF-8. A
         // UTF-8 continuation byte (`0b10xxxxxx`) is never the start of a
         // character and `_` is ASCII, so counting non-continuation bytes that
@@ -462,6 +489,9 @@ impl Value {
             2 => digits,
             8 => digits.saturating_mul(3),
             16 => digits.saturating_mul(4),
+            // Nine decimal digits stay below 2^31: 32 bits, sign bit and all,
+            // without parsing (this runs per literal operand evaluation).
+            _ if digits <= 9 => 32,
             // Decimal: use the magnitude when it fits, else a safe upper bound
             // (log2(10) < 3.33, so 4 bits per digit never under-counts).
             _ => {
@@ -475,7 +505,7 @@ impl Value {
                     cleaned.parse::<u128>()
                 };
                 match parsed {
-                    Ok(v) => (128 - v.leading_zeros()).max(1),
+                    Ok(v) => (128 - v.leading_zeros()).max(1) + u32::from(signed),
                     Err(_) => digits.saturating_mul(4),
                 }
             }
@@ -511,17 +541,16 @@ impl Value {
     /// Bit mask for the valid bits of an inline value.
     #[inline(always)]
     fn mask(width: u32) -> u64 {
-        if width >= 64 { u64::MAX } else { (1u64 << width) - 1 }
+        if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        }
     }
 
-    /// Hard ceiling on a single Value's bit width (1 Mibit ≈ 128 KiB of `Wide`
-    /// storage). No legitimate scalar/packed value is this wide; a larger width
-    /// is always an artifact of a parameter underflow — e.g. `[N-1:0]` or a
-    /// part-select/`infer_lhs_width` where N resolved to 0, so `N-1` wrapped to
-    /// ~u32::MAX. Without this cap such a width allocates multiple GB and OOMs
-    /// the run (notably black-parrot config-table extraction the const-evaluator
-    /// can't resolve). Matches `elaborate::SANE_MAX_PACKED_WIDTH`.
-    pub const MAX_WIDTH: u32 = 1 << 20;
+    /// Absolute storage limit in bits. The default declaration limit is lower
+    /// and can be raised for large packed behavioural memories.
+    pub const MAX_WIDTH: u32 = 1 << 27;
 
     /// Clamp an absurd (underflowed) width to `MAX_WIDTH`, warning once.
     ///
@@ -545,9 +574,12 @@ impl Value {
         use std::sync::atomic::{AtomicBool, Ordering};
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
-            eprintln!("[xezim][warning] value width {} exceeds cap {}; clamping \
+            eprintln!(
+                "[xezim][warning] value width {} exceeds cap {}; clamping \
                        — likely a parameter underflow (`[N-1:0]` with N=0)",
-                width, Self::MAX_WIDTH);
+                width,
+                Self::MAX_WIDTH
+            );
         }
         Self::MAX_WIDTH
     }
@@ -579,14 +611,30 @@ impl Value {
                 LogicBit::X => (0, m),
                 LogicBit::Z => (m, m),
             };
-            Value { storage: ValueStorage::Inline { val_bits: v, xz_bits: x }, width, is_signed: false, is_real: false, is_fill: false }
+            Value {
+                storage: ValueStorage::Inline {
+                    val_bits: v,
+                    xz_bits: x,
+                },
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         } else {
-            Value { storage: wide_filled_bits(width, bit), width, is_signed: false, is_real: false, is_fill: false }
+            Value {
+                storage: wide_filled_bits(width, bit),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         }
     }
 
     /// Normalize a binary op's operands when either is a §5.7.1 fill value:
-    /// the fill side widens (by bit replication) to the other side's width.
+    /// the fill side widens (by bit replication) to the other side's integral
+    /// width, or keeps its self-determined 1-bit width for a real operand.
     /// Returns None on the hot path (no fill involved).
     ///
     /// Every binary operator starts with this, so the hot path must be nothing
@@ -597,7 +645,18 @@ impl Value {
     #[inline(always)]
     fn fill_pair(&self, other: &Value) -> Option<(Value, Value)> {
         if self.is_fill || other.is_fill {
-            Some(self.fill_pair_cold(other))
+            Some(self.fill_pair_cold(other, true))
+        } else {
+            None
+        }
+    }
+
+    /// Keep the existing case-matching path (§12.5) separate from numeric
+    /// comparison normalization.
+    #[inline(always)]
+    fn case_fill_pair(&self, other: &Value) -> Option<(Value, Value)> {
+        if self.is_fill || other.is_fill {
+            Some(self.fill_pair_cold(other, false))
         } else {
             None
         }
@@ -605,10 +664,24 @@ impl Value {
 
     #[cold]
     #[inline(never)]
-    fn fill_pair_cold(&self, other: &Value) -> (Value, Value) {
-        let w = self.width.max(other.width).max(1);
-        let a = if self.is_fill { self.fill_at(w) } else { self.clone() };
-        let b = if other.is_fill { other.fill_at(w) } else { other.clone() };
+    fn fill_pair_cold(&self, other: &Value, real_context: bool) -> (Value, Value) {
+        // §5.7.1, §11.8.2: a non-real operand is self-determined before
+        // conversion to real. A real's storage width is not a fill context.
+        let w = if real_context && (self.is_real || other.is_real) {
+            1
+        } else {
+            self.width.max(other.width).max(1)
+        };
+        let a = if self.is_fill {
+            self.fill_at(w)
+        } else {
+            self.clone()
+        };
+        let b = if other.is_fill {
+            other.fill_at(w)
+        } else {
+            other.clone()
+        };
         (a, b)
     }
 
@@ -622,15 +695,22 @@ impl Value {
         if width <= 64 {
             // All X: xz_bits = all 1s for width bits, val_bits = 0
             Self {
-                storage: ValueStorage::Inline { val_bits: 0, xz_bits: Self::mask(width) },
+                storage: ValueStorage::Inline {
+                    val_bits: 0,
+                    xz_bits: Self::mask(width),
+                },
                 width,
-                is_signed: false, is_real: false, is_fill: false,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
         } else {
             Self {
                 storage: ValueStorage::Wide(Box::new(WidePlanes::filled(width, LogicBit::X))),
                 width,
-                is_signed: false, is_real: false, is_fill: false,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
         }
     }
@@ -639,9 +719,24 @@ impl Value {
     pub fn zero(width: u32) -> Self {
         let width = Self::cap_width(width);
         if width <= 64 {
-            Self { storage: ValueStorage::Inline { val_bits: 0, xz_bits: 0 }, width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Inline {
+                    val_bits: 0,
+                    xz_bits: 0,
+                },
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         } else {
-            Self { storage: ValueStorage::Wide(Box::new(WidePlanes::filled(width, LogicBit::Zero))), width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Wide(Box::new(WidePlanes::filled(width, LogicBit::Zero))),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         }
     }
 
@@ -650,13 +745,30 @@ impl Value {
         let width = Self::cap_width(width);
         if width <= 64 {
             let mask = Self::mask(width);
-            Self { storage: ValueStorage::Inline { val_bits: val & mask, xz_bits: 0 }, width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Inline {
+                    val_bits: val & mask,
+                    xz_bits: 0,
+                },
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         } else {
             let mut bits = vec![LogicBit::Zero; width as usize];
             for i in 0..64.min(width as usize) {
-                if (val >> i) & 1 == 1 { bits[i] = LogicBit::One; }
+                if (val >> i) & 1 == 1 {
+                    bits[i] = LogicBit::One;
+                }
             }
-            Self { storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))), width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         }
     }
 
@@ -667,14 +779,31 @@ impl Value {
         let width = Self::cap_width(width);
         if width <= 64 {
             let mask = Self::mask(width);
-            Self { storage: ValueStorage::Inline { val_bits: (val as u64) & mask, xz_bits: 0 }, width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Inline {
+                    val_bits: (val as u64) & mask,
+                    xz_bits: 0,
+                },
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         } else {
             let mut bits = vec![LogicBit::Zero; width as usize];
             let lim = 128.min(width as usize);
             for i in 0..lim {
-                if (val >> i) & 1 == 1 { bits[i] = LogicBit::One; }
+                if (val >> i) & 1 == 1 {
+                    bits[i] = LogicBit::One;
+                }
             }
-            Self { storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))), width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         }
     }
 
@@ -684,10 +813,10 @@ impl Value {
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => (*val_bits & !*xz_bits) as u128,
             ValueStorage::Wide(bits) => {
-                let w0 = bits.val.first().copied().unwrap_or(0)
-                    & !bits.xz.first().copied().unwrap_or(0);
-                let w1 = bits.val.get(1).copied().unwrap_or(0)
-                    & !bits.xz.get(1).copied().unwrap_or(0);
+                let w0 =
+                    bits.val.first().copied().unwrap_or(0) & !bits.xz.first().copied().unwrap_or(0);
+                let w1 =
+                    bits.val.get(1).copied().unwrap_or(0) & !bits.xz.get(1).copied().unwrap_or(0);
                 (w0 as u128) | ((w1 as u128) << 64)
             }
         }
@@ -696,12 +825,27 @@ impl Value {
     /// Create a Value from pre-computed inline bits (for cached number literals).
     #[inline]
     pub fn from_inline(val_bits: u64, xz_bits: u64, width: u32) -> Self {
-        Self { storage: ValueStorage::Inline { val_bits, xz_bits }, width, is_signed: false, is_real: false, is_fill: false }
+        Self {
+            storage: ValueStorage::Inline { val_bits, xz_bits },
+            width,
+            is_signed: false,
+            is_real: false,
+            is_fill: false,
+        }
     }
 
     /// Create a Value holding an f64 (stored as its IEEE 754 bit pattern in a 64-bit inline).
     pub fn from_f64(f: f64) -> Self {
-        Self { storage: ValueStorage::Inline { val_bits: f.to_bits(), xz_bits: 0 }, width: 64, is_signed: false, is_real: true, is_fill: false }
+        Self {
+            storage: ValueStorage::Inline {
+                val_bits: f.to_bits(),
+                xz_bits: 0,
+            },
+            width: 64,
+            is_signed: false,
+            is_real: true,
+            is_fill: false,
+        }
     }
 
     pub fn from_string(s: &str) -> Self {
@@ -723,15 +867,32 @@ impl Value {
             for (i, &b) in bytes.iter().rev().enumerate() {
                 val_bits |= (b as u64) << (i * 8);
             }
-            Self { storage: ValueStorage::Inline { val_bits, xz_bits: 0 }, width, is_signed: false, is_real: false, is_fill: false }
-        } else {
-            let mut bits = Vec::with_capacity(width as usize);
-            for &b in bytes.iter().rev() {
-                for i in 0..8 {
-                    bits.push(if (b >> i) & 1 == 1 { LogicBit::One } else { LogicBit::Zero });
-                }
+            Self {
+                storage: ValueStorage::Inline {
+                    val_bits,
+                    xz_bits: 0,
+                },
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
-            Self { storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))), width, is_signed: false, is_real: false, is_fill: false }
+        } else {
+            // §6.16: the rightmost byte occupies the least-significant bits.
+            // Build the value plane directly without a temporary bit vector.
+            let mut planes = WidePlanes::zeroed(width);
+            for (word, chunk) in planes.val.iter_mut().zip(bytes.rchunks(8)) {
+                let mut packed = [0u8; 8];
+                packed[8 - chunk.len()..].copy_from_slice(chunk);
+                *word = u64::from_be_bytes(packed);
+            }
+            Self {
+                storage: ValueStorage::Wide(Box::new(planes)),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         }
     }
 
@@ -742,6 +903,8 @@ impl Value {
                 ValueStorage::Inline { val_bits, .. } => f64::from_bits(*val_bits),
                 _ => 0.0,
             }
+        } else if let ValueStorage::Wide(planes) = &self.storage {
+            Self::wide_to_f64(planes, self.width, self.is_signed)
         } else {
             if self.is_signed {
                 self.to_i64().unwrap_or(0) as f64
@@ -749,6 +912,59 @@ impl Value {
                 self.to_u64().unwrap_or(0) as f64
             }
         }
+    }
+
+    /// §6.12.2: an integral value wider than 64 bits converted to real,
+    /// rounded to nearest; x and z bits read as 0. The top 64 significant
+    /// bits with a sticky bit for the rest round exactly as the whole value.
+    fn wide_to_f64(planes: &WidePlanes, width: u32, signed: bool) -> f64 {
+        let width = width as usize;
+        let mut words: Vec<u64> = planes
+            .val
+            .iter()
+            .zip(&planes.xz)
+            .map(|(v, x)| v & !x)
+            .collect();
+        if width % 64 != 0
+            && let Some(top) = words.get_mut(width / 64)
+        {
+            *top &= (1u64 << (width % 64)) - 1;
+        }
+        let negative =
+            signed && width > 0 && (words[(width - 1) / 64] >> ((width - 1) % 64)) & 1 == 1;
+        if negative {
+            // Two's complement magnitude at the value's width.
+            let mut carry = 1u64;
+            for w in words.iter_mut() {
+                let (sum, c) = (!*w).overflowing_add(carry);
+                *w = sum;
+                carry = c as u64;
+            }
+            if width % 64 != 0
+                && let Some(top) = words.get_mut(width / 64)
+            {
+                *top &= (1u64 << (width % 64)) - 1;
+            }
+        }
+        let Some(hi) = words.iter().rposition(|&w| w != 0) else {
+            return 0.0;
+        };
+        let msb = hi * 64 + 63 - words[hi].leading_zeros() as usize;
+        let bit = |i: usize| (words[i / 64] >> (i % 64)) & 1;
+        let magnitude = if msb < 64 {
+            words[0] as f64
+        } else {
+            let low = msb - 63;
+            let mut top = 0u64;
+            for i in (low..=msb).rev() {
+                top = (top << 1) | bit(i);
+            }
+            if (0..low).any(|i| bit(i) == 1) {
+                top |= 1;
+            }
+            top as f64 * 2f64.powi(low as i32)
+        };
+        if negative { -magnitude } else { magnitude }
     }
 
     /// Extract inline bits for caching. Returns None for Wide values.
@@ -764,8 +980,13 @@ impl Value {
     #[inline]
     pub fn set_inline_bits(&mut self, val_bits: u64, xz_bits: u64) -> bool {
         match &mut self.storage {
-            ValueStorage::Inline { val_bits: v, xz_bits: x } => {
-                *v = val_bits; *x = xz_bits; true
+            ValueStorage::Inline {
+                val_bits: v,
+                xz_bits: x,
+            } => {
+                *v = val_bits;
+                *x = xz_bits;
+                true
             }
             _ => false,
         }
@@ -778,7 +999,6 @@ impl Value {
     #[inline(always)]
     /// Both planes when storage is `Inline`, else None — the cheap
     /// discriminant check fast paths need without exposing the storage enum.
-    #[inline]
     pub fn inline_planes(&self) -> Option<(u64, u64)> {
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => Some((*val_bits, *xz_bits)),
@@ -790,7 +1010,10 @@ impl Value {
     /// already `Inline` and the bits are masked to `self.width`.
     #[inline]
     pub fn set_inline_planes(&mut self, v: u64, x: u64) {
-        self.storage = ValueStorage::Inline { val_bits: v, xz_bits: x };
+        self.storage = ValueStorage::Inline {
+            val_bits: v,
+            xz_bits: x,
+        };
     }
 
     pub fn raw_bits(&self) -> (u64, u64) {
@@ -803,18 +1026,210 @@ impl Value {
         }
     }
 
+    /// The low 128 bits of both planes, masked to `width` (bits at or
+    /// above the width read zero).
+    #[inline]
+    pub fn bits128(&self) -> (u128, u128) {
+        let w = self.width.min(128);
+        let mask: u128 = if w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << w) - 1
+        };
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                ((*val_bits as u128) & mask, (*xz_bits as u128) & mask)
+            }
+            ValueStorage::Wide(bits) => {
+                let word = |p: &[u64], i: usize| p.get(i).copied().unwrap_or(0) as u128;
+                (
+                    (word(&bits.val, 0) | (word(&bits.val, 1) << 64)) & mask,
+                    (word(&bits.xz, 0) | (word(&bits.xz, 1) << 64)) & mask,
+                )
+            }
+        }
+    }
+
+    /// Replace this value with `nbits` copies of one bit (`v`/`x` are the
+    /// bit's planes, 0 or 1), REUSING the existing wide allocation when it
+    /// already has the right word count. `{N{sel}}` masks over wide buses
+    /// are the RTL idiom this serves: a c906 CoreMark iteration replicates
+    /// a single bit 6.6 million times for 1.48 billion copies in total, and
+    /// the per-copy splice was the last wide-value hot spot.
+    pub fn assign_replicated_bit(&mut self, v: u64, x: u64, nbits: u32) {
+        let (vw, xw) = (0u64.wrapping_sub(v & 1), 0u64.wrapping_sub(x & 1));
+        if nbits <= 64 {
+            let m = Self::mask(nbits);
+            self.storage = ValueStorage::Inline {
+                val_bits: vw & m,
+                xz_bits: xw & m,
+            };
+        } else {
+            let n = WidePlanes::nwords(nbits);
+            match &mut self.storage {
+                ValueStorage::Wide(p) if p.val.len() == n && p.xz.len() == n => {
+                    p.val.fill(vw);
+                    p.xz.fill(xw);
+                    p.nbits = nbits;
+                    p.mask_top();
+                }
+                storage => {
+                    let mut p = WidePlanes {
+                        val: vec![vw; n],
+                        xz: vec![xw; n],
+                        nbits,
+                    };
+                    p.mask_top();
+                    *storage = ValueStorage::Wide(Box::new(p));
+                }
+            }
+        }
+        self.width = nbits;
+        self.is_signed = false;
+        self.is_real = false;
+        self.is_fill = false;
+    }
+
+    #[inline(always)]
+    fn repeated_word(bits: u64, width: u32) -> Option<u64> {
+        match width {
+            1 => Some(0u64.wrapping_sub(bits & 1)),
+            2 => Some((bits & 0x3).wrapping_mul(0x5555_5555_5555_5555)),
+            4 => Some((bits & 0xf).wrapping_mul(0x1111_1111_1111_1111)),
+            8 => Some((bits & 0xff).wrapping_mul(0x0101_0101_0101_0101)),
+            16 => Some((bits & 0xffff).wrapping_mul(0x0001_0001_0001_0001)),
+            32 => Some((bits & 0xffff_ffff).wrapping_mul(0x0000_0001_0000_0001)),
+            64 => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// `{n{self}}`: `n` copies of this value, MSB-first like `concat_refs`.
+    /// A one-bit source is a fill; a source of at most 64 bits is laid down
+    /// a word at a time from its period; anything wider takes the general
+    /// concatenation.
+    pub fn replicate(&self, n: usize) -> Value {
+        let total = (self.width as u64).saturating_mul(n as u64);
+        let total = if total > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            total as u32
+        };
+        let total = Self::cap_width(total);
+        if n == 0 || self.width == 0 || total == 0 {
+            return Value::zero(0);
+        }
+        if self.is_fill || self.is_real || self.width > 64 {
+            return Value::concat_refs(std::iter::repeat_n(self, n));
+        }
+        if self.width == 1 {
+            let (v, x) = self.raw_bits();
+            let mut out = Value::zero(0);
+            out.assign_replicated_bit(v, x, total);
+            return out;
+        }
+        let w = self.width as usize;
+        let (sv, sx) = self.raw_bits();
+        let m = Self::mask(self.width);
+        let (sv, sx) = (sv & m, sx & m);
+        let nw = WidePlanes::nwords(total);
+        let (mut val, mut xz);
+        if let (Some(vw), Some(xw)) = (
+            Self::repeated_word(sv, self.width),
+            Self::repeated_word(sx, self.width),
+        ) {
+            val = vec![vw; nw];
+            xz = vec![xw; nw];
+        } else {
+            val = vec![0u64; nw];
+            xz = vec![0u64; nw];
+            // Each output word collects the copies overlapping it: copy k
+            // occupies bits [k*w, k*w+w).
+            for wi in 0..nw {
+                let base = wi * 64;
+                let end = (base + 64).min(total as usize);
+                let mut k = base / w;
+                let (mut ov, mut ox) = (0u64, 0u64);
+                while k * w < end {
+                    let pos = k * w;
+                    if pos >= base {
+                        let sh = pos - base;
+                        ov |= sv << sh;
+                        ox |= sx << sh;
+                    } else {
+                        let sh = base - pos;
+                        ov |= sv >> sh;
+                        ox |= sx >> sh;
+                    }
+                    k += 1;
+                }
+                val[wi] = ov;
+                xz[wi] = ox;
+            }
+        }
+        if total <= 64 {
+            let m = Self::mask(total);
+            return Value {
+                storage: ValueStorage::Inline {
+                    val_bits: val[0] & m,
+                    xz_bits: xz[0] & m,
+                },
+                width: total,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            };
+        }
+        let mut p = WidePlanes {
+            val,
+            xz,
+            nbits: total,
+        };
+        p.mask_top();
+        Value {
+            storage: ValueStorage::Wide(Box::new(p)),
+            width: total,
+            is_signed: false,
+            is_real: false,
+            is_fill: false,
+        }
+    }
+
+    /// Replace this value with a 65..=128-bit two-plane value given as
+    /// 128-bit words, REUSING the existing wide allocation when this value
+    /// already holds exactly two words. A bytecode register that receives
+    /// the same-shaped wide concatenation every evaluation then never
+    /// reallocates. Flags reset as for a freshly built concatenation.
+    #[inline]
+    pub fn assign_wide128(&mut self, v: u128, x: u128, nbits: u32) {
+        debug_assert!(nbits > 64 && nbits <= 128);
+        let (v0, v1, x0, x1) = (v as u64, (v >> 64) as u64, x as u64, (x >> 64) as u64);
+        match &mut self.storage {
+            ValueStorage::Wide(p) if p.val.len() == 2 && p.xz.len() == 2 => {
+                p.val[0] = v0;
+                p.val[1] = v1;
+                p.xz[0] = x0;
+                p.xz[1] = x1;
+                p.nbits = nbits;
+            }
+            storage => {
+                *storage = ValueStorage::Wide(Box::new(WidePlanes {
+                    val: vec![v0, v1],
+                    xz: vec![x0, x1],
+                    nbits,
+                }));
+            }
+        }
+        self.width = nbits;
+        self.is_signed = false;
+        self.is_real = false;
+        self.is_fill = false;
+    }
+
     /// Access the bits field (compatibility layer for existing code).
     /// Returns a temporary Vec for wide values, or constructs from inline.
     pub fn get_bits(&self) -> BitsRef<'_> {
         BitsRef { value: self }
-    }
-
-    #[inline(always)]
-    fn inline_vals(&self) -> Option<(u64, u64)> {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => Some((*val_bits, *xz_bits)),
-            _ => None,
-        }
     }
 
     #[inline(always)]
@@ -943,10 +1358,178 @@ impl Value {
         }
     }
 
+    /// Two-state word extraction for any width ≤ 64·`v.len()` (the 128- and
+    /// 512-bit wide islands): fills `v` (little-endian words, unused high
+    /// words zeroed) and returns true iff the value is X/Z-free and
+    /// representable (not fill, not real).
+    pub fn words_if_clean(&self, v: &mut [u64]) -> bool {
+        if self.is_fill || self.is_real || self.width as usize > 64 * v.len() {
+            return false;
+        }
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                if *xz_bits != 0 {
+                    return false;
+                }
+                v[0] = *val_bits;
+                for w in &mut v[1..] {
+                    *w = 0;
+                }
+                true
+            }
+            ValueStorage::Wide(bits) => {
+                if bits.any_xz() {
+                    return false;
+                }
+                for (i, w) in v.iter_mut().enumerate() {
+                    *w = bits.val.get(i).copied().unwrap_or(0);
+                }
+                true
+            }
+        }
+    }
+
+    /// Two-state word writeback for any width ≤ 64·`v.len()`: sets the value
+    /// to exactly `v` (X/Z cleared) at the CURRENT width, preserving the
+    /// storage kind. Returns true when the stored value CHANGED. Bits of `v`
+    /// above the width must already be masked by the caller.
+    pub fn set_words(&mut self, v: &[u64]) -> bool {
+        match &mut self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                let w0 = v.first().copied().unwrap_or(0);
+                let changed = *val_bits != w0 || *xz_bits != 0;
+                *val_bits = w0;
+                *xz_bits = 0;
+                changed
+            }
+            ValueStorage::Wide(bits) => {
+                let nb = bits.nbits;
+                let n = WidePlanes::nwords(nb).min(bits.val.len());
+                let r = (nb % 64) as u64;
+                let mut changed = false;
+                for wi in 0..n {
+                    let mut want = v.get(wi).copied().unwrap_or(0);
+                    if wi + 1 == n && r != 0 {
+                        want &= (1u64 << r) - 1;
+                    }
+                    if bits.val[wi] != want {
+                        bits.val[wi] = want;
+                        changed = true;
+                    }
+                    if bits.xz[wi] != 0 {
+                        bits.xz[wi] = 0;
+                        changed = true;
+                    }
+                }
+                changed
+            }
+        }
+    }
+
+    /// IEEE 1800-2023 §20.5: `$rtoi(r)`, a signed 32-bit `integer` holding `r`
+    /// truncated toward zero. The truncated value is taken as a 64-bit
+    /// integer whose low 32 bits are the result; a value outside the 64-bit
+    /// signed range (or a NaN or infinity) has no such integer and yields 0,
+    /// as the reference simulator does (`$rtoi(1.0e19)` is 0). Saturating it
+    /// gave -1.
+    pub fn rtoi(f: f64) -> Value {
+        let t = f.trunc();
+        let i = if (-9.223_372_036_854_775_808e18..9.223_372_036_854_775_808e18).contains(&t) {
+            t as i64
+        } else {
+            0
+        };
+        let mut v = Value::from_u64(i as u64, 32);
+        v.is_signed = true;
+        v
+    }
+
+    /// IEEE 1800-2023 §6.12.2: a real converted to an integral type of
+    /// `width` bits. It rounds to the nearest integer, ties away from zero,
+    /// and that integer lands in the target like any integral value: its
+    /// two's-complement bits wrap modulo 2^width (a real 2^64 in a `longint`
+    /// is 0), and a target wider than 64 bits keeps every bit (`1.0e30` or
+    /// `-(2.0**100)` in a `bit [127:0]`). No real saturates: it is a 53-bit
+    /// integer times a power of two. A NaN or infinity converts to 0.
+    #[inline]
+    pub fn from_real_wrapped(f: f64, width: u32) -> Value {
+        let width = width.max(1);
+        if !f.is_finite() {
+            return Value::zero(width);
+        }
+        // `f64::round` is already ties-away-from-zero.
+        let r = f.round();
+        if width <= 64 && r.abs() < 9.223_372_036_854_775_808e18 {
+            return Value::from_u64(r as i64 as u64, width);
+        }
+        Self::from_real_wrapped_wide(r, width)
+    }
+
+    /// `from_real_wrapped` of a rounded `r` that does not fit an i64 or a
+    /// target wider than 64 bits: its two's-complement bits, word by word.
+    #[inline(never)]
+    fn from_real_wrapped_wide(r: f64, width: u32) -> Value {
+        let nwords = width.div_ceil(64) as usize;
+        let mut words = vec![0u64; nwords];
+        if r != 0.0 {
+            // |r| = mant * 2^exp exactly (|r| >= 1, so `exp >= -52`).
+            let bits = r.abs().to_bits();
+            let exp = ((bits >> 52) & 0x7ff) as i64 - 1075;
+            let mant = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+            if exp < 0 {
+                words[0] = mant >> (-exp);
+            } else {
+                let (wi, sh) = ((exp / 64) as usize, (exp % 64) as u32);
+                if wi < nwords {
+                    words[wi] = mant << sh;
+                }
+                if sh > 0 && wi + 1 < nwords {
+                    words[wi + 1] = mant >> (64 - sh);
+                }
+            }
+            if r < 0.0 {
+                let mut carry = true;
+                for w in words.iter_mut() {
+                    let (v, c) = (!*w).overflowing_add(carry as u64);
+                    *w = v;
+                    carry = c;
+                }
+            }
+        }
+        Value::from_words(&words, width)
+    }
+
+    /// Build an X/Z-free value from little-endian two-state words; bits of
+    /// `v` above `width` are dropped.
+    pub fn from_words(v: &[u64], width: u32) -> Value {
+        if width <= 64 {
+            return Value::from_u64(v.first().copied().unwrap_or(0), width);
+        }
+        let n = WidePlanes::nwords(width);
+        let mut val: Vec<u64> = (0..n).map(|i| v.get(i).copied().unwrap_or(0)).collect();
+        let r = width % 64;
+        if r != 0 {
+            val[n - 1] &= (1u64 << r) - 1;
+        }
+        Value {
+            storage: ValueStorage::Wide(Box::new(WidePlanes {
+                val,
+                xz: vec![0; n],
+                nbits: width,
+            })),
+            width,
+            is_signed: false,
+            is_real: false,
+            is_fill: false,
+        }
+    }
+
     pub fn has_xz(&self) -> bool {
         match &self.storage {
             ValueStorage::Inline { xz_bits, .. } => *xz_bits != 0,
-            ValueStorage::Wide(bits) => bits.iter().any(|b| matches!(b, LogicBit::X | LogicBit::Z)),
+            // A word scan of the xz plane; the per-bit iterator walk was
+            // 1.9 % of a c906 run (every wide two-state guard asks this).
+            ValueStorage::Wide(bits) => bits.xz.iter().any(|w| *w != 0),
         }
     }
 
@@ -968,7 +1551,8 @@ impl Value {
                 },
                 width: self.width,
                 is_signed: self.is_signed,
-                is_real: false, is_fill: false,
+                is_real: false,
+                is_fill: false,
             },
             ValueStorage::Wide(_bits) => {
                 let mut out = self.clone();
@@ -1042,15 +1626,63 @@ impl Value {
 
     /// Set one bit from compact 4-state code. Returns true when the bit changed.
     #[inline(always)]
+    /// Replace the `n` (≤ 64) bits starting at `pos` with the planes
+    /// `(v, x)`; bits past the value's width are dropped, everything else
+    /// (X included) is untouched. Returns whether any bit changed. Word-level
+    /// on wide storage — the per-bit `set_bit` walk this replaces was the
+    /// cost of every two-state range store into a wide bus.
+    pub fn splice_bits64(&mut self, pos: usize, v: u64, x: u64, n: usize) -> bool {
+        let width = self.width as usize;
+        if n == 0 || pos >= width {
+            return false;
+        }
+        let n = n.min(64).min(width - pos);
+        let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let (v, x) = (v & mask, x & mask);
+        match &mut self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                let m = mask << pos;
+                let nv = (*val_bits & !m) | (v << pos);
+                let nx = (*xz_bits & !m) | (x << pos);
+                if nv == *val_bits && nx == *xz_bits {
+                    return false;
+                }
+                *val_bits = nv;
+                *xz_bits = nx;
+                true
+            }
+            ValueStorage::Wide(bits) => {
+                let (cv, cx) = bits.extract64(pos, n);
+                if cv == v && cx == x {
+                    return false;
+                }
+                bits.splice64(pos, v, x, n);
+                true
+            }
+        }
+    }
+
     pub fn set_bit_code(&mut self, i: usize, code: u8) -> bool {
-        if i >= self.width as usize { return false; }
+        if i >= self.width as usize {
+            return false;
+        }
         match &mut self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = 1u64 << i;
                 let cur = (((*xz_bits >> i) & 1) << 1 | ((*val_bits >> i) & 1)) as u8;
-                if cur == code { return false; }
-                if code & 1 == 0 { *val_bits &= !mask; } else { *val_bits |= mask; }
-                if code & 2 == 0 { *xz_bits &= !mask; } else { *xz_bits |= mask; }
+                if cur == code {
+                    return false;
+                }
+                if code & 1 == 0 {
+                    *val_bits &= !mask;
+                } else {
+                    *val_bits |= mask;
+                }
+                if code & 2 == 0 {
+                    *xz_bits &= !mask;
+                } else {
+                    *xz_bits |= mask;
+                }
                 true
             }
             ValueStorage::Wide(bits) => {
@@ -1061,7 +1693,9 @@ impl Value {
                     _ => LogicBit::Z,
                 };
                 if i < bits.nbits as usize {
-                    if bits.get(i) == bit { return false; }
+                    if bits.get(i) == bit {
+                        return false;
+                    }
                     bits.set(i, bit);
                     true
                 } else {
@@ -1071,19 +1705,52 @@ impl Value {
         }
     }
 
+    /// Set the compact 4-state code of a one-bit value.
+    #[inline(always)]
+    pub fn set_scalar_code(&mut self, code: u8) -> bool {
+        debug_assert_eq!(self.width, 1);
+        match &mut self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                let new_val = (code & 1) as u64;
+                let new_xz = ((code >> 1) & 1) as u64;
+                if *val_bits == new_val && *xz_bits == new_xz {
+                    return false;
+                }
+                *val_bits = new_val;
+                *xz_bits = new_xz;
+                true
+            }
+            ValueStorage::Wide(_) => self.set_bit_code(0, code),
+        }
+    }
+
     /// Set bit at position i. Hot-path mirror of `get_bit`; same
     /// rationale for `#[inline(always)]`.
     #[inline(always)]
     pub fn set_bit(&mut self, i: usize, bit: LogicBit) {
-        if i >= self.width as usize { return; }
+        if i >= self.width as usize {
+            return;
+        }
         match &mut self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = 1u64 << i;
                 match bit {
-                    LogicBit::Zero => { *val_bits &= !mask; *xz_bits &= !mask; }
-                    LogicBit::One  => { *val_bits |= mask;  *xz_bits &= !mask; }
-                    LogicBit::X    => { *val_bits &= !mask; *xz_bits |= mask; }
-                    LogicBit::Z    => { *val_bits |= mask;  *xz_bits |= mask; }
+                    LogicBit::Zero => {
+                        *val_bits &= !mask;
+                        *xz_bits &= !mask;
+                    }
+                    LogicBit::One => {
+                        *val_bits |= mask;
+                        *xz_bits &= !mask;
+                    }
+                    LogicBit::X => {
+                        *val_bits &= !mask;
+                        *xz_bits |= mask;
+                    }
+                    LogicBit::Z => {
+                        *val_bits |= mask;
+                        *xz_bits |= mask;
+                    }
                 }
             }
             ValueStorage::Wide(bits) => {
@@ -1132,25 +1799,66 @@ impl Value {
                 *dst_x = next_x;
                 changed
             }
+            // Word-wise for every wide combination: the former per-bit
+            // get/set walk was 2.4 % of a c906 run on its own (every wide
+            // comb-block store copies its result through here).
             (ValueStorage::Wide(dst), ValueStorage::Wide(src)) => {
                 let mut changed = false;
-                for off in 0..count {
-                    let b = src.get(src_start + off);
-                    if dst.get(dst_start + off) != b {
-                        dst.set(dst_start + off, b);
+                let mut off = 0usize;
+                while off < count {
+                    let n = (count - off).min(64);
+                    let (sv, sx) = src.extract64(src_start + off, n);
+                    let (dv, dx) = dst.extract64(dst_start + off, n);
+                    if sv != dv || sx != dx {
+                        dst.splice64(dst_start + off, sv, sx, n);
                         changed = true;
                     }
+                    off += n;
                 }
                 changed
             }
-            _ => {
+            (ValueStorage::Wide(dst), ValueStorage::Inline { val_bits, xz_bits }) => {
                 let mut changed = false;
-                for offset in 0..count {
-                    changed |= self.set_bit_code(
-                        dst_start + offset,
-                        source.get_bit_code(src_start + offset),
-                    );
+                let mut off = 0usize;
+                while off < count {
+                    let n = (count - off).min(64);
+                    let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                    let pos = src_start + off;
+                    let (sv, sx) = if pos >= 64 {
+                        (0, 0)
+                    } else {
+                        ((*val_bits >> pos) & mask, (*xz_bits >> pos) & mask)
+                    };
+                    let (dv, dx) = dst.extract64(dst_start + off, n);
+                    if sv != dv || sx != dx {
+                        dst.splice64(dst_start + off, sv, sx, n);
+                        changed = true;
+                    }
+                    off += n;
                 }
+                changed
+            }
+            (
+                ValueStorage::Inline {
+                    val_bits: dst_v,
+                    xz_bits: dst_x,
+                },
+                ValueStorage::Wide(src),
+            ) => {
+                // The destination holds at most 64 live bits, so one
+                // extraction covers the whole copy.
+                let (sv, sx) = src.extract64(src_start, count);
+                let low_mask = if count >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << count) - 1
+                };
+                let mask = low_mask << dst_start;
+                let next_v = (*dst_v & !mask) | (sv << dst_start);
+                let next_x = (*dst_x & !mask) | (sx << dst_start);
+                let changed = next_v != *dst_v || next_x != *dst_x;
+                *dst_v = next_v;
+                *dst_x = next_x;
                 changed
             }
         }
@@ -1173,11 +1881,25 @@ impl Value {
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => Some(*val_bits & !*xz_bits),
             ValueStorage::Wide(bits) => {
-                let result = bits.val.first().copied().unwrap_or(0)
-                    & !bits.xz.first().copied().unwrap_or(0);
+                let result =
+                    bits.val.first().copied().unwrap_or(0) & !bits.xz.first().copied().unwrap_or(0);
                 Some(result)
             }
         }
+    }
+
+    /// §11.5.1 select index: `None` when any bit is x or z (such an index
+    /// selects nothing: reads give x, writes are discarded), otherwise the
+    /// value as a signed or unsigned integer per its own type. `to_u64` and
+    /// `to_i64` mask unknown bits to zero and never fail, so every select
+    /// that converted its index through them read or wrote bit 0 when the
+    /// index was unknown.
+    #[inline]
+    pub fn to_index(&self) -> Option<i64> {
+        if self.has_xz() {
+            return None;
+        }
+        self.to_i64()
     }
 
     /// Convert to i64 (sign-extended if is_signed).
@@ -1228,7 +1950,10 @@ impl Value {
                                 val_bits: val_bits & mask,
                                 xz_bits: xz_bits & mask,
                             },
-                            width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                            width: target,
+                            is_signed: self.is_signed,
+                            is_real: false,
+                            is_fill: false,
                         };
                     }
                     // Widen: sign-extend only for a signed source whose MSB is
@@ -1244,8 +1969,14 @@ impl Value {
                         v |= mask & !Self::mask(self.width);
                     }
                     return Value {
-                        storage: ValueStorage::Inline { val_bits: v, xz_bits },
-                        width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                        storage: ValueStorage::Inline {
+                            val_bits: v,
+                            xz_bits,
+                        },
+                        width: target,
+                        is_signed: self.is_signed,
+                        is_real: false,
+                        is_fill: false,
                     };
                 }
             }
@@ -1259,18 +1990,21 @@ impl Value {
             // §5.7.1: an unbased-unsized literal replicates into the target.
             return self.fill_at(target);
         }
-        if target == 0 { return Value::zero(0); }
+        if target == 0 {
+            return Value::zero(0);
+        }
         if self.is_real {
-            if target == 64 { return self.clone(); }
+            if target == 64 {
+                return self.clone();
+            }
             // convert the real value to an integer (rounding to nearest,
             // ties away from zero). Cast via i64 so a negative real keeps its
             // two's-complement low bits — a direct `as u64` saturates any
             // negative value to 0 (§10.7 real→integral, e.g. -7.0 -> 4'd9).
-            let f = self.to_f64();
-            if !f.is_finite() {
-                return Value::zero(target);
-            }
-            return Value::from_u64(f.round() as i64 as u64, target);
+            // §6.12.2: the rounded integer wraps to the target width, and a
+            // target wider than 64 bits keeps every bit (an i64 cast
+            // saturated `-(2.0**100)` in a `bit [127:0]`).
+            return Value::from_real_wrapped(self.to_f64(), target);
         }
         if target == self.width {
             return self.clone();
@@ -1281,29 +2015,58 @@ impl Value {
                 if target < self.width {
                     // Truncate
                     Value {
-                        storage: ValueStorage::Inline { val_bits: *val_bits & mask, xz_bits: *xz_bits & mask },
-                        width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                        storage: ValueStorage::Inline {
+                            val_bits: *val_bits & mask,
+                            xz_bits: *xz_bits & mask,
+                        },
+                        width: target,
+                        is_signed: self.is_signed,
+                        is_real: false,
+                        is_fill: false,
                     }
                 } else {
                     // Widen
                     if self.is_signed && self.width > 0 {
-                        let sign_bit = if self.width <= 64 { (*xz_bits >> (self.width - 1)) & 1 == 0 && (*val_bits >> (self.width - 1)) & 1 == 1 } else { false };
+                        let sign_bit = if self.width <= 64 {
+                            (*xz_bits >> (self.width - 1)) & 1 == 0
+                                && (*val_bits >> (self.width - 1)) & 1 == 1
+                        } else {
+                            false
+                        };
                         if sign_bit {
                             let ext_mask = mask & !Self::mask(self.width);
                             Value {
-                                storage: ValueStorage::Inline { val_bits: *val_bits | ext_mask, xz_bits: *xz_bits },
-                                width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                                storage: ValueStorage::Inline {
+                                    val_bits: *val_bits | ext_mask,
+                                    xz_bits: *xz_bits,
+                                },
+                                width: target,
+                                is_signed: self.is_signed,
+                                is_real: false,
+                                is_fill: false,
                             }
                         } else {
                             Value {
-                                storage: ValueStorage::Inline { val_bits: *val_bits, xz_bits: *xz_bits },
-                                width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                                storage: ValueStorage::Inline {
+                                    val_bits: *val_bits,
+                                    xz_bits: *xz_bits,
+                                },
+                                width: target,
+                                is_signed: self.is_signed,
+                                is_real: false,
+                                is_fill: false,
                             }
                         }
                     } else {
                         Value {
-                            storage: ValueStorage::Inline { val_bits: *val_bits, xz_bits: *xz_bits },
-                            width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                            storage: ValueStorage::Inline {
+                                val_bits: *val_bits,
+                                xz_bits: *xz_bits,
+                            },
+                            width: target,
+                            is_signed: self.is_signed,
+                            is_real: false,
+                            is_fill: false,
                         }
                     }
                 }
@@ -1312,29 +2075,37 @@ impl Value {
                 // Fall back to bit-by-bit
                 let mut result = if self.is_signed {
                     let sign = self.get_bit(self.width.saturating_sub(1) as usize);
-                    let fill = if sign == LogicBit::One { LogicBit::One } else { LogicBit::Zero };
-                    Value { storage: if target <= 64 {
-                        let fill_val = if fill == LogicBit::One { Self::mask(target) } else { 0 };
-                        ValueStorage::Inline { val_bits: fill_val, xz_bits: 0 }
+                    let fill = if sign == LogicBit::One {
+                        LogicBit::One
                     } else {
-                        wide_filled_bits(target, fill)
-                    }, width: target, is_signed: self.is_signed , is_real: false, is_fill: false }
+                        LogicBit::Zero
+                    };
+                    Value {
+                        storage: if target <= 64 {
+                            let fill_val = if fill == LogicBit::One {
+                                Self::mask(target)
+                            } else {
+                                0
+                            };
+                            ValueStorage::Inline {
+                                val_bits: fill_val,
+                                xz_bits: 0,
+                            }
+                        } else {
+                            wide_filled_bits(target, fill)
+                        },
+                        width: target,
+                        is_signed: self.is_signed,
+                        is_real: false,
+                        is_fill: false,
+                    }
                 } else {
                     Value::zero(target)
                 };
                 result.is_signed = self.is_signed;
                 let copy_bits = self.width.min(target) as usize;
-                // `set_bit` ignores any index past `result.width` (which the
-                // unsigned branch's `Value::zero` may have capped below
-                // `target`), so clamping the copy to the destination buffer is
-                // the same work with the per-bit dispatch removed.
-                // Per-bit copy: `set_bit`/`get_bit` are word-indexed plane
-                // ops now, so the former byte-layout block copies no longer
-                // apply. This is the SLOW path; the plane-native fast paths
-                // above handle the common widths.
-                for i in 0..copy_bits {
-                    result.set_bit(i, self.get_bit(i));
-                }
+                // Word-wise through `copy_bits_from` (see there).
+                result.copy_bits_from(0, self, 0, copy_bits);
                 result
             }
         }
@@ -1342,18 +2113,194 @@ impl Value {
 
     // === Arithmetic ===
 
+    /// Two-state little-endian words of the value at `w` bits (x/z read as
+    /// 0), sign-extended from the value's own width when `sext`. The
+    /// multi-word arithmetic below works on these for results wider than
+    /// 128 bits, where the `u128` paths silently dropped every higher bit.
+    fn arith_words(&self, w: u32, sext: bool) -> Vec<u64> {
+        let n = WidePlanes::nwords(w);
+        let mut out = vec![0u64; n];
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => out[0] = *val_bits & !*xz_bits,
+            ValueStorage::Wide(bits) => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = bits.val.get(i).copied().unwrap_or(0)
+                        & !bits.xz.get(i).copied().unwrap_or(0);
+                }
+            }
+        }
+        let sw = self.width.min(w) as usize;
+        let neg = sext && sw > 0 && (out[(sw - 1) / 64] >> ((sw - 1) % 64)) & 1 == 1;
+        for (i, o) in out.iter_mut().enumerate() {
+            let lo = i * 64;
+            if lo + 64 <= sw {
+                continue;
+            }
+            let keep = if lo >= sw { 0 } else { (1u64 << (sw - lo)) - 1 };
+            *o &= keep;
+            if neg {
+                *o |= !keep;
+            }
+        }
+        out
+    }
+
+    fn words_add(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut carry = 0u64;
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let (s1, c1) = x.overflowing_add(*y);
+                let (s2, c2) = s1.overflowing_add(carry);
+                carry = (c1 | c2) as u64;
+                s2
+            })
+            .collect()
+    }
+
+    fn words_sub(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut borrow = 0u64;
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let (d1, b1) = x.overflowing_sub(*y);
+                let (d2, b2) = d1.overflowing_sub(borrow);
+                borrow = (b1 | b2) as u64;
+                d2
+            })
+            .collect()
+    }
+
+    /// Product modulo 2^(64·len).
+    fn words_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let n = a.len();
+        let mut out = vec![0u64; n];
+        for (i, &ai) in a.iter().enumerate() {
+            if ai == 0 {
+                continue;
+            }
+            let mut carry = 0u128;
+            for j in 0..n - i {
+                let t = (ai as u128) * (b[j] as u128) + out[i + j] as u128 + carry;
+                out[i + j] = t as u64;
+                carry = t >> 64;
+            }
+        }
+        out
+    }
+
+    fn words_neg(a: &[u64]) -> Vec<u64> {
+        Self::words_sub(&vec![0u64; a.len()], a)
+    }
+
+    fn words_is_zero(a: &[u64]) -> bool {
+        a.iter().all(|w| *w == 0)
+    }
+
+    /// Unsigned quotient and remainder (shift-subtract, one bit per step).
+    fn words_divmod(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        let n = a.len();
+        let mut q = vec![0u64; n];
+        let mut r = vec![0u64; n];
+        let top = a
+            .iter()
+            .rposition(|w| *w != 0)
+            .map(|i| i * 64 + 64 - a[i].leading_zeros() as usize)
+            .unwrap_or(0);
+        for bit in (0..top).rev() {
+            let mut c = (a[bit / 64] >> (bit % 64)) & 1;
+            for w in r.iter_mut() {
+                let nc = *w >> 63;
+                *w = (*w << 1) | c;
+                c = nc;
+            }
+            if Self::words_cmp(&r, b) != std::cmp::Ordering::Less {
+                r = Self::words_sub(&r, b);
+                q[bit / 64] |= 1u64 << (bit % 64);
+            }
+        }
+        (q, r)
+    }
+
+    fn words_cmp(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+        for (x, y) in a.iter().rev().zip(b.iter().rev()) {
+            if x != y {
+                return x.cmp(y);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn words_msb(a: &[u64], w: u32) -> bool {
+        w > 0 && (a[(w as usize - 1) / 64] >> ((w - 1) % 64)) & 1 == 1
+    }
+
+    /// `a / b` (or `a % b` when `rem`) at `w > 128` bits. Signed when both
+    /// operands are: magnitudes divide, the quotient takes the XOR of the
+    /// signs and the remainder the dividend's (§11.4.2).
+    fn wide_divmod(&self, other: &Value, w: u32, rem: bool) -> Value {
+        let signed = self.is_signed && other.is_signed;
+        let a = self.arith_words(w, signed);
+        let b = other.arith_words(w, signed);
+        if Self::words_is_zero(&b) {
+            return Value::new(w);
+        }
+        let an = signed && Self::words_msb(&a, w);
+        let bn = signed && Self::words_msb(&b, w);
+        let am = if an { Self::words_neg(&a) } else { a };
+        let bm = if bn { Self::words_neg(&b) } else { b };
+        let (q, r) = Self::words_divmod(&am, &bm);
+        let res = if rem {
+            if an { Self::words_neg(&r) } else { r }
+        } else if an != bn {
+            Self::words_neg(&q)
+        } else {
+            q
+        };
+        let mut v = Value::from_words(&res, w);
+        v.is_signed = signed;
+        v
+    }
+
+    /// Relational compare of x/z-free operands at their common width (the
+    /// wider side's); signed only when both are.
+    fn wide_cmp(&self, other: &Value) -> std::cmp::Ordering {
+        let w = self.width.max(other.width);
+        let signed = self.is_signed && other.is_signed;
+        let a = self.arith_words(w, signed);
+        let b = other.arith_words(w, signed);
+        if signed {
+            let (an, bn) = (Self::words_msb(&a, w), Self::words_msb(&b, w));
+            if an != bn {
+                return if an {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+        }
+        Self::words_cmp(&a, &b)
+    }
+
     #[inline]
     pub fn negate(&self) -> Value {
         if self.is_real {
             return Value::from_f64(-self.to_f64());
         }
         if self.has_xz() {
-            return Value::new(self.width);
+            let mut r = Value::new(self.width);
+            r.is_signed = self.is_signed;
+            return r;
         }
         let w = self.width;
+        if w > 64 {
+            let mut r = Value::from_words(&Self::words_neg(&self.arith_words(w, false)), w);
+            r.is_signed = self.is_signed;
+            return r;
+        }
         let v = self.to_u64().unwrap_or(0);
         let mut r = Value::from_u64(v.wrapping_neg(), w);
-        r.is_signed = true;
+        r.is_signed = self.is_signed;
         r
     }
 
@@ -1371,15 +2318,18 @@ impl Value {
     /// whenever `self.width == 0`, so the `width - 1` cannot underflow.
     #[inline]
     pub fn resize_for_assign(&self, target: u32) -> Value {
+        // Same width, ordinary value: the result is a copy of `self` (no
+        // extension, no truncation, no fill), so skip the sign/x/z probe
+        // and the resize branches — the most common non-blocking write
+        // shape on a CPU core.
+        if target == self.width && !self.is_fill && !self.is_real && target != 0 {
+            return self.clone();
+        }
         if !self.is_fill
-            && (!self.is_signed
-                || target <= self.width
-                || self.width == 0
-                || self.is_real
-                || {
-                    let msb = self.get_bit(self.width as usize - 1);
-                    msb != LogicBit::X && msb != LogicBit::Z
-                })
+            && (!self.is_signed || target <= self.width || self.width == 0 || self.is_real || {
+                let msb = self.get_bit(self.width as usize - 1);
+                msb != LogicBit::X && msb != LogicBit::Z
+            })
         {
             return self.resize(target);
         }
@@ -1405,8 +2355,14 @@ impl Value {
                     (*val_bits, *xz_bits | ext_mask)
                 };
                 Value {
-                    storage: ValueStorage::Inline { val_bits: new_val, xz_bits: new_xz },
-                    width: target, is_signed: self.is_signed, is_real: false, is_fill: false,
+                    storage: ValueStorage::Inline {
+                        val_bits: new_val,
+                        xz_bits: new_xz,
+                    },
+                    width: target,
+                    is_signed: self.is_signed,
+                    is_real: false,
+                    is_fill: false,
                 }
             }
             _ => {
@@ -1419,7 +2375,6 @@ impl Value {
         }
     }
 
-    #[inline]
     /// IEEE 1800-2017 §11.8.2 step 2: in a SIGNED expression every operand is
     /// converted to the expression's width by **sign** extension before the
     /// operation. `to_u64` zero-extends, which turns a narrow signed `-3` into
@@ -1444,6 +2399,8 @@ impl Value {
     fn operand_bits_u128(&self, signed_expr: bool, w: u32) -> u128 {
         if signed_expr && self.width < w && self.width < 64 {
             self.to_i64().unwrap_or(0) as i128 as u128
+        } else if signed_expr && self.width < w {
+            Self::i128_at_width(self.to_u128(), self.width) as u128
         } else {
             self.to_u128()
         }
@@ -1469,10 +2426,14 @@ impl Value {
             let a = self.operand_bits_u64(result_signed, w);
             let b = other.operand_bits_u64(result_signed, w);
             Value::from_u64(a.wrapping_add(b), w)
-        } else {
+        } else if w <= 128 {
             let a = self.operand_bits_u128(result_signed, w);
             let b = other.operand_bits_u128(result_signed, w);
             Value::from_u128(a.wrapping_add(b), w)
+        } else {
+            let a = self.arith_words(w, result_signed);
+            let b = other.arith_words(w, result_signed);
+            Value::from_words(&Self::words_add(&a, &b), w)
         };
         v.is_signed = result_signed;
         v
@@ -1495,10 +2456,14 @@ impl Value {
             let a = self.operand_bits_u64(result_signed, w);
             let b = other.operand_bits_u64(result_signed, w);
             Value::from_u64(a.wrapping_sub(b), w)
-        } else {
+        } else if w <= 128 {
             let a = self.operand_bits_u128(result_signed, w);
             let b = other.operand_bits_u128(result_signed, w);
             Value::from_u128(a.wrapping_sub(b), w)
+        } else {
+            let a = self.arith_words(w, result_signed);
+            let b = other.arith_words(w, result_signed);
+            Value::from_words(&Self::words_sub(&a, &b), w)
         };
         v.is_signed = result_signed;
         v
@@ -1512,17 +2477,23 @@ impl Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64() * other.to_f64());
         }
-        if self.has_xz() || other.has_xz() { return Value::new(self.width.max(other.width)); }
+        if self.has_xz() || other.has_xz() {
+            return Value::new(self.width.max(other.width));
+        }
         let w = self.width.max(other.width);
         let result_signed = self.is_signed && other.is_signed;
         let mut v = if w <= 64 {
             let a = self.operand_bits_u64(result_signed, w);
             let b = other.operand_bits_u64(result_signed, w);
             Value::from_u64(a.wrapping_mul(b), w)
-        } else {
+        } else if w <= 128 {
             let a = self.operand_bits_u128(result_signed, w);
             let b = other.operand_bits_u128(result_signed, w);
             Value::from_u128(a.wrapping_mul(b), w)
+        } else {
+            let a = self.arith_words(w, result_signed);
+            let b = other.arith_words(w, result_signed);
+            Value::from_words(&Self::words_mul(&a, &b), w)
         };
         v.is_signed = result_signed;
         v
@@ -1535,28 +2506,38 @@ impl Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64() / other.to_f64());
         }
-        if self.has_xz() || other.has_xz() { return Value::new(self.width.max(other.width)); }
+        if self.has_xz() || other.has_xz() {
+            return Value::new(self.width.max(other.width));
+        }
         let w = self.width.max(other.width);
         if w <= 64 {
             let a = self.to_u64().unwrap_or(0);
             let b = other.to_u64().unwrap_or(0);
-            if b == 0 { return Value::new(w); }
+            if b == 0 {
+                return Value::new(w);
+            }
             // IEEE 1800 §11.6.1: signed only when BOTH operands are signed;
             // the result then carries that signedness.
             if self.is_signed && other.is_signed {
                 let sa = self.to_i64().unwrap_or(0);
                 let sb = other.to_i64().unwrap_or(0);
-                if sb == 0 { return Value::new(w); }
+                if sb == 0 {
+                    return Value::new(w);
+                }
                 let mut r = Value::from_u64(sa.wrapping_div(sb) as u64, w);
                 r.is_signed = true;
                 r
             } else {
                 Value::from_u64(a / b, w)
             }
+        } else if w > 128 {
+            self.wide_divmod(other, w, false)
         } else {
             let a = self.to_u128();
             let b = other.to_u128();
-            if b == 0 { return Value::new(w); }
+            if b == 0 {
+                return Value::new(w);
+            }
             // §11.6.1: signed only when BOTH operands are signed — the WIDE
             // path ignored signedness entirely, so a 128-bit `-5 / 3` divided
             // the raw two's-complement pattern and returned a huge positive
@@ -1564,7 +2545,9 @@ impl Value {
             if self.is_signed && other.is_signed {
                 let sa = Self::i128_at_width(a, self.width);
                 let sb = Self::i128_at_width(b, other.width);
-                if sb == 0 { return Value::new(w); }
+                if sb == 0 {
+                    return Value::new(w);
+                }
                 let q = sa.wrapping_div(sb);
                 let mut r = Value::from_u128(q as u128, w);
                 r.is_signed = true;
@@ -1595,16 +2578,22 @@ impl Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64() % other.to_f64());
         }
-        if self.has_xz() || other.has_xz() { return Value::new(self.width.max(other.width)); }
+        if self.has_xz() || other.has_xz() {
+            return Value::new(self.width.max(other.width));
+        }
         let w = self.width.max(other.width);
         if w <= 64 {
             let b = other.to_u64().unwrap_or(0);
-            if b == 0 { return Value::new(w); }
+            if b == 0 {
+                return Value::new(w);
+            }
             // IEEE 1800 §11.6.1: signed only when BOTH operands are signed.
             if self.is_signed && other.is_signed {
                 let sa = self.to_i64().unwrap_or(0);
                 let sb = other.to_i64().unwrap_or(0);
-                if sb == 0 { return Value::new(w); }
+                if sb == 0 {
+                    return Value::new(w);
+                }
                 let mut r = Value::from_u64(sa.wrapping_rem(sb) as u64, w);
                 r.is_signed = true;
                 r
@@ -1612,16 +2601,22 @@ impl Value {
                 let a = self.to_u64().unwrap_or(0);
                 Value::from_u64(a % b, w)
             }
+        } else if w > 128 {
+            self.wide_divmod(other, w, true)
         } else {
             let a = self.to_u128();
             let b = other.to_u128();
-            if b == 0 { return Value::new(w); }
+            if b == 0 {
+                return Value::new(w);
+            }
             // §11.6.1: signed remainder in the wide path too (sign follows
             // the FIRST operand, as in the 64-bit arm).
             if self.is_signed && other.is_signed {
                 let sa = Self::i128_at_width(a, self.width);
                 let sb = Self::i128_at_width(b, other.width);
-                if sb == 0 { return Value::new(w); }
+                if sb == 0 {
+                    return Value::new(w);
+                }
                 let q = sa.wrapping_rem(sb);
                 let mut r = Value::from_u128(q as u128, w);
                 r.is_signed = true;
@@ -1635,7 +2630,9 @@ impl Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64().powf(other.to_f64()));
         }
-        if self.has_xz() || other.has_xz() { return Value::new(self.width); }
+        if self.has_xz() || other.has_xz() {
+            return Value::new(self.width);
+        }
         // §11.8.1: the result of `**` is signed iff BOTH operands are signed.
         // (Without this the two's-complement bits are right but the result reads
         // as unsigned — `(-2)**3` prints 4294967288 instead of -8.)
@@ -1648,7 +2645,13 @@ impl Value {
             match self.to_i64().unwrap_or(0) {
                 1 => 1,
                 // base -1: 1 for even exp, all-ones (-1 in the result width) for odd
-                -1 => if other.to_i64().unwrap_or(0) % 2 == 0 { 1 } else { u64::MAX },
+                -1 => {
+                    if other.to_i64().unwrap_or(0) % 2 == 0 {
+                        1
+                    } else {
+                        u64::MAX
+                    }
+                }
                 _ => 0,
             }
         } else {
@@ -1657,8 +2660,27 @@ impl Value {
             // grows with the width (an even base saturates to 0 well before
             // it; an odd base cycles, and real designs don't raise to
             // astronomic exponents).
-            let base = self.to_u128();
             let exp = other.to_u64().unwrap_or(0);
+            if self.width > 128 {
+                // Square-and-multiply modulo 2^width.
+                let mut base = self.arith_words(self.width, false);
+                let mut acc = vec![0u64; base.len()];
+                acc[0] = 1;
+                let mut e = exp;
+                while e != 0 {
+                    if e & 1 == 1 {
+                        acc = Self::words_mul(&acc, &base);
+                    }
+                    e >>= 1;
+                    if e != 0 {
+                        base = Self::words_mul(&base, &base);
+                    }
+                }
+                let mut v = Value::from_words(&acc, self.width);
+                v.is_signed = result_signed;
+                return v;
+            }
+            let base = self.to_u128();
             let mut r: u128 = 1;
             for _ in 0..exp.min(4096) {
                 r = r.wrapping_mul(base);
@@ -1680,20 +2702,45 @@ impl Value {
     #[inline]
     pub fn bitwise_and(&self, other: &Value) -> Value {
         if !self.is_fill && !other.is_fill {
-            if let (ValueStorage::Inline { val_bits: av, xz_bits: ax },
-                    ValueStorage::Inline { val_bits: bv, xz_bits: bx })
-                = (&self.storage, &other.storage)
+            if let (
+                ValueStorage::Inline {
+                    val_bits: av,
+                    xz_bits: ax,
+                },
+                ValueStorage::Inline {
+                    val_bits: bv,
+                    xz_bits: bx,
+                },
+            ) = (&self.storage, &other.storage)
             {
                 let w = self.width.max(other.width);
                 if *ax == 0 && *bx == 0 {
                     // Fast path: no X/Z
-                    return Value { storage: ValueStorage::Inline { val_bits: av & bv, xz_bits: 0 }, width: w, is_signed: false, is_real: false, is_fill: false };
+                    return Value {
+                        storage: ValueStorage::Inline {
+                            val_bits: av & bv,
+                            xz_bits: 0,
+                        },
+                        width: w,
+                        is_signed: false,
+                        is_real: false,
+                        is_fill: false,
+                    };
                 }
                 // X propagation for AND: 0 & X = 0, 1 & X = X
                 let any_xz = ax | bx;
                 let result_val = av & bv & !any_xz;
                 let result_xz = any_xz & !((!av & !ax) | (!bv & !bx)); // known 0 kills X
-                return Value { storage: ValueStorage::Inline { val_bits: result_val, xz_bits: result_xz & Self::mask(w) }, width: w, is_signed: false, is_real: false, is_fill: false };
+                return Value {
+                    storage: ValueStorage::Inline {
+                        val_bits: result_val,
+                        xz_bits: result_xz & Self::mask(w),
+                    },
+                    width: w,
+                    is_signed: false,
+                    is_real: false,
+                    is_fill: false,
+                };
             }
         }
         self.bitwise_and_slow(other)
@@ -1717,11 +2764,17 @@ impl Value {
         if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
             // A KNOWN 0 on either side forces 0; two known 1s give 1; anything
             // else is x. "known 0" is `!val & !xz`, "known 1" is `val & !xz`.
-            let bits = Self::wide_bitwise_lanes(a, b, w, |av, ax, bv, bx| {
-                let zero_out = ((!av & !ax) | (!bv & !bx));
-                let one_out = av & !ax & bv & !bx;
-                (one_out, !zero_out & !one_out)
-            }, op_bit);
+            let bits = Self::wide_bitwise_lanes(
+                a,
+                b,
+                w,
+                |av, ax, bv, bx| {
+                    let zero_out = (!av & !ax) | (!bv & !bx);
+                    let one_out = av & !ax & bv & !bx;
+                    (one_out, !zero_out & !one_out)
+                },
+                op_bit,
+            );
             return Self::wide_bitwise_value(bits, w);
         }
         self.bitwise_op_slow(other, op_bit)
@@ -1730,18 +2783,43 @@ impl Value {
     #[inline]
     pub fn bitwise_or(&self, other: &Value) -> Value {
         if !self.is_fill && !other.is_fill {
-            if let (ValueStorage::Inline { val_bits: av, xz_bits: ax },
-                    ValueStorage::Inline { val_bits: bv, xz_bits: bx })
-                = (&self.storage, &other.storage)
+            if let (
+                ValueStorage::Inline {
+                    val_bits: av,
+                    xz_bits: ax,
+                },
+                ValueStorage::Inline {
+                    val_bits: bv,
+                    xz_bits: bx,
+                },
+            ) = (&self.storage, &other.storage)
             {
                 let w = self.width.max(other.width);
                 if *ax == 0 && *bx == 0 {
-                    return Value { storage: ValueStorage::Inline { val_bits: av | bv, xz_bits: 0 }, width: w, is_signed: false, is_real: false, is_fill: false };
+                    return Value {
+                        storage: ValueStorage::Inline {
+                            val_bits: av | bv,
+                            xz_bits: 0,
+                        },
+                        width: w,
+                        is_signed: false,
+                        is_real: false,
+                        is_fill: false,
+                    };
                 }
                 let any_xz = ax | bx;
                 let result_val = (av | bv) & !any_xz;
                 let result_xz = any_xz & !((av & !ax) | (bv & !bx)); // known 1 kills X
-                return Value { storage: ValueStorage::Inline { val_bits: result_val | ((av & !ax) | (bv & !bx)), xz_bits: result_xz & Self::mask(w) }, width: w, is_signed: false, is_real: false, is_fill: false };
+                return Value {
+                    storage: ValueStorage::Inline {
+                        val_bits: result_val | ((av & !ax) | (bv & !bx)),
+                        xz_bits: result_xz & Self::mask(w),
+                    },
+                    width: w,
+                    is_signed: false,
+                    is_real: false,
+                    is_fill: false,
+                };
             }
         }
         self.bitwise_or_slow(other)
@@ -1762,11 +2840,17 @@ impl Value {
         if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
             // A KNOWN 1 on either side forces 1; two known 0s give 0; anything
             // else is x.
-            let bits = Self::wide_bitwise_lanes(a, b, w, |av, ax, bv, bx| {
-                let one_out = ((av & !ax) | (bv & !bx));
-                let zero_out = !av & !ax & !bv & !bx;
-                (one_out, !one_out & !zero_out)
-            }, op_bit);
+            let bits = Self::wide_bitwise_lanes(
+                a,
+                b,
+                w,
+                |av, ax, bv, bx| {
+                    let one_out = (av & !ax) | (bv & !bx);
+                    let zero_out = !av & !ax & !bv & !bx;
+                    (one_out, !one_out & !zero_out)
+                },
+                op_bit,
+            );
             return Self::wide_bitwise_value(bits, w);
         }
         self.bitwise_op_slow(other, op_bit)
@@ -1775,14 +2859,30 @@ impl Value {
     #[inline]
     pub fn bitwise_xor(&self, other: &Value) -> Value {
         if !self.is_fill && !other.is_fill {
-            if let (ValueStorage::Inline { val_bits: av, xz_bits: ax },
-                    ValueStorage::Inline { val_bits: bv, xz_bits: bx })
-                = (&self.storage, &other.storage)
+            if let (
+                ValueStorage::Inline {
+                    val_bits: av,
+                    xz_bits: ax,
+                },
+                ValueStorage::Inline {
+                    val_bits: bv,
+                    xz_bits: bx,
+                },
+            ) = (&self.storage, &other.storage)
             {
                 let w = self.width.max(other.width);
                 let any_xz = ax | bx;
                 let result_val = (av ^ bv) & !any_xz;
-                return Value { storage: ValueStorage::Inline { val_bits: result_val, xz_bits: any_xz & Self::mask(w) }, width: w, is_signed: false, is_real: false, is_fill: false };
+                return Value {
+                    storage: ValueStorage::Inline {
+                        val_bits: result_val,
+                        xz_bits: any_xz & Self::mask(w),
+                    },
+                    width: w,
+                    is_signed: false,
+                    is_real: false,
+                    is_fill: false,
+                };
             }
         }
         self.bitwise_xor_slow(other)
@@ -1802,10 +2902,16 @@ impl Value {
         };
         if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
             // Known on BOTH sides gives their xor; any unknown gives x.
-            let bits = Self::wide_bitwise_lanes(a, b, w, |av, ax, bv, bx| {
-                let unknown = (ax | bx);
-                ((av ^ bv) & !unknown, unknown)
-            }, op_bit);
+            let bits = Self::wide_bitwise_lanes(
+                a,
+                b,
+                w,
+                |av, ax, bv, bx| {
+                    let unknown = ax | bx;
+                    ((av ^ bv) & !unknown, unknown)
+                },
+                op_bit,
+            );
             return Self::wide_bitwise_value(bits, w);
         }
         self.bitwise_op_slow(other, op_bit)
@@ -1823,17 +2929,32 @@ impl Value {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
                 Value {
-                    storage: ValueStorage::Inline { val_bits: (!val_bits & !xz_bits) & mask, xz_bits: *xz_bits },
-                    width: self.width, is_signed: self.is_signed, is_real: false, is_fill: false,
+                    storage: ValueStorage::Inline {
+                        val_bits: (!val_bits & !xz_bits) & mask,
+                        xz_bits: *xz_bits,
+                    },
+                    width: self.width,
+                    is_signed: self.is_signed,
+                    is_real: false,
+                    is_fill: false,
                 }
             }
             ValueStorage::Wide(bits) => {
-                let new_bits: Vec<LogicBit> = bits.iter().map(|b| match b {
-                    LogicBit::Zero => LogicBit::One,
-                    LogicBit::One => LogicBit::Zero,
-                    _ => LogicBit::X,
-                }).collect();
-                Value { storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&new_bits))), width: self.width, is_signed: self.is_signed , is_real: false, is_fill: false }
+                let new_bits: Vec<LogicBit> = bits
+                    .iter()
+                    .map(|b| match b {
+                        LogicBit::Zero => LogicBit::One,
+                        LogicBit::One => LogicBit::Zero,
+                        _ => LogicBit::X,
+                    })
+                    .collect();
+                Value {
+                    storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&new_bits))),
+                    width: self.width,
+                    is_signed: self.is_signed,
+                    is_real: false,
+                    is_fill: false,
+                }
             }
         }
     }
@@ -1845,9 +2966,10 @@ impl Value {
     /// verbatim: no index reads Zero past a short operand, neither operand is
     /// narrower than the result, and `Value::zero(w)` would not have clamped.
     #[inline]
-    fn wide_bitwise_pair<'v>(&'v self, other: &'v Value)
-        -> Option<(&'v WidePlanes, &'v WidePlanes, usize)>
-    {
+    fn wide_bitwise_pair<'v>(
+        &'v self,
+        other: &'v Value,
+    ) -> Option<(&'v WidePlanes, &'v WidePlanes, usize)> {
         if self.width != other.width || self.width <= 64 || self.width > Self::MAX_WIDTH {
             return None;
         }
@@ -1921,10 +3043,37 @@ impl Value {
     /// and combined bitwise.
     #[inline]
     pub fn merge_unknown(&self, other: &Value) -> Value {
+        // §11.4.11, Table 7-1: unequal real arms yield the default real
+        // value. Equality is numeric after conversion to the result type.
+        if self.is_real || other.is_real {
+            let a = self.to_f64();
+            return Self::from_f64(if a == other.to_f64() { a } else { 0.0 });
+        }
+        if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
+            let bits = Self::wide_bitwise_lanes(
+                a,
+                b,
+                w,
+                |av, ax, bv, bx| {
+                    let agree = !ax & !bx & !(av ^ bv);
+                    (av & agree, !agree)
+                },
+                |_, _| unreachable!(),
+            );
+            return Self::wide_bitwise_value(bits, w);
+        }
         let w = self.width.max(other.width);
         match (&self.storage, &other.storage) {
-            (ValueStorage::Inline { val_bits: av, xz_bits: ax },
-             ValueStorage::Inline { val_bits: bv, xz_bits: bx }) if w <= 64 => {
+            (
+                ValueStorage::Inline {
+                    val_bits: av,
+                    xz_bits: ax,
+                },
+                ValueStorage::Inline {
+                    val_bits: bv,
+                    xz_bits: bx,
+                },
+            ) if w <= 64 => {
                 let mask = Self::mask(w);
                 let ax = *ax & mask;
                 let bx = *bx & mask;
@@ -1937,14 +3086,25 @@ impl Value {
                 let val_bits = av & agree;
                 Value {
                     storage: ValueStorage::Inline { val_bits, xz_bits },
-                    width: w, is_signed: self.is_signed && other.is_signed, is_real: false, is_fill: false,
+                    width: w,
+                    is_signed: self.is_signed && other.is_signed,
+                    is_real: false,
+                    is_fill: false,
                 }
             }
             _ => {
                 let mut result = Value::new(w);
                 for i in 0..w as usize {
-                    let a = if i < self.width as usize { self.get_bit(i) } else { LogicBit::Zero };
-                    let b = if i < other.width as usize { other.get_bit(i) } else { LogicBit::Zero };
+                    let a = if i < self.width as usize {
+                        self.get_bit(i)
+                    } else {
+                        LogicBit::Zero
+                    };
+                    let b = if i < other.width as usize {
+                        other.get_bit(i)
+                    } else {
+                        LogicBit::Zero
+                    };
                     let bit = match (a, b) {
                         (LogicBit::Zero, LogicBit::Zero) => LogicBit::Zero,
                         (LogicBit::One, LogicBit::One) => LogicBit::One,
@@ -1962,27 +3122,37 @@ impl Value {
     #[inline]
     pub fn shift_left(&self, amount: &Value) -> Value {
         let amt = amount.to_u64().unwrap_or(0) as u32;
-        if amount.has_xz() { return Value::new(self.width); }
+        if amount.has_xz() {
+            return Value::new(self.width);
+        }
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
-                if amt >= self.width { return Value::zero(self.width); }
+                if amt >= self.width {
+                    return Value::zero(self.width);
+                }
                 Value {
                     storage: ValueStorage::Inline {
                         val_bits: (val_bits << amt) & mask,
                         xz_bits: (xz_bits << amt) & mask,
                     },
-                    width: self.width, is_signed: self.is_signed, is_real: false, is_fill: false,
+                    width: self.width,
+                    is_signed: self.is_signed,
+                    is_real: false,
+                    is_fill: false,
                 }
             }
             _ => {
                 let mut result = Value::zero(self.width);
-                for i in 0..self.width as usize {
-                    let src = (i as u32).checked_sub(amt);
-                    if let Some(s) = src {
-                        result.set_bit(i, self.get_bit(s as usize));
-                    }
-                }
+                // IEEE 1800 §11.4.10: move both planes and zero-fill vacated bits.
+                result.copy_bits_from(
+                    amt as usize,
+                    self,
+                    0,
+                    self.width.saturating_sub(amt) as usize,
+                );
+                // The result has the left operand's type, as the inline arm.
+                result.is_signed = self.is_signed;
                 result
             }
         }
@@ -1991,26 +3161,34 @@ impl Value {
     #[inline]
     pub fn shift_right(&self, amount: &Value) -> Value {
         let amt = amount.to_u64().unwrap_or(0) as u32;
-        if amount.has_xz() { return Value::new(self.width); }
+        if amount.has_xz() {
+            return Value::new(self.width);
+        }
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
-                if amt >= self.width { return Value::zero(self.width); }
+                if amt >= self.width {
+                    return Value::zero(self.width);
+                }
                 Value {
                     storage: ValueStorage::Inline {
                         val_bits: val_bits >> amt,
                         xz_bits: xz_bits >> amt,
                     },
-                    width: self.width, is_signed: self.is_signed, is_real: false, is_fill: false,
+                    width: self.width,
+                    is_signed: self.is_signed,
+                    is_real: false,
+                    is_fill: false,
                 }
             }
             _ => {
                 let mut result = Value::zero(self.width);
-                for i in 0..self.width as usize {
-                    let src = i + amt as usize;
-                    if src < self.width as usize {
-                        result.set_bit(i, self.get_bit(src));
-                    }
-                }
+                result.copy_bits_from(
+                    0,
+                    self,
+                    amt as usize,
+                    self.width.saturating_sub(amt) as usize,
+                );
+                result.is_signed = self.is_signed;
                 result
             }
         }
@@ -2025,15 +3203,42 @@ impl Value {
             return self.shift_right(amount);
         }
         let amt = amount.to_u64().unwrap_or(0) as u32;
-        if amount.has_xz() { return Value::new(self.width); }
+        if amount.has_xz() {
+            let mut result = Value::new(self.width);
+            result.is_signed = true;
+            return result;
+        }
         let sign = self.get_bit(self.width.saturating_sub(1) as usize);
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 if amt >= self.width {
                     return if sign == LogicBit::One {
                         let mask = Self::mask(self.width);
-                        Value { storage: ValueStorage::Inline { val_bits: mask, xz_bits: 0 }, width: self.width, is_signed: true , is_real: false, is_fill: false }
-                    } else { Value::zero(self.width) };
+                        Value {
+                            storage: ValueStorage::Inline {
+                                val_bits: mask,
+                                xz_bits: 0,
+                            },
+                            width: self.width,
+                            is_signed: true,
+                            is_real: false,
+                            is_fill: false,
+                        }
+                    } else {
+                        // §11.4.10: an overshift replicates X/Z too and
+                        // retains the signed left operand's type.
+                        let mask = Self::mask(self.width);
+                        Value {
+                            storage: ValueStorage::Inline {
+                                val_bits: if sign == LogicBit::Z { mask } else { 0 },
+                                xz_bits: if sign.is_known() { 0 } else { mask },
+                            },
+                            width: self.width,
+                            is_signed: true,
+                            is_real: false,
+                            is_fill: false,
+                        }
+                    };
                 }
                 let shifted_val = val_bits >> amt;
                 let shifted_xz = xz_bits >> amt;
@@ -2041,13 +3246,39 @@ impl Value {
                     let mask = Self::mask(self.width);
                     let ext = mask & !Self::mask(self.width - amt);
                     Value {
-                        storage: ValueStorage::Inline { val_bits: shifted_val | ext, xz_bits: shifted_xz },
-                        width: self.width, is_signed: true, is_real: false, is_fill: false,
+                        storage: ValueStorage::Inline {
+                            val_bits: shifted_val | ext,
+                            xz_bits: shifted_xz,
+                        },
+                        width: self.width,
+                        is_signed: true,
+                        is_real: false,
+                        is_fill: false,
+                    }
+                } else if !sign.is_known() && self.width > 0 {
+                    // §11.4.10: arithmetic filling copies the four-state
+                    // sign bit, rather than treating X/Z as known zero.
+                    let ext = Self::mask(self.width) & !Self::mask(self.width - amt);
+                    Value {
+                        storage: ValueStorage::Inline {
+                            val_bits: shifted_val | if sign == LogicBit::Z { ext } else { 0 },
+                            xz_bits: shifted_xz | ext,
+                        },
+                        width: self.width,
+                        is_signed: true,
+                        is_real: false,
+                        is_fill: false,
                     }
                 } else {
                     Value {
-                        storage: ValueStorage::Inline { val_bits: shifted_val, xz_bits: shifted_xz },
-                        width: self.width, is_signed: self.is_signed, is_real: false, is_fill: false,
+                        storage: ValueStorage::Inline {
+                            val_bits: shifted_val,
+                            xz_bits: shifted_xz,
+                        },
+                        width: self.width,
+                        is_signed: self.is_signed,
+                        is_real: false,
+                        is_fill: false,
                     }
                 }
             }
@@ -2055,7 +3286,11 @@ impl Value {
                 let mut result = Value::zero(self.width);
                 for i in 0..self.width as usize {
                     let src = i + amt as usize;
-                    let bit = if src < self.width as usize { self.get_bit(src) } else { sign };
+                    let bit = if src < self.width as usize {
+                        self.get_bit(src)
+                    } else {
+                        sign
+                    };
                     result.set_bit(i, bit);
                 }
                 result.is_signed = true;
@@ -2093,11 +3328,31 @@ impl Value {
             let both_signed_x = self.is_signed && other.is_signed;
             let sign_a = both_signed_x && (self.width as usize) < w;
             let sign_b = both_signed_x && (other.width as usize) < w;
-            let top_a = if self.width > 0 { self.get_bit((self.width - 1) as usize) } else { LogicBit::Zero };
-            let top_b = if other.width > 0 { other.get_bit((other.width - 1) as usize) } else { LogicBit::Zero };
+            let top_a = if self.width > 0 {
+                self.get_bit((self.width - 1) as usize)
+            } else {
+                LogicBit::Zero
+            };
+            let top_b = if other.width > 0 {
+                other.get_bit((other.width - 1) as usize)
+            } else {
+                LogicBit::Zero
+            };
             for i in 0..w {
-                let a = if i < self.width as usize { self.get_bit(i) } else if sign_a { top_a } else { LogicBit::Zero };
-                let b = if i < other.width as usize { other.get_bit(i) } else if sign_b { top_b } else { LogicBit::Zero };
+                let a = if i < self.width as usize {
+                    self.get_bit(i)
+                } else if sign_a {
+                    top_a
+                } else {
+                    LogicBit::Zero
+                };
+                let b = if i < other.width as usize {
+                    other.get_bit(i)
+                } else if sign_b {
+                    top_b
+                } else {
+                    LogicBit::Zero
+                };
                 let a_known = matches!(a, LogicBit::Zero | LogicBit::One);
                 let b_known = matches!(b, LogicBit::Zero | LogicBit::One);
                 if a_known && b_known && a != b {
@@ -2105,6 +3360,15 @@ impl Value {
                 }
             }
             return Value::new(1);
+        }
+        // §11.4.5: an operand wider than 64 bits is compared in full —
+        // `to_u64` reads only the low word, so two wide values differing
+        // above bit 63 compared equal.
+        if self.width > 64 || other.width > 64 {
+            return Value::from_u64(
+                (self.wide_cmp(other) == std::cmp::Ordering::Equal) as u64,
+                1,
+            );
         }
         // §11.6.1/§11.8.2: the expression is signed only when BOTH operands
         // are signed. Sign-extending whenever EITHER was signed made a signed
@@ -2194,7 +3458,7 @@ impl Value {
     #[cold]
     #[inline(never)]
     fn case_eq_slow(&self, other: &Value) -> Value {
-        if let Some((a, b)) = self.fill_pair(other) {
+        if let Some((a, b)) = self.case_fill_pair(other) {
             return a.case_eq(&b);
         }
         // === operator: compares including X/Z. §11.4.5/§11.6.1: operands of
@@ -2206,12 +3470,34 @@ impl Value {
         let both_signed = self.is_signed && other.is_signed;
         let sign_a = both_signed && (self.width as usize) < w;
         let sign_b = both_signed && (other.width as usize) < w;
-        let top_a = if self.width > 0 { self.get_bit((self.width - 1) as usize) } else { LogicBit::Zero };
-        let top_b = if other.width > 0 { other.get_bit((other.width - 1) as usize) } else { LogicBit::Zero };
+        let top_a = if self.width > 0 {
+            self.get_bit((self.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
+        let top_b = if other.width > 0 {
+            other.get_bit((other.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
         for i in 0..w {
-            let a = if i < self.width as usize { self.get_bit(i) } else if sign_a { top_a } else { LogicBit::Zero };
-            let b = if i < other.width as usize { other.get_bit(i) } else if sign_b { top_b } else { LogicBit::Zero };
-            if a != b { return Value::from_u64(0, 1); }
+            let a = if i < self.width as usize {
+                self.get_bit(i)
+            } else if sign_a {
+                top_a
+            } else {
+                LogicBit::Zero
+            };
+            let b = if i < other.width as usize {
+                other.get_bit(i)
+            } else if sign_b {
+                top_b
+            } else {
+                LogicBit::Zero
+            };
+            if a != b {
+                return Value::from_u64(0, 1);
+            }
         }
         Value::from_u64(1, 1)
     }
@@ -2219,7 +3505,11 @@ impl Value {
     #[inline]
     pub fn case_neq(&self, other: &Value) -> Value {
         let eq = self.case_eq(other);
-        if eq.to_u64() == Some(1) { Value::from_u64(0, 1) } else { Value::from_u64(1, 1) }
+        if eq.to_u64() == Some(1) {
+            Value::from_u64(0, 1)
+        } else {
+            Value::from_u64(1, 1)
+        }
     }
 
     /// casez wildcard equality (IEEE 1800 §12.5.1): Z bits (also written
@@ -2239,20 +3529,44 @@ impl Value {
     #[cold]
     #[inline(never)]
     fn casez_eq_slow(&self, other: &Value) -> Value {
-        if let Some((a, b)) = self.fill_pair(other) {
+        if let Some((a, b)) = self.case_fill_pair(other) {
             return a.casez_eq(&b);
         }
         let w = self.width.max(other.width) as usize;
         let both_signed = self.is_signed && other.is_signed;
         let sign_a = both_signed && (self.width as usize) < w;
         let sign_b = both_signed && (other.width as usize) < w;
-        let top_a = if self.width > 0 { self.get_bit((self.width - 1) as usize) } else { LogicBit::Zero };
-        let top_b = if other.width > 0 { other.get_bit((other.width - 1) as usize) } else { LogicBit::Zero };
+        let top_a = if self.width > 0 {
+            self.get_bit((self.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
+        let top_b = if other.width > 0 {
+            other.get_bit((other.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
         for i in 0..w {
-            let a = if i < self.width as usize { self.get_bit(i) } else if sign_a { top_a } else { LogicBit::Zero };
-            let b = if i < other.width as usize { other.get_bit(i) } else if sign_b { top_b } else { LogicBit::Zero };
-            if a == LogicBit::Z || b == LogicBit::Z { continue; }
-            if a != b { return Value::from_u64(0, 1); }
+            let a = if i < self.width as usize {
+                self.get_bit(i)
+            } else if sign_a {
+                top_a
+            } else {
+                LogicBit::Zero
+            };
+            let b = if i < other.width as usize {
+                other.get_bit(i)
+            } else if sign_b {
+                top_b
+            } else {
+                LogicBit::Zero
+            };
+            if a == LogicBit::Z || b == LogicBit::Z {
+                continue;
+            }
+            if a != b {
+                return Value::from_u64(0, 1);
+            }
         }
         Value::from_u64(1, 1)
     }
@@ -2273,20 +3587,44 @@ impl Value {
     #[cold]
     #[inline(never)]
     fn casex_eq_slow(&self, other: &Value) -> Value {
-        if let Some((a, b)) = self.fill_pair(other) {
+        if let Some((a, b)) = self.case_fill_pair(other) {
             return a.casex_eq(&b);
         }
         let w = self.width.max(other.width) as usize;
         let both_signed = self.is_signed && other.is_signed;
         let sign_a = both_signed && (self.width as usize) < w;
         let sign_b = both_signed && (other.width as usize) < w;
-        let top_a = if self.width > 0 { self.get_bit((self.width - 1) as usize) } else { LogicBit::Zero };
-        let top_b = if other.width > 0 { other.get_bit((other.width - 1) as usize) } else { LogicBit::Zero };
+        let top_a = if self.width > 0 {
+            self.get_bit((self.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
+        let top_b = if other.width > 0 {
+            other.get_bit((other.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
         for i in 0..w {
-            let a = if i < self.width as usize { self.get_bit(i) } else if sign_a { top_a } else { LogicBit::Zero };
-            let b = if i < other.width as usize { other.get_bit(i) } else if sign_b { top_b } else { LogicBit::Zero };
-            if matches!(a, LogicBit::X | LogicBit::Z) || matches!(b, LogicBit::X | LogicBit::Z) { continue; }
-            if a != b { return Value::from_u64(0, 1); }
+            let a = if i < self.width as usize {
+                self.get_bit(i)
+            } else if sign_a {
+                top_a
+            } else {
+                LogicBit::Zero
+            };
+            let b = if i < other.width as usize {
+                other.get_bit(i)
+            } else if sign_b {
+                top_b
+            } else {
+                LogicBit::Zero
+            };
+            if matches!(a, LogicBit::X | LogicBit::Z) || matches!(b, LogicBit::X | LogicBit::Z) {
+                continue;
+            }
+            if a != b {
+                return Value::from_u64(0, 1);
+            }
         }
         Value::from_u64(1, 1)
     }
@@ -2357,6 +3695,9 @@ impl Value {
     /// says "either operand". A hard mismatch on a non-wildcard bit
     /// forces the result to 0; otherwise the result is 1.
     pub fn wildcard_eq(&self, other: &Value) -> Value {
+        if let Some((lhs, rhs)) = self.fill_pair(other) {
+            return lhs.wildcard_eq(&rhs);
+        }
         // SV §11.4.6: only x/z bits in the RIGHT operand (the pattern) are
         // wildcards (don't-cares). An x/z in the LEFT operand at a non-masked
         // position is NOT a wildcard — it makes the result x, unless some
@@ -2367,12 +3708,32 @@ impl Value {
         let both_signed = self.is_signed && other.is_signed;
         let sign_l = both_signed && (self.width as usize) < w;
         let sign_r = both_signed && (other.width as usize) < w;
-        let top_l = if self.width > 0 { self.get_bit((self.width - 1) as usize) } else { LogicBit::Zero };
-        let top_r = if other.width > 0 { other.get_bit((other.width - 1) as usize) } else { LogicBit::Zero };
+        let top_l = if self.width > 0 {
+            self.get_bit((self.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
+        let top_r = if other.width > 0 {
+            other.get_bit((other.width - 1) as usize)
+        } else {
+            LogicBit::Zero
+        };
         let mut saw_unknown = false;
         for i in 0..w {
-            let l = if i < self.width as usize { self.get_bit(i) } else if sign_l { top_l } else { LogicBit::Zero };
-            let r = if i < other.width as usize { other.get_bit(i) } else if sign_r { top_r } else { LogicBit::Zero };
+            let l = if i < self.width as usize {
+                self.get_bit(i)
+            } else if sign_l {
+                top_l
+            } else {
+                LogicBit::Zero
+            };
+            let r = if i < other.width as usize {
+                other.get_bit(i)
+            } else if sign_r {
+                top_r
+            } else {
+                LogicBit::Zero
+            };
             if matches!(r, LogicBit::X | LogicBit::Z) {
                 continue; // wildcard position — excluded from comparison
             }
@@ -2406,9 +3767,16 @@ impl Value {
         if let Some((a, b)) = self.fill_pair(other) {
             return a.less_than(&b);
         }
-        if self.has_xz() || other.has_xz() { return Value::new(1); }
+        // §11.4.4, §6.12.1: convert to real (X/Z bits become zero)
+        // before applying the integral-only unknown-operand rule.
         if self.is_real || other.is_real {
             return Value::from_u64((self.to_f64() < other.to_f64()) as u64, 1);
+        }
+        if self.has_xz() || other.has_xz() {
+            return Value::new(1);
+        }
+        if self.width > 64 || other.width > 64 {
+            return Value::from_u64((self.wide_cmp(other) == std::cmp::Ordering::Less) as u64, 1);
         }
         // Per IEEE 1364-2005 §5.5.1 (preserved through SystemVerilog): if
         // EITHER operand is unsigned, the relational comparison is unsigned.
@@ -2429,21 +3797,41 @@ impl Value {
         if let Some((a, b)) = self.fill_pair(other) {
             return a.less_equal(&b);
         }
-        if self.has_xz() || other.has_xz() { return Value::new(1); }
+        // §11.4.4, §6.12.1: convert to real (X/Z bits become zero)
+        // before applying the integral-only unknown-operand rule.
         if self.is_real || other.is_real {
             return Value::from_u64((self.to_f64() <= other.to_f64()) as u64, 1);
         }
+        if self.has_xz() || other.has_xz() {
+            return Value::new(1);
+        }
+        if self.width > 64 || other.width > 64 {
+            return Value::from_u64(
+                (self.wide_cmp(other) != std::cmp::Ordering::Greater) as u64,
+                1,
+            );
+        }
         if self.is_signed && other.is_signed {
-            Value::from_u64((self.to_i64().unwrap_or(0) <= other.to_i64().unwrap_or(0)) as u64, 1)
+            Value::from_u64(
+                (self.to_i64().unwrap_or(0) <= other.to_i64().unwrap_or(0)) as u64,
+                1,
+            )
         } else {
-            Value::from_u64((self.to_u64().unwrap_or(0) <= other.to_u64().unwrap_or(0)) as u64, 1)
+            Value::from_u64(
+                (self.to_u64().unwrap_or(0) <= other.to_u64().unwrap_or(0)) as u64,
+                1,
+            )
         }
     }
 
     #[inline]
-    pub fn greater_than(&self, other: &Value) -> Value { other.less_than(self) }
+    pub fn greater_than(&self, other: &Value) -> Value {
+        other.less_than(self)
+    }
     #[inline]
-    pub fn greater_equal(&self, other: &Value) -> Value { other.less_equal(self) }
+    pub fn greater_equal(&self, other: &Value) -> Value {
+        other.less_equal(self)
+    }
 
     // === Logic ===
 
@@ -2518,19 +3906,43 @@ impl Value {
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 // A bit is a definite 1 where val=1 and xz=0.
-                if *val_bits & !*xz_bits != 0 { Some(true) }
-                else if *xz_bits != 0 { None }
-                else { Some(false) }
+                if *val_bits & !*xz_bits != 0 {
+                    Some(true)
+                } else if *xz_bits != 0 {
+                    None
+                } else {
+                    Some(false)
+                }
             }
             ValueStorage::Wide(bits) => {
-                if bits.contains(&LogicBit::One) { Some(true) }
-                else if bits.iter().any(|b| matches!(b, LogicBit::X | LogicBit::Z)) { None }
-                else { Some(false) }
+                if bits.contains(&LogicBit::One) {
+                    Some(true)
+                } else if bits.iter().any(|b| matches!(b, LogicBit::X | LogicBit::Z)) {
+                    None
+                } else {
+                    Some(false)
+                }
             }
         }
     }
 
     // === Reduction ===
+
+    /// The live (value, xz) plane words of a `Wide` value, LSB word first,
+    /// with any bits at or above `nbits` in the top word cleared.
+    #[inline]
+    fn wide_words(bits: &WidePlanes) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let n = WidePlanes::nwords(bits.nbits);
+        let r = bits.nbits % 64;
+        let top = if r == 0 { u64::MAX } else { (1u64 << r) - 1 };
+        (0..n).map(move |i| {
+            let m = if i + 1 == n { top } else { u64::MAX };
+            (
+                bits.val.get(i).copied().unwrap_or(0) & m,
+                bits.xz.get(i).copied().unwrap_or(0) & m,
+            )
+        })
+    }
 
     #[inline]
     pub fn reduce_and(&self) -> Value {
@@ -2542,14 +3954,33 @@ impl Value {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
                 // A bit is a known 0 when both its value and xz bits are clear.
-                if (!*val_bits & !*xz_bits & mask) != 0 { Value::from_u64(0, 1) }
-                else if *xz_bits & mask != 0 { Value::new(1) }
-                else { Value::from_u64(1, 1) }
+                if (!*val_bits & !*xz_bits & mask) != 0 {
+                    Value::from_u64(0, 1)
+                } else if *xz_bits & mask != 0 {
+                    Value::new(1)
+                } else {
+                    Value::from_u64(1, 1)
+                }
             }
             ValueStorage::Wide(bits) => {
-                if bits.contains(&LogicBit::Zero) { Value::from_u64(0, 1) }
-                else if bits.iter().any(|b| !b.is_known()) { Value::new(1) }
-                else { Value::from_u64(1, 1) }
+                // Word-wise over both planes: a known 0 is `!v & !x` within
+                // the live mask of each word.
+                let n = WidePlanes::nwords(bits.nbits);
+                let r = bits.nbits % 64;
+                let top = if r == 0 { u64::MAX } else { (1u64 << r) - 1 };
+                let mut any_x = false;
+                for (i, (v, x)) in Self::wide_words(bits).enumerate() {
+                    let m = if i + 1 == n { top } else { u64::MAX };
+                    if !v & !x & m != 0 {
+                        return Value::from_u64(0, 1);
+                    }
+                    any_x |= x != 0;
+                }
+                if any_x {
+                    Value::new(1)
+                } else {
+                    Value::from_u64(1, 1)
+                }
             }
         }
     }
@@ -2559,23 +3990,60 @@ impl Value {
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
-                if (*val_bits & !xz_bits & mask) != 0 { Value::from_u64(1, 1) }
-                else if *xz_bits & mask != 0 { Value::new(1) }
-                else { Value::from_u64(0, 1) }
+                if (*val_bits & !xz_bits & mask) != 0 {
+                    Value::from_u64(1, 1)
+                } else if *xz_bits & mask != 0 {
+                    Value::new(1)
+                } else {
+                    Value::from_u64(0, 1)
+                }
             }
             ValueStorage::Wide(bits) => {
-                if bits.contains(&LogicBit::One) { Value::from_u64(1, 1) }
-                else if bits.iter().any(|b| !b.is_known()) { Value::new(1) }
-                else { Value::from_u64(0, 1) }
+                let mut any_x = false;
+                for (v, x) in Self::wide_words(bits) {
+                    if v & !x != 0 {
+                        return Value::from_u64(1, 1);
+                    }
+                    any_x |= x != 0;
+                }
+                if any_x {
+                    Value::new(1)
+                } else {
+                    Value::from_u64(0, 1)
+                }
             }
         }
     }
 
+    /// §11.4.9: the parity of EVERY bit; any X/Z bit makes it x. The old
+    /// form parity-counted `to_u64()`, which a `Wide` value cannot give, so
+    /// every bit above 63 was dropped (`^(128'h1 << 64)` was 0).
     #[inline]
     pub fn reduce_xor(&self) -> Value {
-        if self.has_xz() { return Value::new(1); }
-        let v = self.to_u64().unwrap_or(0);
-        Value::from_u64(v.count_ones() as u64 % 2, 1)
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                let mask = Self::mask(self.width);
+                if *xz_bits & mask != 0 {
+                    Value::new(1)
+                } else {
+                    Value::from_u64(((*val_bits & mask).count_ones() & 1) as u64, 1)
+                }
+            }
+            ValueStorage::Wide(bits) => Self::reduce_xor_wide(bits),
+        }
+    }
+
+    // Keep the word loop out of callers that reduce mostly inline values.
+    #[inline(never)]
+    fn reduce_xor_wide(bits: &WidePlanes) -> Value {
+        let mut ones = 0u32;
+        for (v, x) in Self::wide_words(bits) {
+            if x != 0 {
+                return Value::new(1);
+            }
+            ones ^= v.count_ones() & 1;
+        }
+        Value::from_u64(ones as u64, 1)
     }
 
     // === Concatenation ===
@@ -2617,8 +4085,29 @@ impl Value {
                 },
                 width: total_width,
                 is_signed: false,
-                is_real: false, is_fill: false,
+                is_real: false,
+                is_fill: false,
             };
+        }
+
+        // Up to 128 bits: accumulate in two 128-bit words. A c906 run
+        // executes 3.5 M wide concatenations per CoreMark iteration, 83 % of
+        // them at most 128 bits wide and many-part, so the per-part
+        // `splice64` walk below was the dominant cost.
+        if total_width <= 128 {
+            let (mut out_v, mut out_x, mut offset) = (0u128, 0u128, 0u32);
+            for val in values.rev() {
+                if val.width == 0 {
+                    continue;
+                }
+                let (v, x) = val.bits128();
+                out_v |= v << offset;
+                out_x |= x << offset;
+                offset += val.width;
+            }
+            let mut out = Value::zero(0);
+            out.assign_wide128(out_v, out_x, total_width);
+            return out;
         }
 
         // Wide result: build the two word planes directly. The former
@@ -2664,13 +4153,16 @@ impl Value {
             storage: ValueStorage::Wide(Box::new(out)),
             width: capped as u32,
             is_signed: false,
-            is_real: false, is_fill: false,
+            is_real: false,
+            is_fill: false,
         }
     }
 
     /// Format as hex string.
     pub fn to_hex(&self) -> String {
-        if self.width == 0 { return "0".into(); }
+        if self.width == 0 {
+            return "0".into();
+        }
         let ndigits = self.width.div_ceil(4) as usize;
         let mut s = String::with_capacity(ndigits);
         for d in (0..ndigits).rev() {
@@ -2722,7 +4214,9 @@ impl Value {
                 LogicBit::Z => 'z',
             });
         }
-        if s.is_empty() { s.push('0'); }
+        if s.is_empty() {
+            s.push('0');
+        }
         s
     }
 
@@ -2739,9 +4233,13 @@ impl Value {
         for b in 0..bytes {
             let mut byte_val = 0u8;
             for bit in 0..8 {
-                if self.get_bit((b * 8 + bit) as usize) == LogicBit::One { byte_val |= 1 << bit; }
+                if self.get_bit((b * 8 + bit) as usize) == LogicBit::One {
+                    byte_val |= 1 << bit;
+                }
             }
-            if byte_val == 0 { break; }
+            if byte_val == 0 {
+                break;
+            }
             s.push(byte_val);
         }
         // SV strings are MSB-first, so byte 0 is the LAST character.
@@ -2758,11 +4256,19 @@ pub struct BitsRef<'a> {
 
 impl<'a> BitsRef<'a> {
     pub fn first(&self) -> Option<LogicBit> {
-        if self.value.width > 0 { Some(self.value.get_bit(0)) } else { None }
+        if self.value.width > 0 {
+            Some(self.value.get_bit(0))
+        } else {
+            None
+        }
     }
 
     pub fn get(&self, i: usize) -> Option<LogicBit> {
-        if (i as u32) < self.value.width { Some(self.value.get_bit(i)) } else { None }
+        if (i as u32) < self.value.width {
+            Some(self.value.get_bit(i))
+        } else {
+            None
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -2770,15 +4276,22 @@ impl<'a> BitsRef<'a> {
     }
 
     pub fn iter(&self) -> BitsIter<'a> {
-        BitsIter { value: self.value, pos: 0 }
+        BitsIter {
+            value: self.value,
+            pos: 0,
+        }
     }
 }
 
 impl<'a> PartialEq for BitsRef<'a> {
     fn eq(&self, other: &Self) -> bool {
-        if self.value.width != other.value.width { return false; }
+        if self.value.width != other.value.width {
+            return false;
+        }
         for i in 0..self.value.width as usize {
-            if self.value.get_bit(i) != other.value.get_bit(i) { return false; }
+            if self.value.get_bit(i) != other.value.get_bit(i) {
+                return false;
+            }
         }
         true
     }
@@ -2814,17 +4327,366 @@ impl fmt::Display for Value {
 }
 
 #[cfg(test)]
+#[path = "value_real_relational_tests.rs"]
+mod real_relational_tests;
+
+#[cfg(test)]
 mod tests {
+    /// §11.4.9: every reduction against a bit-by-bit model, on widths that
+    /// straddle the inline/wide boundary and 4-state contents.
+    #[test]
+    fn reductions_match_a_bitwise_model() {
+        use super::*;
+        fn model(v: &Value) -> (LogicBit, LogicBit, LogicBit) {
+            let bits: Vec<LogicBit> = (0..v.width as usize).map(|i| v.get_bit(i)).collect();
+            let and = if bits.contains(&LogicBit::Zero) {
+                LogicBit::Zero
+            } else if bits.iter().any(|b| !b.is_known()) {
+                LogicBit::X
+            } else {
+                LogicBit::One
+            };
+            let or = if bits.contains(&LogicBit::One) {
+                LogicBit::One
+            } else if bits.iter().any(|b| !b.is_known()) {
+                LogicBit::X
+            } else {
+                LogicBit::Zero
+            };
+            let xor = if bits.iter().any(|b| !b.is_known()) {
+                LogicBit::X
+            } else if bits.iter().filter(|b| **b == LogicBit::One).count() % 2 == 1 {
+                LogicBit::One
+            } else {
+                LogicBit::Zero
+            };
+            (and, or, xor)
+        }
+        let states = [LogicBit::Zero, LogicBit::One, LogicBit::X, LogicBit::Z];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for width in [1u32, 7, 63, 64, 65, 96, 127, 128, 129, 200] {
+            for case in 0..24 {
+                let mut v = Value::zero(width);
+                for i in 0..width as usize {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let b = match case % 4 {
+                        // mostly-ones (exercises &), sparse ones, 2-state, 4-state
+                        0 => {
+                            if seed % 31 == 0 {
+                                LogicBit::Zero
+                            } else {
+                                LogicBit::One
+                            }
+                        }
+                        1 => {
+                            if seed % 29 == 0 {
+                                LogicBit::One
+                            } else {
+                                LogicBit::Zero
+                            }
+                        }
+                        2 => {
+                            if seed & 1 == 1 {
+                                LogicBit::One
+                            } else {
+                                LogicBit::Zero
+                            }
+                        }
+                        _ => states[(seed % 4) as usize],
+                    };
+                    v.set_bit(i, b);
+                }
+                let (a, o, x) = model(&v);
+                assert_eq!(v.reduce_and().get_bit(0), a, "& width {width} case {case}");
+                assert_eq!(v.reduce_or().get_bit(0), o, "| width {width} case {case}");
+                assert_eq!(v.reduce_xor().get_bit(0), x, "^ width {width} case {case}");
+            }
+        }
+        // The reported shape: a single 1 above bit 63.
+        let mut hi = Value::zero(128);
+        hi.set_bit(64, LogicBit::One);
+        assert_eq!(hi.reduce_xor().to_u64(), Some(1));
+    }
+
+    #[test]
+    fn wide_unknown_merge_matches_scalar_reference() {
+        use super::*;
+        let states = [LogicBit::Zero, LogicBit::One, LogicBit::X, LogicBit::Z];
+        for width in [65, 127, 128, 129, 292, 512, 4097] {
+            let mut known = Value::zero(width);
+            for i in 0..width as usize {
+                known.set_bit(i, LogicBit::One);
+            }
+            let identical = known.merge_unknown(&known);
+            assert!(!identical.has_xz(), "padding must not contain unknown bits");
+            assert!((0..width as usize).all(|i| identical.get_bit(i) == LogicBit::One));
+            for other_width in [32, width, width + 7] {
+                let mut a = Value::zero(width);
+                let mut b = Value::zero(other_width);
+                for i in 0..width as usize {
+                    a.set_bit(i, states[i % 4]);
+                }
+                for i in 0..other_width as usize {
+                    b.set_bit(i, states[(i / 4) % 4]);
+                }
+                let merged = a.merge_unknown(&b);
+                assert_eq!(merged.width, width.max(other_width));
+                for i in 0..merged.width as usize {
+                    let expected = match (a.get_bit(i), b.get_bit(i)) {
+                        (LogicBit::Zero, LogicBit::Zero) => LogicBit::Zero,
+                        (LogicBit::One, LogicBit::One) => LogicBit::One,
+                        _ => LogicBit::X,
+                    };
+                    assert_eq!(
+                        merged.get_bit(i),
+                        expected,
+                        "width={width} other={other_width} bit={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_logical_shifts_match_scalar_reference() {
+        use super::*;
+        for width in [65, 127, 128, 129, 292, 512, 4097] {
+            let mut input = Value::zero(width);
+            for i in 0..width as usize {
+                input.set_bit(
+                    i,
+                    [LogicBit::Zero, LogicBit::One, LogicBit::X, LogicBit::Z][i % 4],
+                );
+            }
+            for amount in [
+                0,
+                1,
+                31,
+                63,
+                64,
+                65,
+                127,
+                width - 1,
+                width,
+                width + 1,
+                u32::MAX,
+            ] {
+                let shift = Value::from_u64(amount as u64, 32);
+                let left = input.shift_left(&shift);
+                let right = input.shift_right(&shift);
+                for i in 0..width as usize {
+                    let l = i
+                        .checked_sub(amount as usize)
+                        .map(|s| input.get_bit(s))
+                        .unwrap_or(LogicBit::Zero);
+                    let r = if (i as u64 + amount as u64) < width as u64 {
+                        input.get_bit(i + amount as usize)
+                    } else {
+                        LogicBit::Zero
+                    };
+                    assert_eq!(
+                        left.get_bit(i),
+                        l,
+                        "left width={width} amount={amount} bit={i}"
+                    );
+                    assert_eq!(
+                        right.get_bit(i),
+                        r,
+                        "right width={width} amount={amount} bit={i}"
+                    );
+                }
+            }
+            for unknown in [LogicBit::X, LogicBit::Z] {
+                let mut shift = Value::zero(32);
+                shift.set_bit(0, unknown);
+                for result in [input.shift_left(&shift), input.shift_right(&shift)] {
+                    assert!((0..width as usize).all(|i| result.get_bit(i) == LogicBit::X));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_helpers_word_paths_match_bit_semantics() {
+        use super::*;
+        // A 200-bit value with a known pattern and x/z bits in the top word.
+        let mut src = Value::zero(200);
+        for i in 0..200usize {
+            let b = match i % 7 {
+                0 => LogicBit::One,
+                3 => LogicBit::X,
+                5 => LogicBit::Z,
+                _ => LogicBit::Zero,
+            };
+            src.set_bit(i, b);
+        }
+        assert!(src.has_xz());
+        let mut clean = Value::zero(200);
+        for i in (0..200usize).step_by(2) {
+            clean.set_bit(i, LogicBit::One);
+        }
+        assert!(!clean.has_xz());
+
+        // Wide -> Wide copy at an unaligned offset, then bit-check.
+        let mut dst = Value::zero(300);
+        assert!(dst.copy_bits_from(37, &src, 5, 150));
+        for i in 0..150usize {
+            assert_eq!(dst.get_bit(37 + i), src.get_bit(5 + i), "bit {i}");
+        }
+        assert_eq!(dst.get_bit(36), LogicBit::Zero);
+        assert_eq!(dst.get_bit(187), LogicBit::Zero);
+        // Same copy again reports no change.
+        assert!(!dst.copy_bits_from(37, &src, 5, 150));
+
+        // Inline -> Wide and Wide -> Inline.
+        let small = Value::from_u64(0xDEAD_BEEF_0123_4567, 64);
+        let mut wide = Value::zero(130);
+        assert!(wide.copy_bits_from(70, &small, 4, 60));
+        for i in 0..60usize {
+            assert_eq!(wide.get_bit(70 + i), small.get_bit(4 + i), "iw bit {i}");
+        }
+        let mut narrow = Value::zero(64);
+        assert!(narrow.copy_bits_from(3, &src, 100, 40));
+        for i in 0..40usize {
+            assert_eq!(narrow.get_bit(3 + i), src.get_bit(100 + i), "wi bit {i}");
+        }
+        assert_eq!(narrow.get_bit(2), LogicBit::Zero);
+        assert_eq!(narrow.get_bit(43), LogicBit::Zero);
+
+        // Wide resize keeps the low bits, sign-extends a signed wide value.
+        let widened = src.resize(260);
+        for i in 0..200usize {
+            assert_eq!(widened.get_bit(i), src.get_bit(i), "rz bit {i}");
+        }
+        assert_eq!(widened.get_bit(259), LogicBit::Zero);
+        let mut neg = Value::zero(100);
+        neg.set_bit(99, LogicBit::One);
+        neg.is_signed = true;
+        let ext = neg.resize(140);
+        assert_eq!(ext.get_bit(139), LogicBit::One);
+        assert_eq!(ext.get_bit(99), LogicBit::One);
+        assert_eq!(ext.get_bit(98), LogicBit::Zero);
+        let truncated = src.resize(70);
+        for i in 0..70usize {
+            assert_eq!(truncated.get_bit(i), src.get_bit(i), "tr bit {i}");
+        }
+
+        // 65..=128-bit concatenation of mixed inline/wide parts equals the
+        // bit-by-bit definition, and an in-place assign reuses storage.
+        let a = Value::from_u64(0xF0F0_1234_5678_9ABC, 40);
+        let mut b = Value::zero(70);
+        for i in (1..70usize).step_by(3) {
+            b.set_bit(
+                i,
+                if i % 2 == 0 {
+                    LogicBit::X
+                } else {
+                    LogicBit::One
+                },
+            );
+        }
+        let c = Value::from_u64(0b101, 3);
+        let cat = Value::concat_refs([&a, &b, &c].into_iter());
+        assert_eq!(cat.width, 113);
+        for i in 0..3usize {
+            assert_eq!(cat.get_bit(i), c.get_bit(i), "c bit {i}");
+        }
+        for i in 0..70usize {
+            assert_eq!(cat.get_bit(3 + i), b.get_bit(i), "b bit {i}");
+        }
+        for i in 0..40usize {
+            assert_eq!(cat.get_bit(73 + i), a.get_bit(i), "a bit {i}");
+        }
+        assert!(cat.has_xz());
+        // Replication equals the concatenation definition for a 1-bit
+        // source (0/1/x/z), a 3-bit source, a 40-bit source, and reuses a
+        // register's storage in place.
+        for bit in [LogicBit::Zero, LogicBit::One, LogicBit::X, LogicBit::Z] {
+            let mut one = Value::zero(1);
+            one.set_bit(0, bit);
+            for n in [1usize, 7, 64, 65, 200, 257] {
+                let r = one.replicate(n);
+                let c = Value::concat_refs(std::iter::repeat_n(&one, n));
+                assert_eq!(r.width, c.width);
+                for i in 0..r.width as usize {
+                    assert_eq!(r.get_bit(i), c.get_bit(i), "1-bit {bit:?} n={n} bit {i}");
+                }
+            }
+        }
+        let mut three = Value::from_u64(0b101, 3);
+        three.set_bit(1, LogicBit::X);
+        for n in [1usize, 5, 21, 22, 43, 100] {
+            let r = three.replicate(n);
+            let c = Value::concat_refs(std::iter::repeat_n(&three, n));
+            assert_eq!(r.width, c.width);
+            for i in 0..r.width as usize {
+                assert_eq!(r.get_bit(i), c.get_bit(i), "3-bit n={n} bit {i}");
+            }
+        }
+        for width in [2u32, 4, 8, 16, 32, 64] {
+            let mut tiled = Value::from_u64(0xa5a5_a5a5_a5a5_a5a5, width);
+            tiled.set_bit((width / 2) as usize, LogicBit::Z);
+            for n in [1usize, 2, 3, 17, 65] {
+                let r = tiled.replicate(n);
+                let c = Value::concat_refs(std::iter::repeat_n(&tiled, n));
+                assert_eq!(r.width, c.width);
+                for i in 0..r.width as usize {
+                    assert_eq!(r.get_bit(i), c.get_bit(i), "{width}-bit n={n} bit {i}");
+                }
+            }
+        }
+        for n in [1usize, 2, 3, 9] {
+            let r = a.replicate(n);
+            let c = Value::concat_refs(std::iter::repeat_n(&a, n));
+            for i in 0..r.width as usize {
+                assert_eq!(r.get_bit(i), c.get_bit(i), "40-bit n={n} bit {i}");
+            }
+        }
+        let mut slot = Value::zero(200);
+        slot.assign_replicated_bit(1, 0, 200);
+        assert_eq!(slot.width, 200);
+        assert!(!slot.has_xz());
+        assert_eq!(slot.get_bit(199), LogicBit::One);
+        slot.assign_replicated_bit(0, 1, 150);
+        assert_eq!(slot.width, 150);
+        assert_eq!(slot.get_bit(149), LogicBit::X);
+        assert_eq!(slot.get_bit(0), LogicBit::X);
+
+        let mut reused = cat.clone();
+        let (v, x) = cat.bits128();
+        reused.assign_wide128(x, v, 100);
+        assert_eq!(reused.width, 100);
+        assert_eq!(
+            reused.bits128(),
+            (x & ((1u128 << 100) - 1), v & ((1u128 << 100) - 1))
+        );
+    }
+
     use super::*;
 
     #[test]
-    fn unsized_decimal_literal_wrap_is_reported_at_the_2_31_boundary() {
-        // §5.7.1 sizes an unsized decimal literal signed and exactly 32 bits,
-        // so from 2^31 up it reads back negative. That matches the reference
-        // simulator and stays; this helper is what lets elaboration SAY so
-        // instead of wrapping silently (issue #31: a fitted RNM pole above
-        // 2^31 rad/s written without a decimal point got its sign flipped,
-        // turning a stable state into positive feedback).
+    fn signed_decimal_width_preserves_magnitude() {
+        for (text, width) in [
+            ("0", 32),
+            ("2147483647", 32),
+            ("2147483648", 33),
+            ("2000000000000", 42),
+            ("2_000_000_000_000", 42),
+            ("18446744073709551616", 66),
+        ] {
+            assert_eq!(Value::unsized_integer_width(text, 10, true), width);
+        }
+        assert_eq!(Value::unsized_integer_width("ffffffff", 16, true), 32);
+        assert_eq!(Value::unsized_integer_width("4294967295", 10, false), 32);
+    }
+
+    #[test]
+    fn legacy_decimal_truncation_is_reported_at_the_2_31_boundary() {
+        // Read at exactly 32 signed bits, an unsized decimal from 2^31 up
+        // reads back negative (literals are not sized that way any more, see
+        // `signed_decimal_width_preserves_magnitude`).
         assert_eq!(
             Value::unsized_decimal_wrap(None, 10, "3000000000"),
             Some(-1294967296)
@@ -2847,7 +4709,10 @@ mod tests {
         assert_eq!(Value::unsized_decimal_wrap(None, 10, "0"), None);
 
         // A SIZED literal carries its own width and does not wrap.
-        assert_eq!(Value::unsized_decimal_wrap(Some(64), 10, "3000000000"), None);
+        assert_eq!(
+            Value::unsized_decimal_wrap(Some(64), 10, "3000000000"),
+            None
+        );
         // A BASED literal is unsigned by default (§5.7.1), so there is no sign
         // bit to lose -- 'hffffffff is 4294967295, not -1.
         assert_eq!(Value::unsized_decimal_wrap(None, 16, "ffffffff"), None);
@@ -2879,7 +4744,10 @@ mod tests {
         let mut wide_target = Value::zero(256);
         assert!(wide_target.copy_bits_from(32, &wide_source, 0, 128));
         for offset in 0..128 {
-            assert_eq!(wide_target.get_bit(32 + offset), wide_source.get_bit(offset));
+            assert_eq!(
+                wide_target.get_bit(32 + offset),
+                wide_source.get_bit(offset)
+            );
         }
         assert_eq!(wide_target.get_bit(31), LogicBit::Zero);
         assert_eq!(wide_target.get_bit(160), LogicBit::Zero);
@@ -2903,6 +4771,58 @@ mod tests {
         assert_eq!(wide_result.get_bit(0), LogicBit::Zero);
         assert_eq!(wide_result.get_bit(1), LogicBit::One);
         assert!((2..67).all(|bit| wide_result.get_bit(bit) == LogicBit::One));
+    }
+
+    /// §11.4.10: both storage representations replicate all four sign states.
+    #[test]
+    fn arithmetic_shifts_match_four_state_sign_extension() {
+        use super::*;
+        for width in [1u32, 8, 31, 63, 64, 65, 127, 128, 129] {
+            for sign in [LogicBit::Zero, LogicBit::One, LogicBit::X, LogicBit::Z] {
+                for signed in [false, true] {
+                    let mut input = Value::zero(width);
+                    input.is_signed = signed;
+                    for i in 0..width as usize {
+                        input.set_bit(
+                            i,
+                            [LogicBit::Zero, LogicBit::One, LogicBit::X, LogicBit::Z][i % 4],
+                        );
+                    }
+                    input.set_bit((width - 1) as usize, sign);
+                    for amount in [0, 1, width - 1, width, width + 1, u32::MAX] {
+                        let result =
+                            input.arith_shift_right(&Value::from_u64(u64::from(amount), 32));
+                        assert_eq!(result.width, width);
+                        assert_eq!(
+                            result.is_signed, signed,
+                            "width={width} amount={amount} sign={sign}"
+                        );
+                        for i in 0..u64::from(width) {
+                            let source = i + u64::from(amount);
+                            let expected = if source < u64::from(width) {
+                                input.get_bit(source as usize)
+                            } else if signed {
+                                sign
+                            } else {
+                                LogicBit::Zero
+                            };
+                            assert_eq!(
+                                result.get_bit(i as usize),
+                                expected,
+                                "width={width} amount={amount} bit={i} sign={sign}"
+                            );
+                        }
+                    }
+                    for unknown in [LogicBit::X, LogicBit::Z] {
+                        let mut amount = Value::zero(8);
+                        amount.set_bit(0, unknown);
+                        let result = input.arith_shift_right(&amount);
+                        assert_eq!(result.is_signed, signed);
+                        assert!((0..width as usize).all(|i| result.get_bit(i) == LogicBit::X));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2964,6 +4884,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signed_range_select_handles_wide_partial_overlap() {
+        let source = patterned(130, 7, false);
+        let got = source.range_select_signed(159, -30);
+        assert_eq!(got.width, 190);
+        for bit in 0..190usize {
+            let src = bit as i64 - 30;
+            let expected = if (0..130).contains(&src) {
+                source.get_bit(src as usize)
+            } else {
+                LogicBit::X
+            };
+            assert_eq!(got.get_bit(bit), expected, "result bit {bit}");
+        }
+    }
+
+    #[test]
+    fn signed_range_select_bounds_absurd_dynamic_span() {
+        let source = patterned(130, 11, false);
+        let got = source.range_select_signed(i64::MAX, i64::MIN + 1);
+        assert_eq!(got.width, source.width);
+        assert!((0..got.width as usize).all(|bit| got.get_bit(bit) == LogicBit::X));
+    }
+
     // `resize` grew an inline fast path. Reference: copy the low bits, pad
     // with the sign bit only when the source is signed AND its MSB is a known
     // 1 (an x/z MSB pads with 0 — `resize_for_assign` is what replicates it).
@@ -2986,7 +4930,11 @@ mod tests {
                         for i in 0..target as usize {
                             want.set_bit(
                                 i,
-                                if i < width as usize { v.get_bit(i) } else { pad },
+                                if i < width as usize {
+                                    v.get_bit(i)
+                                } else {
+                                    pad
+                                },
                             );
                         }
                         assert_eq!(got, want, "resize({target}) on {v} (signed={signed})");
@@ -3029,15 +4977,17 @@ mod tests {
         v.is_signed = signed;
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         for i in 0..width as usize {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             v.set_bit(i, LogicBit::from_code(((s >> 33) & 3) as u8));
         }
         v
     }
 
     /// The bit-per-byte scatter/gather helpers must be exact inverses over all
-    /// 256 byte patterns — `concat_refs`, `resize` and `range_select` all encode
-    /// their 4-state planes through them.
+    /// 256 byte patterns, preserving coverage of the earlier byte-lane
+    /// representation while runtime wide values use packed planes.
     #[test]
     fn scatter_gather_round_trip() {
         for b in 0u16..=255 {
@@ -3077,8 +5027,16 @@ mod tests {
         };
         let (ext_a, ext_b) = (ext(a), ext(b));
         for i in 0..w {
-            let x = if i < a.width as usize { a.get_bit(i) } else { ext_a };
-            let y = if i < b.width as usize { b.get_bit(i) } else { ext_b };
+            let x = if i < a.width as usize {
+                a.get_bit(i)
+            } else {
+                ext_a
+            };
+            let y = if i < b.width as usize {
+                b.get_bit(i)
+            } else {
+                ext_b
+            };
             let wild = if casex {
                 matches!(x, LogicBit::X | LogicBit::Z) || matches!(y, LogicBit::X | LogicBit::Z)
             } else {
@@ -3140,8 +5098,16 @@ mod tests {
             for code in 0..(1usize << 6) {
                 let v = four_state(code, 3, false);
                 let widened = f.resize(3);
-                assert_eq!(f.casez_eq(&v), widened.casez_eq(&v), "fill '{c}' casez vs {v}");
-                assert_eq!(f.casex_eq(&v), widened.casex_eq(&v), "fill '{c}' casex vs {v}");
+                assert_eq!(
+                    f.casez_eq(&v),
+                    widened.casez_eq(&v),
+                    "fill '{c}' casez vs {v}"
+                );
+                assert_eq!(
+                    f.casex_eq(&v),
+                    widened.casex_eq(&v),
+                    "fill '{c}' casex vs {v}"
+                );
             }
         }
     }
@@ -3224,7 +5190,8 @@ mod tests {
                         let got = v.range_select(lo + w - 1, lo);
                         let want = v.range_select_signed((lo + w - 1) as i64, lo as i64);
                         assert_eq!(
-                            got, want,
+                            got,
+                            want,
                             "range_select({}, {lo}) on width {src_w} seed {seed}",
                             lo + w - 1
                         );
@@ -3257,7 +5224,11 @@ mod tests {
                         for i in 0..target as usize {
                             want.set_bit(
                                 i,
-                                if i < width as usize { v.get_bit(i) } else { pad },
+                                if i < width as usize {
+                                    v.get_bit(i)
+                                } else {
+                                    pad
+                                },
                             );
                         }
                         assert_eq!(
@@ -3315,10 +5286,7 @@ mod tests {
                                     (a.bitwise_or(&b), per_bit(&a, &b, &or), "or"),
                                     (a.bitwise_xor(&b), per_bit(&a, &b, &xor), "xor"),
                                 ] {
-                                    assert_eq!(
-                                        got.width, want.width,
-                                        "{nm} width {a} vs {b}"
-                                    );
+                                    assert_eq!(got.width, want.width, "{nm} width {a} vs {b}");
                                     for i in 0..want.width as usize {
                                         assert_eq!(
                                             got.get_bit(i),
@@ -3387,8 +5355,8 @@ mod tests {
             let a = patterned(96, seed, seed % 2 == 0);
             let b = patterned(96, seed + 7, false);
             // `ValueStorage::eq`'s Wide comparison moved to a `#[cold]` tail.
-            let bits_equal = a.width == b.width
-                && (0..a.width as usize).all(|i| a.get_bit(i) == b.get_bit(i));
+            let bits_equal =
+                a.width == b.width && (0..a.width as usize).all(|i| a.get_bit(i) == b.get_bit(i));
             assert_eq!(a == b, bits_equal && a.is_signed == b.is_signed);
             assert!(a == a.clone());
             assert!(a != a.resize(97));
@@ -3444,18 +5412,106 @@ mod tests {
     fn test_decimal_single_x_z_render() {
         let dx = Value::from_str_radix("x", 10, 8);
         assert_eq!(dx.to_bin(), "xxxxxxxx", "8'dx must be all-X");
-        for i in 0..8 { assert_eq!(dx.get_bit(i), LogicBit::X); }
+        for i in 0..8 {
+            assert_eq!(dx.get_bit(i), LogicBit::X);
+        }
 
         let dz = Value::from_str_radix("z", 10, 8);
         assert_eq!(dz.to_bin(), "zzzzzzzz", "8'dz must be all-Z, not all-X");
-        for i in 0..8 { assert_eq!(dz.get_bit(i), LogicBit::Z); }
+        for i in 0..8 {
+            assert_eq!(dz.get_bit(i), LogicBit::Z);
+        }
 
         let dq = Value::from_str_radix("?", 10, 8);
-        for i in 0..8 { assert_eq!(dq.get_bit(i), LogicBit::Z, "8'd? is all-Z"); }
+        for i in 0..8 {
+            assert_eq!(dq.get_bit(i), LogicBit::Z, "8'd? is all-Z");
+        }
 
         // Sanity: hex x/z paths unchanged.
         assert_eq!(Value::from_str_radix("xx", 16, 8).to_bin(), "xxxxxxxx");
         assert_eq!(Value::from_str_radix("zz", 16, 8).to_bin(), "zzzzzzzz");
+    }
+
+    // A decimal literal wider than u64 used to read 0: `from_str_radix`'s
+    // narrow `u64::from_str_radix` fast path fails on it, and the wide path
+    // only handled the power-of-two radices and gave up on radix 10. Malformed
+    // input has to read all-X like the narrow path does, not as whatever the
+    // leading digits happen to spell.
+    #[test]
+    fn test_decimal_wide_and_malformed() {
+        let d = |s: &str, w: u32| Value::from_str_radix(s, 10, w).to_hex();
+
+        // The exact boundary: 2^63 still fits u64, 2^64 does not and used to
+        // come back all-zero at every width.
+        assert_eq!(d("9223372036854775808", 64), "8000000000000000");
+        assert_eq!(d("18446744073709551616", 65), "10000000000000000");
+
+        // Truncation is the mod-2^width wrap §5.7.1 gives an oversized
+        // literal, so a value that no integer type can hold is still exact.
+        assert_eq!(d("18446744073709551616", 64), "0000000000000000");
+        assert_eq!(d("18446744073709551616", 32), "00000000");
+        assert_eq!(d("99999999999999999999999999", 64), "dcc80cd2e3ffffff");
+
+        // Past 128 bits the digits are folded straight into limbs, so these
+        // exercise the limb accumulator rather than the u128 one.
+        assert_eq!(
+            d("340282366920938463463374607431768211456", 160),
+            "0000000100000000000000000000000000000000"
+        );
+        assert_eq!(
+            d("680564733841876926926749214863536422912", 160),
+            "0000000200000000000000000000000000000000"
+        );
+        assert_eq!(
+            d("1234567890123456789012345678901234567890", 160),
+            "00000003a0c92075c0dbf3b8acbc5f96ce3f0ad2"
+        );
+
+        // Exactly the u128 accumulator's ceiling: reducing mod 2^128 and then
+        // to the width is the same as reducing once, so wrapping stays exact.
+        assert_eq!(
+            d("340282366920938463463374607431768211456", 128),
+            "0".repeat(32)
+        );
+        assert_eq!(
+            d("340282366920938463463374607431768211457", 128),
+            format!("{}1", "0".repeat(31))
+        );
+
+        // Underscores are separators, not digits, and are stripped upstream.
+        assert_eq!(d("18_446_744_073_709_551_616", 65), "10000000000000000");
+
+        // Malformed decimal reads all-X at any width, matching what the narrow
+        // path already answers — `12ab` must not quietly become `12`.
+        let is_all_x = |s: &str, w: u32| {
+            let v = Value::from_str_radix(s, 10, w);
+            (0..w).all(|b| v.get_bit(b as usize) == LogicBit::X)
+        };
+        assert!(is_all_x("12ab", 32), "trailing junk is not a number");
+        assert!(is_all_x("12ab", 160), "same answer past 64 bits, not 12");
+        assert!(is_all_x("-12", 64), "sign is the caller's to apply");
+        assert!(is_all_x("-12", 160), "same answer past 64 bits");
+        assert!(is_all_x("", 64), "no digits at all");
+        assert!(is_all_x("___", 64), "underscores alone are not a number");
+        assert!(is_all_x("+", 64), "a bare sign has no magnitude");
+
+        // A leading `+` is a no-op, and `u64::from_str_radix` already tolerates
+        // one — the wide path has to agree or `+12` and `+<big>` would answer
+        // differently for the same reason.
+        assert_eq!(d("+12", 64), "000000000000000c");
+        assert_eq!(d("+18446744073709551616", 65), "10000000000000000");
+
+        // Storage must follow the width split — an Inline and a Wide holding
+        // the same bits are never `==`, so a wide literal has to compare equal
+        // to the same value built any other way.
+        assert_eq!(
+            Value::from_str_radix("18446744073709551616", 10, 65),
+            Value::from_u128(1u128 << 64, 65)
+        );
+        assert_eq!(
+            Value::from_str_radix("18446744073709551616", 10, 64),
+            Value::zero(64)
+        );
     }
 
     // §21.2.1.2 unknown-value casing for `%h` and `%d` (matches a reference simulator): an
@@ -3530,11 +5586,9 @@ mod tests {
                         let left_count = 1usize << (2 * left_width);
                         let right_count = 1usize << (2 * right_width);
                         for left_code in 0..left_count {
-                            let left =
-                                four_state_value(left_code, left_width, left_signed);
+                            let left = four_state_value(left_code, left_width, left_signed);
                             for right_code in 0..right_count {
-                                let right =
-                                    four_state_value(right_code, right_width, right_signed);
+                                let right = four_state_value(right_code, right_width, right_signed);
                                 assert_eq!(
                                     left.case_eq(&right).to_u64(),
                                     left.case_eq_slow(&right).to_u64()
@@ -3583,30 +5637,63 @@ mod tests {
         assert_eq!(x.logic_equiv(&o).get_bit(0), LogicBit::X);
         assert_eq!(z.logic_equiv(&x).get_bit(0), LogicBit::X);
         // non-1-bit reduce-to-bool: 4'b0010 <-> 1 == 1
-        assert_eq!(Value::from_u64(2, 4).logic_equiv(&o).get_bit(0), LogicBit::One);
+        assert_eq!(
+            Value::from_u64(2, 4).logic_equiv(&o).get_bit(0),
+            LogicBit::One
+        );
     }
 
     #[test]
     fn test_wildcard_eq_ne() {
         // 4'b1010 ==? 4'b1010 = 1
-        assert_eq!(Value::from_u64(0b1010, 4).wildcard_eq(&Value::from_u64(0b1010, 4)).get_bit(0), LogicBit::One);
+        assert_eq!(
+            Value::from_u64(0b1010, 4)
+                .wildcard_eq(&Value::from_u64(0b1010, 4))
+                .get_bit(0),
+            LogicBit::One
+        );
         // 4'b1010 ==? 4'b1011 = 0
-        assert_eq!(Value::from_u64(0b1010, 4).wildcard_eq(&Value::from_u64(0b1011, 4)).get_bit(0), LogicBit::Zero);
+        assert_eq!(
+            Value::from_u64(0b1010, 4)
+                .wildcard_eq(&Value::from_u64(0b1011, 4))
+                .get_bit(0),
+            LogicBit::Zero
+        );
         // 4'b1011 ==? 4'b1x1x  (x in rhs = wildcard) = 1
         let mut rhs = Value::from_u64(0b1010, 4);
         rhs.set_bit(0, LogicBit::X); // ...1x1x
         rhs.set_bit(2, LogicBit::X);
-        assert_eq!(Value::from_u64(0b1011, 4).wildcard_eq(&rhs).get_bit(0), LogicBit::One);
+        assert_eq!(
+            Value::from_u64(0b1011, 4).wildcard_eq(&rhs).get_bit(0),
+            LogicBit::One
+        );
         // 4'b0011 ==? 4'b1x1x = 0  (bit3: 0 vs 1, hard mismatch)
-        assert_eq!(Value::from_u64(0b0011, 4).wildcard_eq(&rhs).get_bit(0), LogicBit::Zero);
+        assert_eq!(
+            Value::from_u64(0b0011, 4).wildcard_eq(&rhs).get_bit(0),
+            LogicBit::Zero
+        );
         // x in lhs (rhs binary) => result x
         let mut lhs = Value::from_u64(0b1010, 4);
         lhs.set_bit(2, LogicBit::X);
-        assert_eq!(lhs.wildcard_eq(&Value::from_u64(0b1010, 4)).get_bit(0), LogicBit::X);
+        assert_eq!(
+            lhs.wildcard_eq(&Value::from_u64(0b1010, 4)).get_bit(0),
+            LogicBit::X
+        );
         // !=? is the inverse; x stays x
-        assert_eq!(Value::from_u64(0b1010, 4).wildcard_ne(&Value::from_u64(0b1011, 4)).get_bit(0), LogicBit::One);
-        assert_eq!(Value::from_u64(0b1011, 4).wildcard_ne(&rhs).get_bit(0), LogicBit::Zero);
-        assert_eq!(lhs.wildcard_ne(&Value::from_u64(0b1010, 4)).get_bit(0), LogicBit::X);
+        assert_eq!(
+            Value::from_u64(0b1010, 4)
+                .wildcard_ne(&Value::from_u64(0b1011, 4))
+                .get_bit(0),
+            LogicBit::One
+        );
+        assert_eq!(
+            Value::from_u64(0b1011, 4).wildcard_ne(&rhs).get_bit(0),
+            LogicBit::Zero
+        );
+        assert_eq!(
+            lhs.wildcard_ne(&Value::from_u64(0b1010, 4)).get_bit(0),
+            LogicBit::X
+        );
     }
 
     #[test]
@@ -3628,7 +5715,10 @@ mod tests {
         // consequence: `1xxx && 1` is true, not X
         let mut v3 = Value::new(4);
         v3.set_bit(3, LogicBit::One);
-        assert_eq!(v3.logic_and(&Value::from_u64(1, 1)).get_bit(0), LogicBit::One);
+        assert_eq!(
+            v3.logic_and(&Value::from_u64(1, 1)).get_bit(0),
+            LogicBit::One
+        );
         // sanity: bit() helper round-trips
         assert_eq!(bit(LogicBit::X).get_bit(0), LogicBit::X);
     }
@@ -3677,7 +5767,9 @@ impl Value {
     pub fn has_unknown(&self) -> bool {
         match &self.storage {
             ValueStorage::Inline { xz_bits, .. } => *xz_bits != 0,
-            ValueStorage::Wide(bits) => bits.iter().any(|b| matches!(b, LogicBit::X | LogicBit::Z)),
+            // A word scan of the xz plane; the per-bit iterator walk was
+            // 1.9 % of a c906 run (every wide two-state guard asks this).
+            ValueStorage::Wide(bits) => bits.xz.iter().any(|w| *w != 0),
         }
     }
 
@@ -3689,7 +5781,13 @@ impl Value {
             Self::from_u64(Self::mask(width), width)
         } else {
             let bits = vec![LogicBit::One; width as usize];
-            Self { storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))), width, is_signed: false, is_real: false, is_fill: false }
+            Self {
+                storage: ValueStorage::Wide(Box::new(WidePlanes::from_bits(&bits))),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
         }
     }
 
@@ -3795,6 +5893,27 @@ impl Value {
         let num_bytes = self.width.div_ceil(8) as usize;
         let mut out: Vec<u8> = Vec::with_capacity(num_bytes);
         let mut started = false;
+        // String values carry no X/Z bits: read each byte straight from its
+        // value word. String building (`s = {s, x}`) converts the whole
+        // accumulated value on every append, so this runs per character.
+        if let ValueStorage::Wide(planes) = &self.storage
+            && planes.xz.iter().all(|&w| w == 0)
+        {
+            for bi in (0..num_bytes).rev() {
+                let mut byte = (planes.val[bi / 8] >> ((bi % 8) * 8)) as u8;
+                let w = self.width as usize - bi * 8;
+                if w < 8 {
+                    byte &= ((1u16 << w) - 1) as u8;
+                }
+                if byte != 0 {
+                    started = true;
+                }
+                if started {
+                    out.push(byte);
+                }
+            }
+            return out;
+        }
         // Whole bytes via the SWAR slice reader (word extraction) instead of
         // eight get_bit calls per byte — string values are wide (one byte per
         // char) and this ran per formatted UVM message.
@@ -3819,7 +5938,12 @@ impl Value {
     /// to one char (Latin-1, the inverse of `from_string`), so raw bytes
     /// above 0x7F survive a round-trip instead of becoming U+FFFD.
     pub fn to_sv_string(&self) -> String {
-        self.sv_string_bytes().into_iter().map(|b| b as char).collect()
+        let bytes = self.sv_string_bytes();
+        if bytes.is_ascii() {
+            // ASCII is already valid UTF-8 with one byte per char.
+            return String::from_utf8(bytes).unwrap_or_default();
+        }
+        bytes.into_iter().map(|b| b as char).collect()
     }
 
     /// Hex string representation
@@ -3832,10 +5956,38 @@ impl Value {
         self.to_bin()
     }
 
+    /// The value of the digits of an integer literal (`NumberLiteral::Integer`
+    /// text) at `width`. §5.7.1: a source literal never carries a sign (`-1`
+    /// is unary minus applied to `1`), but the elaborator writes a negative
+    /// value it substitutes or folds, such as a genvar (§27.4), as one
+    /// decimal token `-2`, which constant evaluation reads as negative. The
+    /// literal's cached value is not serialized, so a design loaded from the
+    /// design cache or an artifact evaluates that text again: read it as the
+    /// two's complement of the magnitude (`from_str_radix` leaves a sign to
+    /// the caller and reads it as x).
+    pub fn from_literal_text(s: &str, radix: u32, width: u32) -> Self {
+        match s.strip_prefix('-') {
+            Some(magnitude) if magnitude.bytes().next().is_some_and(|b| b.is_ascii_digit()) => {
+                Self::from_str_radix(magnitude, radix, width).negate()
+            }
+            _ => Self::from_str_radix(s, radix, width),
+        }
+    }
+
     /// Parse from a string with given radix (2, 8, 10, 16)
     pub fn from_str_radix(s: &str, radix: u32, width: u32) -> Self {
-        let s = s.trim().replace("_", "");
-        if s.contains('x') || s.contains('X') || s.contains('z') || s.contains('Z') || s.contains('?') {
+        let s = s.trim();
+        let s: std::borrow::Cow<str> = if s.contains('_') {
+            std::borrow::Cow::Owned(s.replace('_', ""))
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        };
+        if s.contains('x')
+            || s.contains('X')
+            || s.contains('z')
+            || s.contains('Z')
+            || s.contains('?')
+        {
             // XEZIM_X_LITERAL_TO_ZERO=1: coerce X/Z literals in source to 0,
             // matching Verilator's 2-state behavior. Useful for designs that
             // use `{N{1'bx}}` as a "don't care" assertion in case-mux defaults
@@ -3855,8 +6007,12 @@ impl Value {
                 //  - Z is high-impedance, semantically distinct from X
                 // Coercing them would break wildcard pattern matching in case
                 // statements that use `?` as "don't care" bits.
-                let cleaned: String = s.chars()
-                    .map(|c| match c { 'x'|'X' => '0', _ => c })
+                let cleaned: String = s
+                    .chars()
+                    .map(|c| match c {
+                        'x' | 'X' => '0',
+                        _ => c,
+                    })
                     .collect();
                 if !cleaned.contains('z') && !cleaned.contains('Z') && !cleaned.contains('?') {
                     return Self::from_str_radix(&cleaned, radix, width);
@@ -3866,7 +6022,9 @@ impl Value {
             // Parse with unknown bits
             let mut val = Self::zero(width);
             let bits_per_digit = match radix {
-                2 => 1, 8 => 3, 16 => 4,
+                2 => 1,
+                8 => 3,
+                16 => 4,
                 _ => {
                     // IEEE 1800-2017 §5.7.1: a decimal literal's value may be a
                     // SINGLE `x` or a SINGLE `z`/`?` (underscores already
@@ -3881,7 +6039,9 @@ impl Value {
                             b'x' | b'X' => return Self::new(width),
                             b'z' | b'Z' | b'?' => {
                                 let mut v = Self::zero(width);
-                                for b in 0..width as usize { v.set_bit(b, LogicBit::Z); }
+                                for b in 0..width as usize {
+                                    v.set_bit(b, LogicBit::Z);
+                                }
                                 return v;
                             }
                             _ => {}
@@ -3913,7 +6073,14 @@ impl Value {
                         if let Some(digit) = ch.to_digit(radix) {
                             for b in 0..bits_per_digit {
                                 if bit_pos + b < width as usize {
-                                    val.set_bit(bit_pos + b, if (digit >> b) & 1 == 1 { LogicBit::One } else { LogicBit::Zero });
+                                    val.set_bit(
+                                        bit_pos + b,
+                                        if (digit >> b) & 1 == 1 {
+                                            LogicBit::One
+                                        } else {
+                                            LogicBit::Zero
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -3944,10 +6111,16 @@ impl Value {
                 return Self::from_u64(v, width);
             }
             // Wide value: parse digit-by-digit for radices that are powers of 2.
-            let bits_per_digit = match radix { 2 => 1, 8 => 3, 16 => 4, _ => 0 };
+            let bits_per_digit = match radix {
+                2 => 1,
+                8 => 3,
+                16 => 4,
+                _ => 0,
+            };
             if bits_per_digit == 0 {
-                // Decimal wide number not supported here; fall back to zero.
-                return Self::zero(width);
+                // Decimal with no power-of-two digit decomposition: accumulate
+                // the digits rather than giving up and reading 0.
+                return Self::from_decimal_str(&s, width);
             }
             let mut val = Self::zero(width);
             for (i, ch) in s.chars().rev().enumerate() {
@@ -3955,12 +6128,93 @@ impl Value {
                 if let Some(digit) = ch.to_digit(radix) {
                     for b in 0..bits_per_digit {
                         if bit_pos + b < width as usize {
-                            val.set_bit(bit_pos + b, if (digit >> b) & 1 == 1 { LogicBit::One } else { LogicBit::Zero });
+                            val.set_bit(
+                                bit_pos + b,
+                                if (digit >> b) & 1 == 1 {
+                                    LogicBit::One
+                                } else {
+                                    LogicBit::Zero
+                                },
+                            );
                         }
                     }
                 }
             }
             val
+        }
+    }
+
+    /// Parse an unsigned decimal magnitude into a `Value` of `width`.
+    ///
+    /// `from_str_radix` hands this whatever its `u64::from_str_radix` fast
+    /// path rejects — a decimal literal too wide for `u64`, or simply wider
+    /// than the destination. Radix 2/8/16 read their bits straight out of the
+    /// digits; decimal has no such decomposition, so the value is built as
+    /// little-endian u64 limbs by multiply-accumulate and truncated to `width`
+    /// on the way in. That truncation is the mod-2^`width` wrap §5.7.1
+    /// prescribes for an oversized literal, and it is what makes the u128
+    /// accumulator case exact rather than merely wrapping: reducing mod 2^128
+    /// and then mod 2^`width` is the same as reducing once, because `width`
+    /// never exceeds 128 there.
+    ///
+    /// A string with no digits in it, or with anything besides `[0-9]`, is
+    /// malformed and reads all-X — the answer `from_str_radix`'s
+    /// malformed-decimal branch already gives. The narrow path rejects those
+    /// inputs outright, so answering the same way here keeps `'d12ab` from
+    /// quietly reading as `12` into a 160-bit destination while it reads X
+    /// into a 32-bit one. A leading `+` is tolerated because
+    /// `u64::from_str_radix` tolerates one — the two paths must not disagree
+    /// about the same text. A leading `-` is rejected outright: the callers
+    /// that accept a sign (`$sscanf`, `$value$plusargs`) peel it off and apply
+    /// it at the destination width themselves, so `-5` arriving here is a
+    /// caller bug, and answering `5` is the one reply that would hide it.
+    fn from_decimal_str(s: &str, width: u32) -> Value {
+        let width = Self::cap_width(width);
+        let digits = s.strip_prefix('+').unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Self::new(width);
+        }
+        if width <= 128 {
+            let mut acc: u128 = 0;
+            for b in digits.bytes() {
+                acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as u128);
+            }
+            if width <= 64 {
+                return Self::from_u64(acc as u64, width);
+            }
+            return Self::from_u128(acc, width);
+        }
+        // Wider than the accumulator: exactly one pass over the digits,
+        // limbs = limbs * 10 + digit. The limb vector is sized to `width`, so
+        // a carry out of the top word is the truncation and is dropped, and a
+        // forty-digit literal costs no more than a short one.
+        let mut limbs = vec![0u64; WidePlanes::nwords(width)];
+        for b in digits.bytes() {
+            let mut carry = 0u64;
+            for w in limbs.iter_mut() {
+                let prod = (*w as u128) * 10 + carry as u128;
+                *w = prod as u64;
+                carry = (prod >> 64) as u64;
+            }
+            let mut carry = (b - b'0') as u64;
+            for w in limbs.iter_mut() {
+                let sum = (*w as u128) + carry as u128;
+                *w = sum as u64;
+                carry = (sum >> 64) as u64;
+                // Remaining words are unchanged.
+                if carry == 0 {
+                    break;
+                }
+            }
+        }
+        // Mirror the storage split every other constructor makes: an
+        // `Inline` and a `Wide` holding the same bits are never `==`.
+        Value {
+            storage: ValueStorage::Wide(Box::new(WidePlanes::from_val_words(&limbs, width))),
+            width,
+            is_signed: false,
+            is_real: false,
+            is_fill: false,
         }
     }
 
@@ -3983,7 +6237,10 @@ impl Value {
                             val_bits: (*val_bits >> index) & 1,
                             xz_bits: (*xz_bits >> index) & 1,
                         },
-                        width: 1, is_signed: false, is_real: false, is_fill: false,
+                        width: 1,
+                        is_signed: false,
+                        is_real: false,
+                        is_fill: false,
                     };
                 }
             }
@@ -4001,7 +6258,10 @@ impl Value {
                                 val_bits: code & 1,
                                 xz_bits: (code >> 1) & 1,
                             },
-                            width: 1, is_signed: false, is_real: false, is_fill: false,
+                            width: 1,
+                            is_signed: false,
+                            is_real: false,
+                            is_fill: false,
                         };
                     }
                 }
@@ -4023,8 +6283,14 @@ impl Value {
         // one step instead of a constructor plus a read-modify-write.
         let code = self.get_bit_code(index) as u64;
         Value {
-            storage: ValueStorage::Inline { val_bits: code & 1, xz_bits: (code >> 1) & 1 },
-            width: 1, is_signed: false, is_real: false, is_fill: false,
+            storage: ValueStorage::Inline {
+                val_bits: code & 1,
+                xz_bits: (code >> 1) & 1,
+            },
+            width: 1,
+            is_signed: false,
+            is_real: false,
+            is_fill: false,
         }
     }
 
@@ -4042,14 +6308,22 @@ impl Value {
     pub fn range_select(&self, left: usize, right: usize) -> Value {
         if let ValueStorage::Inline { val_bits, xz_bits } = self.storage {
             if !self.is_fill {
-                let (lo, hi) = if left >= right { (right, left) } else { (left, right) };
+                let (lo, hi) = if left >= right {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
                 // `hi < self.width` implies the whole select is in range, so
                 // §11.5.1's x-on-overrun rule cannot fire; `hi < 64` keeps the
                 // shift in range and bounds `width` at 64 (no overflow in
                 // `hi - lo + 1`).
                 if hi < 64 && hi < self.width as usize {
                     let width = hi - lo + 1;
-                    let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                    let mask = if width == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << width) - 1
+                    };
                     return Value {
                         storage: ValueStorage::Inline {
                             val_bits: (val_bits >> lo) & mask,
@@ -4057,7 +6331,8 @@ impl Value {
                         },
                         width: width as u32,
                         is_signed: false,
-                        is_real: false, is_fill: false,
+                        is_real: false,
+                        is_fill: false,
                     };
                 }
             }
@@ -4097,21 +6372,48 @@ impl Value {
     /// output bit whose source index is <0 or >=width reads x. `is_fill`
     /// values replicate their bit 0 into any position instead.
     pub fn range_select_signed(&self, hi: i64, lo: i64) -> Value {
-        let width = (hi - lo + 1).max(0);
-        if width == 0 {
+        let span = hi as i128 - lo as i128 + 1;
+        if span <= 0 {
             return Value::zero(0);
         }
-        let width = width as usize;
-        let mut result = Value::new(width as u32); // starts all-x
-        let w = self.width as i64;
-        for j in 0..width {
-            let src = lo + j as i64;
-            if self.is_fill {
-                result.set_bit(j, self.get_bit(0));
-            } else if src >= 0 && src < w {
-                result.set_bit(j, self.get_bit(src as usize));
-            }
-            // otherwise leave x
+        // Dynamic indices can underflow before reaching this helper. Keep the
+        // result bounded just like the unsigned slow path; otherwise a single
+        // malformed select can walk billions of positions even though Value's
+        // constructor has already clamped its allocation.
+        let width = if span > Self::MAX_WIDTH as i128 {
+            self.width.max(1) as usize
+        } else {
+            span as usize
+        };
+        if self.is_fill {
+            return self.fill_at(width as u32);
+        }
+
+        let source_width = self.width as i64;
+        if lo >= 0 && hi < source_width {
+            return self.range_select(hi as usize, lo as usize);
+        }
+
+        let mut result = Value::new(width as u32); // out-of-range bits stay x
+        let valid_lo = lo.max(0);
+        let valid_hi = hi.min(source_width - 1);
+        if valid_lo > valid_hi {
+            return result;
+        }
+
+        let dst_start = (valid_lo as i128 - lo as i128) as usize;
+        let valid_width = (valid_hi - valid_lo + 1) as usize;
+        let src_start = valid_lo as usize;
+        for offset in (0..valid_width).step_by(64) {
+            let count = (valid_width - offset).min(64);
+            let (val_bits, xz_bits) = match &self.storage {
+                ValueStorage::Inline { val_bits, xz_bits } => (
+                    (*val_bits >> (src_start + offset)),
+                    (*xz_bits >> (src_start + offset)),
+                ),
+                ValueStorage::Wide(bits) => bits.extract64(src_start + offset, count),
+            };
+            result.splice_bits64(dst_start + offset, val_bits, xz_bits, count);
         }
         result
     }
@@ -4120,7 +6422,11 @@ impl Value {
     /// come back as 0; `range_select` overlays the §11.5.1 x-on-overrun rule.
     #[inline]
     fn range_select_zext(&self, left: usize, right: usize) -> Value {
-        let width = if left >= right { left - right + 1 } else { right - left + 1 };
+        let width = if left >= right {
+            left - right + 1
+        } else {
+            right - left + 1
+        };
         // LRM §11.5.1: out-of-range part-select bits read as X. A runtime index
         // that underflowed (`sig[v-1:0]` with `v` = 0 at time 0 → left ≈ u32::MAX)
         // requests a slice far beyond the source; building it would allocate a
@@ -4143,7 +6449,11 @@ impl Value {
             // Fall through to the generic get_bit loop, which returns Zero
             // for bits beyond `self.width` (LRM §11.5.1 out-of-range reads).
             if width <= 64 && lo < 64 {
-                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                let mask = if width == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
                 return Value {
                     storage: ValueStorage::Inline {
                         val_bits: (val_bits >> lo) & mask,
@@ -4151,7 +6461,8 @@ impl Value {
                     },
                     width: width as u32,
                     is_signed: false,
-                    is_real: false, is_fill: false,
+                    is_real: false,
+                    is_fill: false,
                 };
             }
         }
@@ -4191,12 +6502,17 @@ impl Value {
                     storage: ValueStorage::Wide(Box::new(out)),
                     width: width as u32,
                     is_signed: false,
-                    is_real: false, is_fill: false,
+                    is_real: false,
+                    is_fill: false,
                 };
             }
             if width <= 64 {
                 // Plane extraction, same shape as slice_bits_swar.
-                let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                let mask = if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
                 let (wi, off) = (lo / 64, lo % 64);
                 let take = |plane: &[u64]| -> u64 {
                     let lo64 = plane.get(wi).copied().unwrap_or(0) >> off;
@@ -4213,7 +6529,8 @@ impl Value {
                     storage: ValueStorage::Inline { val_bits, xz_bits },
                     width: width as u32,
                     is_signed: false,
-                    is_real: false, is_fill: false,
+                    is_real: false,
+                    is_fill: false,
                 };
             }
         }
@@ -4267,9 +6584,18 @@ impl Value {
         // replace had to write `*self = other.clone()`; they can now use
         // `copy_from` and get the no-alloc benefit for free.
         match (&mut self.storage, &other.storage) {
-            (ValueStorage::Inline { val_bits: sv, xz_bits: sx },
-             ValueStorage::Inline { val_bits: ov, xz_bits: ox }) => {
-                *sv = *ov; *sx = *ox;
+            (
+                ValueStorage::Inline {
+                    val_bits: sv,
+                    xz_bits: sx,
+                },
+                ValueStorage::Inline {
+                    val_bits: ov,
+                    xz_bits: ox,
+                },
+            ) => {
+                *sv = *ov;
+                *sx = *ox;
             }
             (ValueStorage::Wide(sv), ValueStorage::Wide(ov)) => {
                 // Equal lengths (the norm — a signal keeps its width) copy
@@ -4295,6 +6621,47 @@ impl Value {
     }
 }
 
+/// A string key as stored inside a flat element name (`a[KEY]`): `[`, `]`
+/// and `\` become `\(`, `\)` and `\\`, so a name never holds a raw bracket
+/// inside a key (§7.8.1 allows any characters). Inverse: `decode_name_key`.
+pub fn encode_name_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if !key.bytes().any(|b| matches!(b, b'[' | b']' | b'\\')) {
+        return std::borrow::Cow::Borrowed(key);
+    }
+    let mut out = String::with_capacity(key.len() + 4);
+    for c in key.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '[' => out.push_str("\\("),
+            ']' => out.push_str("\\)"),
+            _ => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Inverse of `encode_name_key`.
+pub fn decode_name_key(seg: &str) -> std::borrow::Cow<'_, str> {
+    if !seg.contains('\\') {
+        return std::borrow::Cow::Borrowed(seg);
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut chars = seg.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('(') => out.push('['),
+            Some(')') => out.push(']'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 impl Value {
     /// Instance method concat: self ++ other (self is MSB side)
     pub fn concat_with(&self, other: &Value) -> Value {
@@ -4310,15 +6677,22 @@ impl Value {
         if width <= 64 {
             // Inline encoding: xz_bits marks X/Z, val_bits picks Z (1) vs X (0).
             Self {
-                storage: ValueStorage::Inline { val_bits: 0, xz_bits: Self::mask(width) },
+                storage: ValueStorage::Inline {
+                    val_bits: 0,
+                    xz_bits: Self::mask(width),
+                },
                 width,
-                is_signed: false, is_real: false, is_fill: false,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
         } else {
             Self {
                 storage: ValueStorage::Wide(Box::new(WidePlanes::filled(width, LogicBit::X))),
                 width,
-                is_signed: false, is_real: false, is_fill: false,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
         }
     }
@@ -4330,15 +6704,22 @@ impl Value {
             // For inline: xz_bits = all 1s (marks X/Z), val_bits = all 1s (Z vs X)
             let mask = Self::mask(width);
             Self {
-                storage: ValueStorage::Inline { val_bits: mask, xz_bits: mask },
+                storage: ValueStorage::Inline {
+                    val_bits: mask,
+                    xz_bits: mask,
+                },
                 width,
-                is_signed: false, is_real: false, is_fill: false,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
         } else {
             Self {
                 storage: ValueStorage::Wide(Box::new(WidePlanes::filled(width, LogicBit::Z))),
                 width,
-                is_signed: false, is_real: false, is_fill: false,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
             }
         }
     }
@@ -4375,3 +6756,150 @@ mod wide_probe_tests {
         assert_eq!(c.to_u128() & 0x7, 0b101);
     }
 }
+
+#[cfg(test)]
+mod scalar_code_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_code_tracks_all_four_states() {
+        let mut value = Value::zero(1);
+        for code in [1, 2, 3, 0] {
+            assert!(value.set_scalar_code(code));
+            assert_eq!(value.get_bit_code(0), code);
+            assert!(!value.set_scalar_code(code));
+        }
+    }
+}
+
+#[cfg(test)]
+mod packed_string_tests {
+    use super::*;
+
+    /// §6.16: strings pack bytes from right to left across storage words.
+    #[test]
+    fn string_packing_preserves_every_byte_and_width() {
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257] {
+            for latin1 in [false, true] {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| ((i * 73 + 19) % if latin1 { 256 } else { 128 }) as u8)
+                    .collect();
+                let text: String = bytes.iter().map(|&b| b as char).collect();
+                let value = Value::from_string(&text);
+                assert_eq!(value.width, (len * 8) as u32);
+                assert!(!value.is_signed && !value.is_real && !value.is_fill);
+                for (i, byte) in bytes.iter().rev().enumerate() {
+                    for bit in 0..8 {
+                        let expected = if byte & (1 << bit) == 0 {
+                            LogicBit::Zero
+                        } else {
+                            LogicBit::One
+                        };
+                        assert_eq!(value.get_bit(i * 8 + bit), expected);
+                    }
+                }
+                assert_eq!(value.to_sv_string(), text);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_string_preserves_embedded_and_trailing_nuls() {
+        let text = "\0abcdefg\0\u{ff}hijklmn\0";
+        let value = Value::from_string(text);
+        assert_eq!(value.width, text.chars().count() as u32 * 8);
+        assert_eq!(value.to_sv_string(), text.trim_start_matches('\0'));
+    }
+}
+
+#[cfg(test)]
+mod wide_arith_tests {
+    use super::*;
+
+    fn s(v: i64, w: u32) -> Value {
+        let mut x = Value::from_u64(v as u64, 64);
+        x.is_signed = true;
+        x.resize(w)
+    }
+
+    /// §11.4.2/§11.4.4: arithmetic and relational operators on operands
+    /// wider than 128 bits keep every bit (expectations cross-checked
+    /// against the reference simulator).
+    #[test]
+    fn arithmetic_past_128_bits() {
+        let w = 200;
+        let one = s(1, w);
+        let a = one.shift_left(&Value::from_u64(150, 32));
+        let b = s(3, w).shift_left(&Value::from_u64(140, 32));
+        assert_eq!(
+            a.add(&b).to_hex_string(),
+            "00000000000040300000000000000000000000000000000000"
+        );
+        assert_eq!(
+            b.sub(&a).to_dec_string(),
+            "-1423066302981235389219248022273373568600375296"
+        );
+        let m = one
+            .shift_left(&Value::from_u64(70, 32))
+            .mul(&s(3, w).shift_left(&Value::from_u64(70, 32)));
+        assert_eq!(
+            m.to_hex_string(),
+            "00000000000000300000000000000000000000000000000000"
+        );
+        let n = s(7, w).shift_left(&Value::from_u64(130, 32)).negate();
+        assert_eq!(
+            n.div(&s(3, w)).to_dec_string(),
+            "-3175968757928758992324829669363169973589"
+        );
+        assert_eq!(n.modulo(&s(3, w)).to_dec_string(), "-1");
+        assert_eq!(s(0, w).sub(&s(1, w)).to_dec_string(), "-1");
+        assert_eq!(
+            s(-1, 4096).mul(&s(3, 32).resize(4096)).to_dec_string(),
+            "-3"
+        );
+        assert_eq!(
+            s(2, w).power(&Value::from_u64(150, 32)).to_hex_string(),
+            a.to_hex_string()
+        );
+        assert_eq!(a.less_than(&b).to_u64(), Some(0));
+        assert_eq!(b.less_than(&a).to_u64(), Some(1));
+        assert_eq!(a.negate().less_than(&b).to_u64(), Some(1));
+        assert_eq!(a.less_equal(&a).to_u64(), Some(1));
+        let mut ua = Value::from_u64(1, w).shift_left(&Value::from_u64(199, 32));
+        ua = ua.add(&Value::from_u64(12345, w));
+        let ub = Value::from_u64(1000, w);
+        assert_eq!(
+            ua.div(&ub).to_dec_string(),
+            "803469022129495137770981046170581301261101496891396417663"
+        );
+        assert_eq!(ua.modulo(&ub).to_dec_string(), "33");
+        assert_eq!(ub.less_than(&ua).to_u64(), Some(1));
+        assert!(ua.div(&Value::zero(w)).has_xz());
+    }
+    /// §11.8.1: unary minus retains signedness at inline and wide widths.
+    #[test]
+    fn unary_minus_preserves_operand_type() {
+        for w in [1, 8, 64, 65, 200] {
+            for signed in [false, true] {
+                let mut v = Value::from_u64(1, w);
+                v.is_signed = signed;
+                let result = v.negate();
+                assert_eq!(result.width, w);
+                assert_eq!(result.is_signed, signed);
+                assert_eq!(result, {
+                    let mut r = Value::ones(w);
+                    r.is_signed = signed;
+                    r
+                });
+                let mut x = Value::new(w);
+                x.is_signed = signed;
+                assert_eq!(x.negate().is_signed, signed);
+                assert!(x.negate().has_xz());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "value_real_fill_tests.rs"]
+mod real_fill_tests;

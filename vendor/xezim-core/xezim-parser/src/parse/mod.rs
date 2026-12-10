@@ -1,19 +1,35 @@
 //! Recursive descent parser for SystemVerilog IEEE 1800-2017/2023.
 
-mod helpers;
-mod types;
-mod expressions;
-mod statements;
 mod declarations;
+mod expressions;
+mod helpers;
 mod items;
+mod lets;
+mod statements;
+mod types;
 
-use crate::ast::*;
 use crate::ast::decl::{ModuleItem, PackageItem};
-use crate::lexer::token::{Token, TokenKind};
+use crate::ast::*;
 use crate::diagnostics::Diagnostic;
+use crate::lexer::stream::TokenStream;
+use crate::lexer::token::{Token, TokenKind};
+use items::ConstraintPos;
 
-pub struct Parser {
-    tokens: Vec<Token>,
+/// Finish an owned syntax list before its AST is published. A fresh buffer
+/// releases spare storage even when the allocator would keep a shrunk one.
+fn compact_syntax_list<T>(mut items: Vec<T>) -> Vec<T> {
+    if items.len() == items.capacity() || std::mem::size_of::<T>() == 0 {
+        return items;
+    }
+    let mut compact = Vec::with_capacity(items.len());
+    compact.append(&mut items);
+    compact
+}
+
+pub struct Parser<'a> {
+    // §22.8 directive transitions in source order, consumed outside the grammar.
+    default_net_pulls: Vec<(usize, Option<crate::ast::types::NetType>)>,
+    tokens: TokenStream<'a>,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
     /// IEEE 1800-2017 §12.6: `.name` pattern bindings collected while parsing a
@@ -22,11 +38,28 @@ pub struct Parser {
     /// variable declarations so the binding is in scope in the matched
     /// statement. Drained at each consumption point.
     pending_pattern_bindings: Vec<Identifier>,
+    /// Indices of the generate loops of the design element being parsed that
+    /// do not declare `genvar` in their header.
+    pub(super) plain_loop_vars: Vec<Identifier>,
     /// IEEE 1800-2017 §16.9: true while parsing a property/sequence body, so
     /// the keyword sequence operators `and`/`or` are recognised as binary SVA
     /// operators. Outside this context `or` stays an event-list separator
     /// (`@(a or b)`) and `and` a gate primitive, so the flag is essential.
     in_sva_seq: bool,
+    /// §16.7: the next primary is a `##` cycle-delay count, a constant
+    /// primary: a name followed by `(` there is the count, and the
+    /// parenthesis starts the next sequence (`##N (x)`), not a call.
+    sva_delay_count: bool,
+    /// Parsing a function or task prototype's ports, where a formal's name
+    /// may be omitted (A.2.7 footnote 28).
+    prototype_ports: bool,
+    /// The items of the cross whose bin selects are being parsed, so
+    /// `binsof` can name a hierarchical item (XEZIM_RELAX_CROSS_HIER_ITEM).
+    cross_items: Vec<String>,
+    /// The classes of this file so far, for the strict inheritance checks.
+    pub(super) class_infos: Vec<ClassInfo>,
+    /// `pure constraint` names of the class being parsed.
+    pub(super) pure_constraints: Vec<String>,
     /// True while parsing the expression of a CONSTRAINT item, so the
     /// parenthesized-primary parser accepts the nonstandard-but-tolerated
     /// `( expr dist { ... } )` form (§18.5.4; a reference simulator warns
@@ -34,125 +67,395 @@ pub struct Parser {
     pub(super) in_constraint: bool,
     /// The dist body captured by that paren form, handed back to
     /// `parse_constraint_item` once the enclosing expression finishes.
-    pub(super) pending_paren_dist:
-        Vec<(Vec<crate::ast::decl::ConstraintRange>, Vec<Option<crate::ast::decl::DistWeight>>)>,
+    pub(super) pending_paren_dist: Vec<(
+        Vec<crate::ast::decl::ConstraintRange>,
+        Vec<Option<crate::ast::decl::DistWeight>>,
+    )>,
+    /// Extra module items produced while parsing another one (a `specparam`
+    /// inside a specify block), appended right after it by the item loops.
+    pub(super) pending_module_items: Vec<ModuleItem>,
+    /// Nesting depth of generate regions/blocks being parsed. A generate item
+    /// is a `module_or_generate_item` (§A.1.4), which excludes `specparam`
+    /// and module declarations.
+    pub(super) generate_depth: u32,
+    /// Port expressions of the non-ANSI port list just parsed (`.a(b[3:0])`,
+    /// `{a, b}`, `a[7:0]`), by position in that list. The enclosing module
+    /// declaration lowers them once its body is parsed.
+    pub(super) port_exprs: Vec<(usize, crate::ast::expr::Expression)>,
+    /// §11.13: the enclosing scopes and the lets each declares, innermost
+    /// last (see `lets.rs`), and how many lets they hold in all.
+    pub(super) let_scopes: Vec<lets::LetScope>,
+    pub(super) let_live: usize,
+    /// §18.17.7: the productions of the randsequence rule being parsed. A
+    /// code block of the rule reads each as an implicit variable.
+    pub(super) rs_values: Vec<String>,
 }
 
-impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, diagnostics: Vec::new(),
-               pending_pattern_bindings: Vec::new(),
-               in_sva_seq: false,
-               in_constraint: false,
-               pending_paren_dist: Vec::new() }
+impl<'a> Parser<'a> {
+    /// A.2.2.3 `delay_value ::= ... | 1step`: the lexer reads `1` and an
+    /// adjacent `step`. Right after `#` or inside `#( )` they are one delay
+    /// value, the global time precision (§3.14.3): rejoin them as the
+    /// identifier `1step`, which no source identifier can spell, so every
+    /// delay form (`#1step;`, `a = #1step b;`, `assign #1step y = x;`, a gate
+    /// delay, a clocking skew) reads it alike. Anywhere else (`x = 1step;`)
+    /// they stay apart, an error. It was a delay of 1 and a stray `step`
+    /// (#615).
+    fn join_one_step(mut tokens: TokenStream<'a>) -> TokenStream<'a> {
+        let joinable = |i: usize| {
+            let tok = tokens[i];
+            let next = tokens[i + 1];
+            tok.kind == TokenKind::IntegerLiteral
+                && tok.raw_len() == 1
+                && next.kind == TokenKind::Identifier
+                && next.raw_len() == 4
+                && tokens.span(next).start == tokens.span(tok).end
+                && tokens.text(tok) == "1"
+                && tokens.text(next) == "step"
+                && (tokens[i - 1].kind == TokenKind::Hash
+                    || (tokens[i - 1].kind == TokenKind::LParen
+                        && i >= 2
+                        && tokens[i - 2].kind == TokenKind::Hash
+                        && tokens.get(i + 2).is_some_and(|t| t.kind == TokenKind::RParen))
+                    // xezim canonicalizes `a = #d b;` to the internal call
+                    // `$__xz_intra_delay(d, b)` before parsing.
+                    || (tokens[i - 1].kind == TokenKind::LParen
+                        && i >= 2
+                        && tokens[i - 2].kind == TokenKind::SystemIdentifier
+                        && tokens[i - 2].raw_len() == 17
+                        && tokens.text_at(i - 2) == "$__xz_intra_delay"
+                        && tokens.get(i + 2).is_some_and(|t| t.kind == TokenKind::Comma)))
+        };
+        let joins: Vec<usize> = (1..tokens.len().saturating_sub(1))
+            .filter(|&i| joinable(i))
+            .collect();
+        if joins.is_empty() {
+            return tokens;
+        }
+        // One pass: removing each `step` in place shifted the whole tail.
+        let long_ends = tokens.take_long_ends();
+        let mut out = TokenStream::with_long_ends(tokens.source(), long_ends)
+            .with_span_base(tokens.span_base());
+        let mut ji = 0usize;
+        let mut i = 0usize;
+        let n = tokens.len();
+        while i < n {
+            tokens.release_before(i);
+            if ji < joins.len() && joins[ji] == i {
+                ji += 1;
+                let tok = tokens[i];
+                // Adjacent `"1"` and `"step"` slice as `"1step"` (CLOCKING_ONE_STEP).
+                out.push_raw(Token::from_raw(
+                    TokenKind::Identifier,
+                    tok.start() as u32,
+                    5,
+                ));
+                i += 2;
+            } else {
+                out.push_raw(tokens[i]);
+                i += 1;
+            }
+        }
+        out.finish();
+        out
     }
 
-    pub fn diagnostics(&self) -> &[Diagnostic] { &self.diagnostics }
+    pub fn new(tokens: TokenStream<'a>) -> Self {
+        crate::record_reference_census(&tokens);
+        let tokens = Self::join_one_step(tokens);
+        let (tokens, default_net_pulls) = Self::take_default_net_pulls(tokens);
+        let mut parser = Self::new_sub(tokens);
+        parser.default_net_pulls = default_net_pulls;
+        parser
+    }
+
+    /// Drop each `` `default_nettype `` directive and its net type token,
+    /// keeping where it stands and whether it names a pull (tri0/tri1).
+    fn take_default_net_pulls(
+        mut tokens: TokenStream<'a>,
+    ) -> (TokenStream<'a>, Vec<(usize, Option<crate::ast::types::NetType>)>) {
+        let is_directive = |tokens: &TokenStream<'a>, tok: Token| {
+            tok.kind == TokenKind::Directive && tokens.text(tok) == "`default_nettype"
+        };
+        if !tokens.iter().any(|tok| is_directive(&tokens, tok)) {
+            return (tokens, Vec::new());
+        }
+        let mut default_net_pulls = Vec::new();
+        let long_ends = tokens.take_long_ends();
+        let mut out = TokenStream::with_long_ends(tokens.source(), long_ends)
+            .with_span_base(tokens.span_base());
+        let mut after_directive = false;
+        for i in 0..tokens.len() {
+            tokens.release_before(i);
+            let tok = tokens[i];
+            if after_directive {
+                after_directive = false;
+                let net = match tok.kind {
+                    TokenKind::KwTri0 => Some(crate::ast::types::NetType::Tri0),
+                    TokenKind::KwTri1 => Some(crate::ast::types::NetType::Tri1),
+                    TokenKind::Eof => {
+                        out.push_raw(tok);
+                        continue;
+                    }
+                    _ => None,
+                };
+                default_net_pulls.push((tokens.span(tok).start, net));
+                continue;
+            }
+            after_directive = is_directive(&tokens, tok);
+            if !after_directive {
+                out.push_raw(tok);
+            }
+        }
+        out.finish();
+        (out, default_net_pulls)
+    }
+
+    pub(super) fn new_sub(tokens: TokenStream<'a>) -> Self {
+        Self {
+            default_net_pulls: Vec::new(),
+            tokens,
+            pos: 0,
+            diagnostics: Vec::new(),
+            pending_pattern_bindings: Vec::new(),
+            plain_loop_vars: Vec::new(),
+            in_sva_seq: false,
+            sva_delay_count: false,
+            prototype_ports: false,
+            cross_items: Vec::new(),
+            class_infos: Vec::new(),
+            pure_constraints: Vec::new(),
+            in_constraint: false,
+            pending_paren_dist: Vec::new(),
+            pending_module_items: Vec::new(),
+            generate_depth: 0,
+            port_exprs: Vec::new(),
+            let_scopes: Vec::new(),
+            let_live: 0,
+            rs_values: Vec::new(),
+        }
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
 
     pub fn has_errors(&self) -> bool {
-        self.diagnostics.iter().any(|d| d.severity == crate::diagnostics::Severity::Error)
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == crate::diagnostics::Severity::Error)
     }
 
     /// source_text ::= { description }
     pub fn parse_source_text(&mut self) -> SourceText {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let mut descriptions = Vec::new();
         while !self.at(TokenKind::Eof) {
             let before = self.pos;
-            if let Some(desc) = self.parse_description() {
-                descriptions.push(desc);
-            } else if self.pos == before {
-                // No progress AND nothing produced — genuinely stuck.
-                self.error(format!("unexpected token: {:?}", self.current().text));
+            let desc = self.parse_description();
+            if self.pos == before {
+                // No progress — genuinely stuck, whether or not it produced a
+                // Description (a Some(..) from a branch that consumed nothing
+                // would otherwise loop forever). Force progress.
+                let text = self.current_text().into_owned();
+                self.error(format!("unexpected token: {:?}", text));
                 self.bump();
+                self.release_consumed_tokens();
+                continue;
             }
+            if let Some(desc) = desc {
+                descriptions.push(desc);
+            }
+            self.release_consumed_tokens();
             // A None that advanced (e.g. a stray top-level `;` consumed by the
             // Semicolon arm) is a clean skip, not an error.
         }
-        SourceText { descriptions, span: self.span_from(start) }
+        if crate::strict_checks() {
+            self.check_pure_constraints();
+        }
+        SourceText {
+            descriptions,
+            span: self.span_from(start),
+        }
     }
 
-    /// Parse the simple `bind <target> <bind_mod> <inst>(<ports>);` form
-    /// (IEEE 1800-2023 §23.11). The `bind` keyword must already have been
-    /// consumed. Used at both compilation-unit scope (→ `Description::Bind`)
-    /// and as a module item (→ `ModuleItem::Bind`). On a shape the heuristic
-    /// doesn't handle (instance selector, multi-target, etc.) it rewinds and
-    /// swallows to the next `;`, returning `None`.
-    pub(super) fn try_bind_directive(&mut self) -> Option<crate::ast::decl::BindDirective> {
-        let start_byte = self.current().span.start;
-        let restart = self.pos;
-        let target = self.parse_identifier();
-        // §23.11 bind_target_instance: a dotted instance path selects ONE
-        // instance instead of every instance of a module. The colon form
-        // (`bind <mod> : <path> [, <path>]* <binder> ...`) lists explicit
-        // target instances of that module.
-        let mut target_path: Vec<crate::ast::Identifier> = Vec::new();
-        let mut extra_paths: Vec<Vec<crate::ast::Identifier>> = Vec::new();
-        if self.at(TokenKind::Dot) {
-            target_path.push(target.clone());
-            while self.eat(TokenKind::Dot).is_some() {
-                target_path.push(self.parse_identifier());
+    /// §18.5.2: a non-abstract class (a) declares no `pure constraint` of
+    /// its own, and (b) implements every pure constraint it inherits. A
+    /// chain through a class of another file is not followed.
+    fn check_pure_constraints(&mut self) {
+        let find = |n: &str| self.class_infos.iter().find(|c| c.name.name == n);
+        let mut errs = Vec::new();
+        for c in self
+            .class_infos
+            .iter()
+            .filter(|c| !c.is_virtual && !c.is_interface)
+        {
+            // (a) §18.5.2: "It shall be an error to declare a pure
+            // constraint in a non-abstract class." A pure declaration creates
+            // an obligation for a concrete subclass.
+            if let Some(n) = c.pure_constraints.first() {
+                errs.push(Diagnostic::error(
+                    format!(
+                        "pure constraint '{n}' must be declared in a virtual \
+                         (abstract) class, not a non-abstract class '{}' \
+                         (IEEE 1800-2017 §18.5.2)",
+                        c.name.name
+                    ),
+                    c.name.span,
+                ));
+                continue;
             }
-        } else if self.at(TokenKind::Colon) {
-            self.bump();
-            loop {
-                let mut path: Vec<crate::ast::Identifier> = Vec::new();
-                path.push(self.parse_identifier());
-                while self.eat(TokenKind::Dot).is_some() {
-                    path.push(self.parse_identifier());
-                }
-                if target_path.is_empty() {
-                    target_path = path;
-                } else {
-                    extra_paths.push(path);
-                }
-                if self.eat(TokenKind::Comma).is_none() {
+            // (b) §18.5.2: "It shall be an error if a non-abstract class does
+            // not have an implementation of every pure constraint that it
+            // inherits."
+            let mut pure: Vec<&str> = Vec::new();
+            let mut defined: Vec<&str> = c.constraints.iter().map(|s| s.as_str()).collect();
+            let mut cur = c.bases.first().map(|b| b.0.as_str());
+            let mut complete = true;
+            for _ in 0..32 {
+                let Some(b) = cur else { break };
+                let Some(bi) = find(b) else {
+                    complete = false;
                     break;
-                }
+                };
+                pure.extend(bi.pure_constraints.iter().map(|s| s.as_str()));
+                defined.extend(bi.constraints.iter().map(|s| s.as_str()));
+                cur = bi.bases.first().map(|b| b.0.as_str());
             }
+            if complete && let Some(n) = pure.iter().find(|n| !defined.contains(n)) {
+                errs.push(Diagnostic::error(
+                    format!(
+                        "class '{}' does not implement the inherited pure constraint '{n}' \
+                         (IEEE 1800-2017 §18.5.2)",
+                        c.name.name
+                    ),
+                    c.name.span,
+                ));
+            }
+        }
+        self.diagnostics.extend(errs);
+    }
+
+    /// §23.11: bind targets retain constant selects until elaboration, at
+    /// both compilation-unit and module scope.
+    pub(super) fn try_bind_directive(&mut self) -> Option<crate::ast::decl::BindDirective> {
+        let start_byte = self.current_span().start;
+        let restart = self.pos;
+        let first = self.parse_bind_path();
+        let target = first.first()?.name.clone();
+        let mut target_path = Vec::new();
+        let mut extra_paths = Vec::new();
+        if self.eat(TokenKind::Colon).is_some() {
+            target_path = self.parse_bind_path();
+            while self.eat(TokenKind::Comma).is_some() {
+                extra_paths.push(self.parse_bind_path());
+            }
+        } else if first.len() > 1 || !first[0].selects.is_empty() {
+            target_path = first;
         }
         let bind_mod = self.parse_identifier();
-        if self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
-            let inst_start = self.current().span.start;
-            let iname = self.parse_identifier();
-            let dims = self.parse_unpacked_dimensions();
-            let conns = self.parse_port_connections();
-            if self.at(TokenKind::Semicolon) {
-                self.bump();
-                let span = self.span_from(start_byte);
-                let instance = crate::ast::decl::HierarchicalInstance {
-                    name: iname,
-                    dimensions: dims,
-                    connections: conns,
-                    span: self.span_from(inst_start),
-                };
-                let instantiation = crate::ast::decl::ModuleInstantiation {
-                    module_name: bind_mod,
-                    params: None,
-                    instances: vec![instance],
-                    span,
-                };
-                return Some(crate::ast::decl::BindDirective {
-                    target_module: target,
-                    target_path,
-                    extra_paths,
-                    instantiation,
-                    span,
-                });
+        // `bind dut harness #(.N(N)) v_h (.*);` — the parameter value
+        // assignment used to make this routine give up, and the caller
+        // turned the whole directive into a silent `Null` item: the harness
+        // was never instantiated and every hierarchical call into it was a
+        // no-op.
+        let bind_params = self.parse_instantiation_params();
+        // §23.11: the bind instantiation is an ordinary instantiation, so it
+        // can name several instances, `bind t c a(), b();`. Only the first
+        // was read, and the comma then dropped the whole directive.
+        let mut instances = Vec::new();
+        let mut complete = false;
+        while self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
+            let inst_start = self.current_span().start;
+            let name = self.parse_identifier();
+            let dimensions = self.parse_unpacked_dimensions();
+            let connections = self.parse_port_connections();
+            instances.push(crate::ast::decl::HierarchicalInstance {
+                decl: crate::ast::binding::Bound::UNSET,
+                name,
+                dimensions,
+                connections,
+                gen_indices: Vec::new(),
+                span: self.span_from(inst_start),
+            });
+            if self.eat(TokenKind::Comma).is_none() {
+                complete = true;
+                break;
             }
         }
-        // Heuristic parse failed — rewind and swallow until the next ';'.
+        // `complete` is false when a comma was not followed by an instance.
+        if complete && self.at(TokenKind::Semicolon) {
+            self.bump();
+            let span = self.span_from(start_byte);
+            let instantiation = crate::ast::decl::ModuleInstantiation {
+                module_name: bind_mod,
+                params: bind_params,
+                instances,
+                scope: None,
+                span,
+            };
+            return Some(crate::ast::decl::BindDirective {
+                target_module: target,
+                target_path,
+                extra_paths,
+                gen_scope: String::new(),
+                instantiation,
+                span,
+            });
+        }
+        // Not a bind directive this parser reads. Report it rather than drop
+        // it silently, then rewind and swallow until the next ';'.
+        self.error("bind directive not understood: expected a bind target, a module name and instances (IEEE 1800-2017 §23.11)");
         self.pos = restart;
         let mut depth_paren = 0i32;
         while !self.at(TokenKind::Eof) {
             match self.current_kind() {
-                TokenKind::LParen => { depth_paren += 1; self.bump(); }
-                TokenKind::RParen => { depth_paren -= 1; self.bump(); }
-                TokenKind::Semicolon if depth_paren <= 0 => { self.bump(); break; }
-                _ => { self.bump(); }
+                TokenKind::LParen => {
+                    depth_paren += 1;
+                    self.bump();
+                }
+                TokenKind::RParen => {
+                    depth_paren -= 1;
+                    self.bump();
+                }
+                TokenKind::Semicolon if depth_paren <= 0 => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    self.bump();
+                }
             }
         }
         None
+    }
+
+    fn parse_bind_path(&mut self) -> Vec<crate::ast::expr::HierPathSegment> {
+        let mut path = Vec::new();
+        loop {
+            // §23.11/§23.8: an absolute bind path may start at $root.
+            let name = if path.is_empty()
+                && self.at(TokenKind::SystemIdentifier)
+                && self.current_text() == "$root"
+            {
+                let token = self.bump();
+                crate::ast::Identifier {
+                    name: "$root".into(),
+                    span: self.token_span(token),
+                }
+            } else {
+                self.parse_identifier()
+            };
+            let mut selects = Vec::new();
+            while self.eat(TokenKind::LBracket).is_some() {
+                selects.push(self.parse_expression());
+                self.expect(TokenKind::RBracket);
+            }
+            path.push(crate::ast::expr::HierPathSegment { name, selects });
+            if self.eat(TokenKind::Dot).is_none() {
+                break;
+            }
+        }
+        path
     }
 
     fn parse_description(&mut self) -> Option<Description> {
@@ -178,61 +481,96 @@ impl Parser {
                 self.expect(TokenKind::Semicolon);
                 self.parse_description()
             }
-            TokenKind::KwModule | TokenKind::KwMacromodule =>
-                Some(Description::Module(self.parse_module_declaration())),
+            // §33.4: a configuration (`config cfg; design work.top; ...
+            // endconfig`). xezim takes its tops from `-s` or the design and
+            // has no library mapping, so the declaration is read and set
+            // aside with a warning; it was a stream of "unexpected token"
+            // errors (#603).
+            TokenKind::KwConfig => {
+                let start = self.current_span().start;
+                self.bump(); // config
+                let name = if self.at(TokenKind::Identifier) {
+                    self.current_text().into_owned()
+                } else {
+                    String::new()
+                };
+                while !self.at(TokenKind::KwEndconfig) && !self.at(TokenKind::Eof) {
+                    self.bump();
+                }
+                if self.eat(TokenKind::KwEndconfig).is_some()
+                    && self.eat(TokenKind::Colon).is_some()
+                    && self.at(TokenKind::Identifier)
+                {
+                    self.bump();
+                }
+                self.diagnostics
+                    .push(crate::diagnostics::Diagnostic::warning(
+                        format!(
+                            "configuration '{name}' is ignored: xezim selects the design \
+                         top with -s and maps no libraries (IEEE 1800-2017 §33.4)"
+                        ),
+                        self.span_from(start),
+                    ));
+                None
+            }
+            TokenKind::KwModule | TokenKind::KwMacromodule => {
+                Some(Description::Module(self.parse_module_declaration()))
+            }
             // IEEE 1800-2017 §8.26: `interface class …` is a class, not a
             // module-style interface — route it to the class parser.
-            TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass =>
-                Some(Description::Class(self.parse_class_declaration())),
-            TokenKind::KwInterface =>
-                Some(Description::Interface(self.parse_interface_declaration())),
-            TokenKind::KwProgram =>
-                Some(Description::Program(self.parse_program_declaration())),
+            TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass => {
+                Some(Description::Class(self.parse_class_declaration()))
+            }
+            TokenKind::KwInterface => {
+                Some(Description::Interface(self.parse_interface_declaration()))
+            }
+            TokenKind::KwProgram => Some(Description::Program(self.parse_program_declaration())),
             // IEEE 1800-2017 §29 User-Defined Primitive. Parsed into a real
             // `Description::Udp` carrying the truth table; on any table-row it
             // cannot parse, `parse_primitive` emits a loud warning and falls
             // back to the historical empty-module stub for that UDP only.
             TokenKind::KwPrimitive => Some(self.parse_primitive()),
-            TokenKind::KwPackage =>
-                Some(Description::Package(self.parse_package_declaration())),
+            TokenKind::KwPackage => Some(Description::Package(self.parse_package_declaration())),
             TokenKind::KwNettype => {
                 if let Some(ModuleItem::NettypeDeclaration(n)) = self.parse_module_item() {
                     Some(Description::PackageItem(PackageItem::Nettype(n)))
-                } else { None }
+                } else {
+                    None
+                }
             }
-            TokenKind::KwClass =>
-                Some(Description::Class(self.parse_class_declaration())),
-            // IEEE 1800-2023 §19: a top-level (\$unit-scope) covergroup is
-            // legal. We parse it for syntax acceptance but don't surface it
-            // as a Description (no covergroup runtime hosted outside a
-            // class/module). The body is fully consumed up through
-            // `endgroup` plus optional label.
-            TokenKind::KwCovergroup => {
-                let _ = self.parse_covergroup_declaration();
-                self.parse_description()
-            }
+            TokenKind::KwClass => Some(Description::Class(self.parse_class_declaration())),
+            // §19.3: a covergroup declared at file ($unit) scope.
+            TokenKind::KwCovergroup => Some(Description::PackageItem(PackageItem::Covergroup(
+                self.parse_covergroup_declaration(),
+            ))),
             TokenKind::KwChecker => {
                 if let Some(ModuleItem::CheckerDeclaration(c)) = self.parse_module_item() {
                     Some(Description::PackageItem(PackageItem::Checker(c)))
-                } else { None }
+                } else {
+                    None
+                }
             }
-            TokenKind::KwVirtual if self.peek_kind() == TokenKind::KwClass =>
-                Some(Description::Class(self.parse_class_declaration())),
+            TokenKind::KwVirtual if self.peek_kind() == TokenKind::KwClass => {
+                Some(Description::Class(self.parse_class_declaration()))
+            }
             TokenKind::KwLet => {
                 if let Some(ModuleItem::LetDeclaration(l)) = self.parse_module_item() {
                     Some(Description::PackageItem(PackageItem::Let(l)))
-                } else { None }
+                } else {
+                    None
+                }
             }
-            TokenKind::KwTypedef =>
-                Some(Description::TypedefDecl(self.parse_typedef_declaration())),
+            TokenKind::KwTypedef => {
+                Some(Description::TypedefDecl(self.parse_typedef_declaration()))
+            }
             // IEEE 1800-2017 §3.12 / §6.20: compilation-unit ($unit) scope
             // `parameter`/`localparam` declarations. Surface them as a
             // PackageItem::Parameter so elaboration can hoist them into every
             // module (like $unit functions/tasks). Without this the top-level
             // `parameter int N = 1;` form was an "unexpected token".
-            TokenKind::KwParameter | TokenKind::KwLocalparam =>
-                Some(Description::PackageItem(PackageItem::Parameter(
-                    self.parse_parameter_decl_stmt()))),
+            TokenKind::KwParameter | TokenKind::KwLocalparam => Some(Description::PackageItem(
+                PackageItem::Parameter(self.parse_parameter_decl_stmt()),
+            )),
             TokenKind::KwImport => {
                 if self.peek_kind() == TokenKind::StringLiteral {
                     Some(Description::DPIImport(self.parse_dpi_import()))
@@ -245,7 +583,9 @@ impl Parser {
                     Some(Description::DPIExport(self.parse_dpi_export()))
                 } else {
                     self.bump();
-                    while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) { self.bump(); }
+                    while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
+                        self.bump();
+                    }
                     self.expect(TokenKind::Semicolon);
                     self.parse_description()
                 }
@@ -273,37 +613,64 @@ impl Parser {
                 self.bump();
                 let hid = self.parse_hierarchical_identifier();
                 let (class_name, constraint_name) = if hid.path.len() >= 2 {
-                    (hid.path[hid.path.len() - 2].name.name.clone(),
-                     hid.path[hid.path.len() - 1].name.name.clone())
+                    (
+                        hid.path[hid.path.len() - 2].name.name.clone(),
+                        hid.path[hid.path.len() - 1].name.name.clone(),
+                    )
                 } else {
-                    (String::new(),
-                     hid.path.last().map(|s| s.name.name.clone()).unwrap_or_default())
+                    (
+                        String::new(),
+                        hid.path
+                            .last()
+                            .map(|s| s.name.name.clone())
+                            .unwrap_or_default(),
+                    )
                 };
                 let mut items = Vec::new();
                 if self.at(TokenKind::LBrace) {
                     self.bump();
                     while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-                        items.push(self.parse_constraint_item());
+                        items.push(self.parse_constraint_item(ConstraintPos::BlockItem));
                     }
                     self.expect(TokenKind::RBrace);
                 }
-                if self.at(TokenKind::Semicolon) { self.bump(); }
+                if self.at(TokenKind::Semicolon) {
+                    self.bump();
+                }
                 if class_name.is_empty() {
                     self.parse_description()
                 } else {
-                    Some(Description::OutOfClassConstraint { class_name, constraint_name, items })
+                    Some(Description::OutOfClassConstraint {
+                        class_name,
+                        constraint_name,
+                        items,
+                    })
                 }
             }
-            TokenKind::KwTimeunit | TokenKind::KwTimeprecision =>
-                Some(Description::TimeunitsDecl(self.parse_timeunits_declaration())),
-            TokenKind::KwFunction =>
-                Some(Description::PackageItem(self.parse_package_item().unwrap())),
-            TokenKind::KwTask =>
-                Some(Description::PackageItem(self.parse_package_item().unwrap())),
-            TokenKind::Directive => { self.bump(); self.parse_description() }
+            TokenKind::KwTimeunit | TokenKind::KwTimeprecision => Some(Description::TimeunitsDecl(
+                self.parse_timeunits_declaration(),
+            )),
+            TokenKind::KwFunction => {
+                Some(Description::PackageItem(self.parse_package_item().unwrap()))
+            }
+            TokenKind::KwTask => Some(Description::PackageItem(self.parse_package_item().unwrap())),
+            // §3.12.1, A.1.11: a property or sequence declaration is a
+            // package item, so it may sit at compilation-unit scope (#653).
+            TokenKind::KwProperty | TokenKind::KwSequence => {
+                self.parse_package_item().map(Description::PackageItem)
+            }
+            TokenKind::Directive => {
+                if !self.recover_undefined_macro() {
+                    self.bump();
+                }
+                self.parse_description()
+            }
             // Stray top-level `;` — e.g. `endmodule;` (an empty
             // compilation-unit item, §A.1.2). Skip and continue.
-            TokenKind::Semicolon => { self.bump(); self.parse_description() }
+            TokenKind::Semicolon => {
+                self.bump();
+                self.parse_description()
+            }
             _ => {
                 // Compilation-unit ($unit) scope data declaration like
                 // `string label = "...";`. Surface it as a PackageItem::Data so
@@ -318,17 +685,42 @@ impl Parser {
                 // the guard only admitted builtin type keywords, leaving
                 // `rw_tr q[$];` as an unexpected token.
                 let is_user_type_decl = self.at(TokenKind::Identifier)
-                    && matches!(self.peek_kind(),
-                        TokenKind::Identifier | TokenKind::DoubleColon
-                        | TokenKind::Hash | TokenKind::LBracket);
+                    && matches!(
+                        self.peek_kind(),
+                        TokenKind::Identifier
+                            | TokenKind::DoubleColon
+                            | TokenKind::Hash
+                            | TokenKind::LBracket
+                    );
                 // §A.2.1.3: a data_declaration may carry an explicit LIFETIME
                 // (`static int n = 0;`). `parse_data_declaration` already eats
                 // it, but this guard did not admit one, so a $unit-scope
                 // `static`/`automatic` declaration — the usual way a testbench
                 // keeps a shared failure counter — died as "unexpected token".
-                if self.is_data_type_keyword() || self.at(TokenKind::KwVar)
-                    || self.at(TokenKind::KwConst) || is_user_type_decl
-                    || self.at(TokenKind::KwStatic) || self.at(TokenKind::KwAutomatic)
+                //
+                // §6.7: a net TYPE keyword (wire/tri/…) heads a NET
+                // declaration, which is legal at compilation-unit scope and
+                // interplayed with the delayed cleanup that follows.
+                if self.is_net_type_keyword() {
+                    let before = self.pos;
+                    let net = self.parse_net_declaration();
+                    // Guard against a parse that made no progress (avoid a
+                    // hang): fall back to the brute-force skip.
+                    if self.pos > before {
+                        return Some(Description::PackageItem(PackageItem::Net(net)));
+                    }
+                    while !self.at(TokenKind::Eof) && !self.at(TokenKind::Semicolon) {
+                        self.bump();
+                    }
+                    self.expect(TokenKind::Semicolon);
+                    return self.parse_description();
+                }
+                if self.is_data_type_keyword()
+                    || self.at(TokenKind::KwVar)
+                    || self.at(TokenKind::KwConst)
+                    || is_user_type_decl
+                    || self.at(TokenKind::KwStatic)
+                    || self.at(TokenKind::KwAutomatic)
                 {
                     let before = self.pos;
                     let decl = self.parse_data_declaration();
@@ -340,9 +732,16 @@ impl Parser {
                     let mut depth = 0i32;
                     while !self.at(TokenKind::Eof) {
                         match self.current_kind() {
-                            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
-                            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => depth -= 1,
-                            TokenKind::Semicolon if depth <= 0 => { self.bump(); break; }
+                            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
+                                depth += 1
+                            }
+                            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                                depth -= 1
+                            }
+                            TokenKind::Semicolon if depth <= 0 => {
+                                self.bump();
+                                break;
+                            }
                             _ => {}
                         }
                         self.bump();
@@ -360,8 +759,8 @@ impl Parser {
     /// falls back to the historical empty-module stub for THIS udp only, so a
     /// malformed table never crashes the parse nor silently mis-simulates.
     fn parse_primitive(&mut self) -> Description {
-        use crate::ast::decl::{UdpDecl, UdpTableRow, UdpSym, UdpOut};
-        let start = self.current().span.start;
+        use crate::ast::decl::{UdpDecl, UdpOut, UdpSym, UdpTableRow};
+        let start = self.current_span().start;
         self.bump(); // `primitive`
         let name = self.parse_identifier();
 
@@ -370,59 +769,123 @@ impl Parser {
         // non-ANSI headers alike since port names are always identifiers.
         let mut ports: Vec<crate::ast::Identifier> = Vec::new();
         let mut is_sequential = false;
+        // A.5.2: `output reg q = v` gives the start state in either header form.
+        let mut init: Option<char> = None;
         if self.eat(TokenKind::LParen).is_some() {
             let mut depth = 1i32;
+            let mut init_val: Option<String> = None;
             while depth > 0 && !self.at(TokenKind::Eof) {
                 match self.current_kind() {
-                    TokenKind::LParen => { depth += 1; self.bump(); }
-                    TokenKind::RParen => { depth -= 1; self.bump(); }
-                    TokenKind::KwReg if depth == 1 => { is_sequential = true; self.bump(); }
+                    TokenKind::LParen => {
+                        depth += 1;
+                        self.bump();
+                    }
+                    TokenKind::RParen => {
+                        depth -= 1;
+                        self.bump();
+                    }
+                    TokenKind::KwReg if depth == 1 => {
+                        is_sequential = true;
+                        self.bump();
+                    }
+                    TokenKind::Assign | TokenKind::Eq if depth == 1 && is_sequential => {
+                        init_val = Some(String::new());
+                        self.bump();
+                    }
+                    TokenKind::Comma if depth == 1 => {
+                        if let Some(v) = init_val.take() {
+                            init = Some(Self::udp_init_symbol(&v));
+                        }
+                        self.bump();
+                    }
+                    _ if depth == 1 && init_val.is_some() => {
+                        let txt = self.current_text();
+                        if let Some(v) = init_val.as_mut() {
+                            v.push_str(&txt);
+                        }
+                        self.bump();
+                    }
                     TokenKind::Identifier | TokenKind::EscapedIdentifier if depth == 1 => {
                         ports.push(self.parse_identifier());
                     }
-                    _ => { self.bump(); }
+                    _ => {
+                        self.bump();
+                    }
                 }
+            }
+            if let Some(v) = init_val {
+                init = Some(Self::udp_init_symbol(&v));
             }
         }
         self.eat(TokenKind::Semicolon);
 
         // --- Body declarations up to `table`: pick up `reg` (=> sequential)
         // and `initial out = 1'bX;` (start state).
-        let mut init: Option<char> = None;
-        while !self.at(TokenKind::KwTable) && !self.at(TokenKind::KwEndprimitive)
+        while !self.at(TokenKind::KwTable)
+            && !self.at(TokenKind::KwEndprimitive)
             && !self.at(TokenKind::Eof)
         {
             match self.current_kind() {
-                TokenKind::KwReg => { is_sequential = true; self.skip_udp_to_semi(); }
+                TokenKind::KwReg => {
+                    is_sequential = true;
+                    self.skip_udp_to_semi();
+                }
                 TokenKind::KwInitial => {
                     self.bump(); // `initial`
                     // out = <value> ;  — collect value tokens after `=`.
                     let mut seen_eq = false;
                     let mut val = String::new();
-                    while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof)
+                    while !self.at(TokenKind::Semicolon)
+                        && !self.at(TokenKind::Eof)
                         && !self.at(TokenKind::KwTable)
                     {
                         let k = self.current_kind();
                         if k == TokenKind::Assign || k == TokenKind::Eq {
                             seen_eq = true;
                         } else if seen_eq {
-                            val.push_str(&self.current().text);
+                            val.push_str(&self.current_text());
                         }
                         self.bump();
                     }
                     self.eat(TokenKind::Semicolon);
-                    let low = val.to_ascii_lowercase();
-                    init = Some(if low.contains('x') || low.contains('z') {
-                        'x'
-                    } else if low.ends_with('1') {
-                        '1'
-                    } else if low.ends_with('0') {
-                        '0'
-                    } else {
-                        'x'
-                    });
+                    init = Some(Self::udp_init_symbol(&val));
                 }
-                _ => { self.skip_udp_to_semi(); }
+                // §29.3.2, A.5.2: in the body of a non-ANSI header the output
+                // may be declared `output reg q [= v];`, which is the reg
+                // declaration of a sequential UDP and may give its start
+                // state. It was skipped whole, so the UDP lost its state.
+                _ => {
+                    let mut output = false;
+                    let mut reg = false;
+                    let mut val: Option<String> = None;
+                    while !self.at(TokenKind::Semicolon)
+                        && !self.at(TokenKind::Eof)
+                        && !self.at(TokenKind::KwTable)
+                        && !self.at(TokenKind::KwEndprimitive)
+                    {
+                        match self.current_kind() {
+                            TokenKind::KwOutput => output = true,
+                            TokenKind::KwReg if output => reg = true,
+                            TokenKind::Assign | TokenKind::Eq if reg => val = Some(String::new()),
+                            _ => {
+                                if val.is_some() {
+                                    let txt = self.current_text();
+                                    if let Some(v) = val.as_mut() {
+                                        v.push_str(&txt);
+                                    }
+                                }
+                            }
+                        }
+                        self.bump();
+                    }
+                    self.eat(TokenKind::Semicolon);
+                    if reg {
+                        is_sequential = true;
+                        if let Some(v) = val {
+                            init = Some(Self::udp_init_symbol(&v));
+                        }
+                    }
+                }
             }
         }
 
@@ -431,15 +894,16 @@ impl Parser {
         let mut rows: Vec<UdpTableRow> = Vec::new();
         let mut table_ok = true;
         let mut fail_detail = String::new();
-        let table_line = self.current_line();
+        // Where the warning points: the row that failed, else the table.
+        let mut fail_span = self.current_span();
         if self.eat(TokenKind::KwTable).is_some() {
             // Gather raw table tokens up to `endtable`.
             let mut toks: Vec<Token> = Vec::new();
-            while !self.at(TokenKind::KwEndtable) && !self.at(TokenKind::Eof)
+            while !self.at(TokenKind::KwEndtable)
+                && !self.at(TokenKind::Eof)
                 && !self.at(TokenKind::KwEndprimitive)
             {
-                toks.push(self.current().clone());
-                self.bump();
+                toks.push(self.bump());
             }
             self.eat(TokenKind::KwEndtable);
             // Split into rows on `;`.
@@ -452,15 +916,33 @@ impl Parser {
                     if slice.iter().all(|t| t.kind == TokenKind::Semicolon) || slice.is_empty() {
                         continue;
                     }
-                    match Self::parse_udp_row(slice, n_inputs) {
+                    if crate::strict_checks()
+                        && !ports.is_empty()
+                        && let Some(msg) = Self::udp_row_shape_error(&self.tokens, slice, n_inputs)
+                    {
+                        let span = Span::new(
+                            self.tokens.span(slice[0]).start,
+                            self.tokens.span(slice[slice.len() - 1]).end,
+                        );
+                        self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                            format!("in primitive '{}': {}", name.name, msg),
+                            span,
+                        ));
+                    }
+                    match Self::parse_udp_row(&self.tokens, slice, n_inputs) {
                         Some(r) => rows.push(r),
                         None => {
                             table_ok = false;
-                            let txt: String = slice.iter()
-                                .map(|t| t.text.clone())
+                            let txt: String = slice
+                                .iter()
+                                .map(|&t| self.tokens.text(t))
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             fail_detail = txt;
+                            if let (Some(&f), Some(&l)) = (slice.first(), slice.last()) {
+                                fail_span =
+                                    Span::new(self.tokens.span(f).start, self.tokens.span(l).end);
+                            }
                             break;
                         }
                     }
@@ -476,7 +958,9 @@ impl Parser {
             self.bump();
         }
         self.expect(TokenKind::KwEndprimitive);
-        if self.eat(TokenKind::Colon).is_some() { let _ = self.parse_identifier(); }
+        if self.eat(TokenKind::Colon).is_some() {
+            let _ = self.parse_identifier();
+        }
 
         let span = self.span_from(start);
         let _ = UdpOut::NoChange; // (variant use silence if unused paths)
@@ -484,28 +968,30 @@ impl Parser {
 
         if table_ok && !rows.is_empty() {
             Description::Udp(UdpDecl {
-                name, ports, is_sequential, init, rows, span,
+                name,
+                ports,
+                is_sequential,
+                init,
+                rows,
+                span,
             })
         } else {
             // FAIL LOUD: name exactly what could not be parsed and the
             // consequence, then fall back to an empty-module stub (output
-            // net left undriven) for this UDP only.
-            eprintln!(
-                "\n========================================================================\n\
-                 Warning: UNSUPPORTED UDP TABLE — primitive '{}' (near source byte {})\n\
-                 xezim could not parse the truth-table row: `{}`\n\
-                 Consequence: this primitive is treated as an EMPTY module; every\n\
-                 instance's output net is left UNDRIVEN (floats to x/z).\n\
-                 (IEEE 1800-2017 §29 — please report this table to the xezim authors.)\n\
-                 ========================================================================\n",
-                name.name, table_line, fail_detail
-            );
-            self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
-                format!("unsupported UDP truth-table in primitive '{}' (row: {}); \
-                         instances left undriven", name.name, fail_detail),
-                span,
-            ));
+            // net left undriven) for this UDP only. The driver prints parser
+            // warnings with their source location.
+            self.diagnostics
+                .push(crate::diagnostics::Diagnostic::warning(
+                    format!(
+                        "UNSUPPORTED UDP TABLE in primitive '{}': could not parse the \
+                         row `{}`; the primitive is treated as an EMPTY module, so every \
+                         instance's output net is left undriven (IEEE 1800-2017 §29)",
+                        name.name, fail_detail
+                    ),
+                    fail_span,
+                ));
             Description::Module(crate::ast::module::ModuleDeclaration {
+                lexical_parent: None,
                 attrs: Vec::new(),
                 kind: crate::ast::module::ModuleKind::Module,
                 lifetime: None,
@@ -520,28 +1006,90 @@ impl Parser {
     }
 
     /// Consume tokens up to and including the next `;` (UDP body decls).
+    /// The start state an initial value `1'b0`, `1`, `1'bx` gives a UDP
+    /// output (§29.3.3): 0, 1, or x for anything else.
+    fn udp_init_symbol(val: &str) -> char {
+        let low = val.to_ascii_lowercase();
+        if low.contains('x') || low.contains('z') {
+            'x'
+        } else if low.ends_with('1') {
+            '1'
+        } else if low.ends_with('0') {
+            '0'
+        } else {
+            'x'
+        }
+    }
+
     fn skip_udp_to_semi(&mut self) {
-        while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof)
-            && !self.at(TokenKind::KwTable) && !self.at(TokenKind::KwEndprimitive)
+        while !self.at(TokenKind::Semicolon)
+            && !self.at(TokenKind::Eof)
+            && !self.at(TokenKind::KwTable)
+            && !self.at(TokenKind::KwEndprimitive)
         {
             self.bump();
         }
         self.eat(TokenKind::Semicolon);
     }
 
-    /// 1-based source line of the current token (best-effort).
-    fn current_line(&self) -> usize {
-        let off = self.current().span.start;
-        // We don't have the source here; approximate with byte offset so the
-        // message is still actionable. Kept small to avoid pulling source in.
-        off
+    /// §29.3.6: a combinational table entry is `inputs : output`, a sequential
+    /// one `inputs : state : output`, with one symbol per input and a single
+    /// state and output symbol. Symbols are counted per character (the lexer
+    /// may join adjacent ones into one token) and a parenthesized edge counts
+    /// once.
+    fn udp_row_shape_error(
+        stream: &TokenStream<'a>,
+        slice: &[Token],
+        n_inputs: usize,
+    ) -> Option<String> {
+        let mut fields: Vec<usize> = vec![0];
+        let mut in_edge = false;
+        for &t in slice {
+            match t.kind {
+                TokenKind::Colon if !in_edge => fields.push(0),
+                TokenKind::LParen => {
+                    in_edge = true;
+                    *fields.last_mut().unwrap() += 1;
+                }
+                TokenKind::RParen => in_edge = false,
+                _ if !in_edge => *fields.last_mut().unwrap() += stream.text(t).chars().count(),
+                _ => {}
+            }
+        }
+        if !(2..=3).contains(&fields.len()) {
+            return Some(format!(
+                "a UDP table entry has two or three ':'-separated fields, found {} \
+                 (IEEE 1800-2017 §29.3.6)",
+                fields.len()
+            ));
+        }
+        if fields[0] != n_inputs {
+            return Some(format!(
+                "UDP table entry has {} input symbol(s) but the primitive has {n_inputs} \
+                 input(s) (IEEE 1800-2017 §29.3.6)",
+                fields[0]
+            ));
+        }
+        if fields[1..].iter().any(|&n| n != 1) {
+            return Some(
+                "the current-state and output fields of a UDP table entry take a single \
+                 symbol (IEEE 1800-2017 §29.3.6)"
+                    .to_string(),
+            );
+        }
+        None
     }
 
+    /// 1-based source line of the current token (best-effort).
     /// Parse one truth-table row from a raw token slice (columns are
     /// `:`-separated; combinational = 2 fields, sequential = 3). Returns
     /// `None` on any unrecognised symbol or shape so the caller can fall back.
-    fn parse_udp_row(slice: &[Token], n_inputs: usize) -> Option<crate::ast::decl::UdpTableRow> {
-        use crate::ast::decl::{UdpTableRow, UdpOut};
+    fn parse_udp_row(
+        stream: &TokenStream<'a>,
+        slice: &[Token],
+        n_inputs: usize,
+    ) -> Option<crate::ast::decl::UdpTableRow> {
+        use crate::ast::decl::{UdpOut, UdpTableRow};
         // Split fields on `:`.
         let mut fields: Vec<&[Token]> = Vec::new();
         let mut fs = 0usize;
@@ -556,70 +1104,94 @@ impl Parser {
             3 => (fields[0], Some(fields[1]), fields[2]),
             _ => return None,
         };
-        let inputs = Self::parse_udp_syms(input_f)?;
-        if inputs.len() != n_inputs { return None; }
+        let inputs = Self::parse_udp_syms(stream, input_f)?;
+        if inputs.len() != n_inputs {
+            return None;
+        }
         let state = match state_f {
             Some(f) => {
-                let mut s = Self::parse_udp_syms(f)?;
-                if s.len() != 1 { return None; }
+                let mut s = Self::parse_udp_syms(stream, f)?;
+                if s.len() != 1 {
+                    return None;
+                }
                 Some(s.remove(0))
             }
             None => None,
         };
         // Output field: single symbol 0/1/x, or `-` (sequential no-change).
-        if out_f.len() != 1 { return None; }
-        let output = match out_f[0].text.as_str() {
+        if out_f.len() != 1 {
+            return None;
+        }
+        let output = match stream.text(out_f[0]).as_ref() {
             "0" => UdpOut::Level('0'),
             "1" => UdpOut::Level('1'),
             "x" | "X" => UdpOut::Level('x'),
             "-" => UdpOut::NoChange,
             _ => return None,
         };
-        let span = slice.first().map(|t| t.span).unwrap_or(crate::ast::Span::dummy());
-        Some(UdpTableRow { inputs, state, output, span })
+        let span = slice
+            .first()
+            .map(|&t| stream.span(t))
+            .unwrap_or(crate::ast::Span::dummy());
+        Some(UdpTableRow {
+            inputs,
+            state,
+            output,
+            span,
+        })
     }
 
     /// Parse a sequence of input/state symbols from a token slice.
-    fn parse_udp_syms(field: &[Token]) -> Option<Vec<crate::ast::decl::UdpSym>> {
+    fn parse_udp_syms(
+        stream: &TokenStream<'a>,
+        field: &[Token],
+    ) -> Option<Vec<crate::ast::decl::UdpSym>> {
         use crate::ast::decl::UdpSym;
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < field.len() {
-            let t = &field[i];
+            let t = field[i];
             match t.kind {
                 TokenKind::LParen => {
                     // Edge `(vw)` — concatenate token text until `)`.
                     let mut j = i + 1;
                     let mut txt = String::new();
                     while j < field.len() && field[j].kind != TokenKind::RParen {
-                        txt.push_str(&field[j].text);
+                        txt.push_str(&stream.text(field[j]));
                         j += 1;
                     }
-                    if j >= field.len() { return None; } // unmatched `(`
+                    if j >= field.len() {
+                        return None;
+                    } // unmatched `(`
                     i = j + 1;
-                    let chars: Vec<char> =
-                        txt.chars().filter(|c| !c.is_whitespace()).collect();
-                    if chars.len() != 2 { return None; }
+                    let chars: Vec<char> = txt.chars().filter(|c| !c.is_whitespace()).collect();
+                    if chars.len() != 2 {
+                        return None;
+                    }
                     let from = Self::udp_norm_level(chars[0])?;
                     let to = Self::udp_norm_level(chars[1])?;
                     out.push(UdpSym::Edge { from, to });
                 }
+                // A.5.3: each symbol is one character, and adjacent symbols
+                // (`01`, `bB`, `x0`) reach here as one token, so take every
+                // character of the token as its own symbol.
                 _ => {
-                    let sym = match t.text.as_str() {
-                        "0" => UdpSym::Level('0'),
-                        "1" => UdpSym::Level('1'),
-                        "x" | "X" => UdpSym::Level('x'),
-                        "z" | "Z" => UdpSym::Level('x'), // input z ⇒ x
-                        "?" => UdpSym::AnyQ,
-                        "b" | "B" => UdpSym::B,
-                        "r" | "R" => UdpSym::EdgeShort('r'),
-                        "f" | "F" => UdpSym::EdgeShort('f'),
-                        "p" | "P" => UdpSym::EdgeShort('p'),
-                        "n" | "N" => UdpSym::EdgeShort('n'),
-                        "*" => UdpSym::EdgeShort('*'),
-                        _ => return None,
-                    };
-                    out.push(sym);
+                    for c in stream.text(t).chars() {
+                        out.push(match c {
+                            '0' => UdpSym::Level('0'),
+                            '1' => UdpSym::Level('1'),
+                            'x' | 'X' => UdpSym::Level('x'),
+                            'z' | 'Z' => UdpSym::Level('x'), // input z ⇒ x
+                            '?' => UdpSym::AnyQ,
+                            'b' | 'B' => UdpSym::B,
+                            'r' | 'R' => UdpSym::EdgeShort('r'),
+                            'f' | 'F' => UdpSym::EdgeShort('f'),
+                            'p' | 'P' => UdpSym::EdgeShort('p'),
+                            'n' | 'N' => UdpSym::EdgeShort('n'),
+                            '*' => UdpSym::EdgeShort('*'),
+                            _ => return None,
+                        });
+                    }
                     i += 1;
                 }
             }
@@ -637,4 +1209,17 @@ impl Parser {
             _ => None,
         }
     }
+}
+
+/// What the strict inheritance checks need to know about one class.
+pub(super) struct ClassInfo {
+    pub name: Identifier,
+    pub is_virtual: bool,
+    pub is_interface: bool,
+    /// Base classes with the text of their parameter value lists.
+    pub bases: Vec<(String, String)>,
+    /// Parameter and typedef names the class declares.
+    pub type_names: Vec<String>,
+    pub pure_constraints: Vec<String>,
+    pub constraints: Vec<String>,
 }

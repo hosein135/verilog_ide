@@ -21,12 +21,8 @@ fn output_of(sim: &xezim::compiler::Simulator) -> String {
 }
 
 fn xezim_bin() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().expect("current_exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("xezim")
+    // Cargo names the binary it built for the integration tests.
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_xezim"))
 }
 
 #[test]
@@ -150,5 +146,9 @@ fn xenowarn_suppresses_implicit_net_warnings() {
         "-xenowarn did not suppress the warning:\n{}",
         stderr
     );
-    assert!(stdout.contains("N=1"), "behavior changed under -xenowarn:\n{}", stdout);
+    assert!(
+        stdout.contains("N=1"),
+        "behavior changed under -xenowarn:\n{}",
+        stdout
+    );
 }

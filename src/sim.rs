@@ -6,7 +6,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 1 ms, matching xezim's `--max-time 1ms` (bare unit is nanoseconds).
-const MAX_TIME_NS: u64 = 1_000_000;
+pub(crate) const MAX_TIME_NS: u64 = 1_000_000;
+
+/// One simulation at a time. xezim keeps wave and VHDL configuration in
+/// process globals, so a Verilog run and a VHDL run must not overlap.
+pub(crate) fn sim_session<T>(body: impl FnOnce() -> T) -> T {
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    body()
+}
 
 #[derive(Debug, Clone)]
 pub struct SimJob {
@@ -22,8 +31,7 @@ pub struct SimJob {
 pub struct SimResult {
     pub ok: bool,
     pub log: String,
-    /// Waveform opened after the run (`.vcd` from xezim, or the wellen VCD
-    /// converted from yavs's `.fst`).
+    /// `.vcd` xezim wrote for this run.
     pub wave: Option<PathBuf>,
 }
 
@@ -100,17 +108,14 @@ pub fn prepare_job(
     })
 }
 
-pub async fn run_job_async(job: SimJob) -> SimResult {
-    tokio::task::spawn_blocking(move || run_job(&job))
-        .await
-        .unwrap_or_else(|e| SimResult {
-            ok: false,
-            log: format!("Simulation task failed: {e}\n"),
-            wave: None,
-        })
+pub fn run_job(job: &SimJob) -> SimResult {
+    sim_session(|| {
+        xezim_core::vhdl::configure(Vec::new());
+        run_verilog_job(job)
+    })
 }
 
-fn run_job(job: &SimJob) -> SimResult {
+fn run_verilog_job(job: &SimJob) -> SimResult {
     let mut log = String::new();
     log.push_str(&format!("cwd: {}\n", job.root.display()));
     log.push_str(&format!("{}\n", job.command_preview()));
@@ -140,7 +145,6 @@ fn run_job(job: &SimJob) -> SimResult {
         None,
         None,
         false,
-        None,
     );
 
     match sim {
@@ -433,7 +437,7 @@ mod tests {
     }
 }
 
-fn vcd_looks_valid(path: &Path) -> bool {
+pub(crate) fn vcd_looks_valid(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

@@ -40,7 +40,12 @@ endmodule
 "#;
     let out = output_of(&simulate(SRC, 200).expect("sim"));
     for want in ["T1 t=5", "T2 t=15", "T3 t=25"] {
-        assert!(out.contains(want), "@(cb) must fire on posedge clk, missing `{}`:\n{}", want, out);
+        assert!(
+            out.contains(want),
+            "@(cb) must fire on posedge clk, missing `{}`:\n{}",
+            want,
+            out
+        );
     }
 }
 
@@ -62,8 +67,42 @@ module top;
 endmodule
 "#;
     let out = output_of(&simulate(SRC, 200).expect("sim"));
-    assert!(out.contains("HH t=15"), "##2 must wait two posedges:\n{}", out);
-    assert!(out.contains("HH2 t=25"), "##1 stmt must wait one more posedge:\n{}", out);
+    assert!(
+        out.contains("HH t=15"),
+        "##2 must wait two posedges:\n{}",
+        out
+    );
+    assert!(
+        out.contains("HH2 t=25"),
+        "##1 stmt must wait one more posedge:\n{}",
+        out
+    );
+}
+
+#[test]
+fn cycle_delay_uses_the_default_clocking_edge() {
+    // §14.11: a cycle is one occurrence of the default clocking block's
+    // clocking event, here the falling edge.
+    const SRC: &str = r#"
+`timescale 1ns/1ns
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  default clocking cbn @(negedge clk);
+  endclocking
+  initial begin
+    ##2;
+    $display("HH t=%0t", $time);
+    $finish;
+  end
+endmodule
+"#;
+    let out = output_of(&simulate(SRC, 200).expect("sim"));
+    assert!(
+        out.contains("HH t=20"),
+        "##2 must wait two negedges:\n{}",
+        out
+    );
 }
 
 #[test]
@@ -88,8 +127,16 @@ module top;
 endmodule
 "#;
     let out = output_of(&simulate(SRC, 200).expect("sim"));
-    assert!(out.contains("Z t=5"), "##0 off-edge waits for the event (reference: 5):\n{}", out);
-    assert!(out.contains("Z3 t=35"), "##3 then waits three posedges (reference: 35):\n{}", out);
+    assert!(
+        out.contains("Z t=5"),
+        "##0 off-edge waits for the event (reference: 5):\n{}",
+        out
+    );
+    assert!(
+        out.contains("Z3 t=35"),
+        "##3 then waits three posedges (reference: 35):\n{}",
+        out
+    );
 }
 
 #[test]
@@ -118,7 +165,11 @@ module top;
 endmodule
 "#;
     let out = output_of(&simulate(SRC, 200).expect("sim"));
-    assert!(out.contains("NE=5 AE=5"), "##0 waits off-edge, no-ops at the edge:\n{}", out);
+    assert!(
+        out.contains("NE=5 AE=5"),
+        "##0 waits off-edge, no-ops at the edge:\n{}",
+        out
+    );
 }
 
 #[test]
@@ -177,7 +228,51 @@ module top;
 endmodule
 "#;
     let out = output_of(&simulate(SRC, 200).expect("sim"));
-    assert!(out.contains("RT0 t=5"), "runtime 0 waits off-edge:\n{}", out);
-    assert!(out.contains("RT0B t=5"), "runtime 0 no-ops at the edge:\n{}", out);
-    assert!(out.contains("RT2 t=25"), "runtime 2 waits two edges:\n{}", out);
+    assert!(
+        out.contains("RT0 t=5"),
+        "runtime 0 waits off-edge:\n{}",
+        out
+    );
+    assert!(
+        out.contains("RT0B t=5"),
+        "runtime 0 no-ops at the edge:\n{}",
+        out
+    );
+    assert!(
+        out.contains("RT2 t=25"),
+        "runtime 2 waits two edges:\n{}",
+        out
+    );
+}
+
+/// IEEE 1800-2023 §14.10–11: all three forms count the declared clocking event.
+#[test]
+fn named_and_default_waits_follow_the_declared_edge() {
+    for (edge, second) in [("posedge", 15), ("negedge", 20), ("edge", 10)] {
+        let src = format!(
+            r#"
+`timescale 1ns/1ns
+interface bus(input logic clk);
+  clocking cb @({edge} clk); endclocking
+  task automatic wait_two(); repeat (2) @cb; endtask
+endinterface
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  bus b(clk);
+  default clocking cb @({edge} clk); endclocking
+  initial begin repeat (2) @cb; $display("bare=%0d", $time); end
+  initial begin repeat (2) @(cb); $display("paren=%0d", $time); end
+  initial begin ##2; $display("cycles=%0d", $time); end
+  initial begin b.wait_two(); $display("task=%0d", $time); end
+  initial #30 $finish;
+endmodule
+"#
+        );
+        let out = output_of(&simulate(&src, 100).expect("simulate"));
+        for form in ["bare", "paren", "cycles", "task"] {
+            let expected = format!("{form}={second}");
+            assert!(out.lines().any(|line| line == expected), "{edge}: {out}");
+        }
+    }
 }

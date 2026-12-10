@@ -1,14 +1,7 @@
-//! Main IDE application (iced, VS Code–inspired layout).
+//! Verilog / VHDL IDE shell, drawn with CPUI.
 
-use crate::editor::{
-    self, cursor_from_line_col, cursor_line_col, EDITOR_FONT_SIZE, EDITOR_LINE_HEIGHT,
-    EDITOR_PADDING,
-};
-use crate::icons::{self, Kind};
+use crate::editor::cursor_line_col;
 use crate::language::ProjectLanguage;
-use crate::verilog_highlighter::{
-    self, Settings as VerilogHighlightSettings, VerilogHighlighter,
-};
 use crate::project::{
     self, collect_dir_paths, initial_editor_files, is_vcd_path, is_wave_path, load_file,
     save_file, FileView, IdeProject, LoadError, OpenFile, TreeNode,
@@ -18,59 +11,45 @@ use crate::templates;
 use crate::vhdl_sim;
 use crate::wave_tools::{self, WaveToolKind, WaveToolOutput};
 use crate::waveform::{self, ViewMode, WaveNav, WaveView};
-use iced::keyboard::{self, Key};
-use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, mouse_area, row, scrollable,
-    stack, text, text_editor, text_input, tooltip, Column, Space,
-};
-use iced::{
-    Alignment, Background, Border, Color, Element, Fill, Font, Length, Padding, Point, Shadow,
-    Subscription, Task, Theme,
-};
+use cpui::{App, Appearance, FileDialog, Keymap, Options, Sizing, Ui};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const ACTIVITY_WIDTH: f32 = 56.0;
-const SIDEBAR_WIDTH: f32 = 280.0;
-const BOTTOM_HEIGHT: f32 = 168.0;
-const MENU_HEIGHT: f32 = 42.0;
-const TAB_HEIGHT: f32 = 38.0;
-const STATUS_HEIGHT: f32 = 26.0;
+const DIALOG: &str = "verilog-ide-dialog";
 
-// Light chrome: white editor, cool gray side panels, teal accent.
-const BG_EDITOR: Color = Color::from_rgb(0.99, 0.992, 0.996);
-const BG_SIDEBAR: Color = Color::from_rgb(0.94, 0.95, 0.965);
-const BG_ACTIVITY: Color = Color::from_rgb(0.90, 0.925, 0.945);
-const BG_TABS: Color = Color::from_rgb(0.945, 0.955, 0.965);
-const BG_TAB_ACTIVE: Color = Color::from_rgb(1.0, 1.0, 1.0);
-const BG_STATUS: Color = Color::from_rgb(0.07, 0.40, 0.45);
-const BG_MENU: Color = Color::from_rgb(0.975, 0.98, 0.985);
-const BG_HOVER: Color = Color::from_rgb(0.90, 0.93, 0.95);
-const BG_SELECT: Color = Color::from_rgb(0.82, 0.93, 0.94);
-const BG_ELEVATED: Color = Color::from_rgb(1.0, 1.0, 1.0);
-const FG_MUTED: Color = Color::from_rgb(0.36, 0.42, 0.48);
-const FG_TEXT: Color = Color::from_rgb(0.13, 0.16, 0.20);
-const STATUS_FG: Color = Color::from_rgb(0.94, 0.98, 0.98);
-const BORDER: Color = Color::from_rgb(0.80, 0.84, 0.88);
-const ACCENT: Color = Color::from_rgb(0.05, 0.45, 0.51);
-const ACCENT_HOVER: Color = Color::from_rgb(0.08, 0.54, 0.60);
-const RUN_GREEN: Color = Color::from_rgb(0.12, 0.52, 0.36);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum BottomTab {
-    Console,
-    Problems,
+cpui::actions! {
+    enum Cmd {
+        NewVerilog = "new-verilog",
+        NewVhdl = "new-vhdl",
+        OpenProject = "open-project",
+        OpenFile = "open-file",
+        NewFile = "new-file",
+        NewFolder = "new-folder",
+        Rename = "rename",
+        Delete = "delete",
+        Save = "save",
+        SaveAll = "save-all",
+        CloseProject = "close-project",
+        SampleVerilog = "sample-verilog",
+        SampleVhdl = "sample-vhdl",
+        Find = "find",
+        Refresh = "refresh",
+        ViewText = "view-text",
+        ViewWave = "view-wave",
+        Run = "run",
+        Anon = "anon-vcd",
+        Saif = "to-saif",
+        About = "about",
+        ToggleOutput = "toggle-output",
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum TopMenu {
-    File,
-    Samples,
-    Edit,
-    View,
-    Run,
-    Help,
+enum BottomTab {
+    Console,
+    Problems,
 }
 
 #[derive(Clone)]
@@ -85,33 +64,26 @@ enum Dialog {
     ChooseLanguage { root: PathBuf },
 }
 
+enum DialogAction {
+    None,
+    Cancel,
+    Confirm,
+    Language(ProjectLanguage),
+}
+
 enum OpenMode {
     Auto,
     Text,
     Wave,
 }
 
-pub struct VerilogIde {
-    project: Option<IdeProject>,
-    explorer_sel: Option<PathBuf>,
-    tree: Option<TreeNode>,
-    expanded: HashSet<PathBuf>,
-    open: Vec<OpenFile>,
-    active: Option<usize>,
-    editor_content: text_editor::Content,
-    editor_scroll_y: f32,
-    editor_view_h: f32,
-    console: String,
-    problems: Vec<String>,
-    bottom: BottomTab,
-    bottom_visible: bool,
-    status: String,
-    dialog: Option<Dialog>,
-    menu_open: Option<TopMenu>,
-    search_query: String,
-    sim_running: bool,
-    tool_running: bool,
-    waveforms: HashMap<PathBuf, WaveStatus>,
+struct FlatRow {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    depth: usize,
+    open: bool,
+    active: bool,
 }
 
 enum WaveStatus {
@@ -120,551 +92,906 @@ enum WaveStatus {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
-pub enum Message {
-    OpenProject,
-    ProjectPicked(Result<Option<PathBuf>, DialogError>),
-    OpenFilePicker,
-    FilePicked(Result<Option<PathBuf>, DialogError>),
-    ShowNewProject(ProjectLanguage),
-    OpenSample(ProjectLanguage),
-    LanguageChosen(ProjectLanguage),
-    OpenFile(PathBuf),
-    OpenAs(PathBuf, ViewMode),
-    ShowRename,
-    ShowDelete,
-    DumpModeHint,
-    ToggleDir(PathBuf),
-    SelectTab(usize),
-    CloseTab(usize),
-    EditorAction(text_editor::Action),
-    EditorScrolled { offset_y: f32, view_h: f32 },
-    EditorPage(i32),
-    Save,
-    SaveAll,
-    CloseProject,
-    RefreshExplorer,
-    ShowNewFile,
-    ShowNewFolder,
-    ShowFind,
-    ShowAbout,
-    DialogInput(String),
-    DialogConfirm,
-    DialogCancel,
-    BottomTabSelected(BottomTab),
-    ToggleBottomPanel,
-    ClearBottom,
-    MenuToggle(TopMenu),
-    MenuClose,
-    RunSim,
-    SimFinished(SimResult),
-    AnonymizeVcd,
-    VcdToSaif,
-    WaveToolFinished(Result<WaveToolOutput, String>),
-    WaveNav(WaveNav),
-    WaveLoaded(PathBuf, Result<WaveView, String>),
+struct VerilogIde {
+    project: Option<IdeProject>,
+    explorer_sel: Option<PathBuf>,
+    tree: Option<TreeNode>,
+    expanded: HashSet<PathBuf>,
+    open: Vec<OpenFile>,
+    active: Option<usize>,
+    console: String,
+    problems: Vec<String>,
+    bottom: BottomTab,
+    bottom_visible: bool,
+    status: String,
+    dialog: Option<Dialog>,
+    search_query: String,
+    pending_select: Option<Range<usize>>,
+    sim_running: bool,
+    tool_running: bool,
+    waveforms: HashMap<PathBuf, WaveStatus>,
+    sim_rx: Option<Receiver<SimResult>>,
+    tool_rx: Option<Receiver<Result<WaveToolOutput, String>>>,
+    wave_rx: Vec<(PathBuf, Receiver<Result<WaveView, String>>)>,
+    sidebar_w: f32,
+    bottom_h: f32,
+    wave_drag_x: Option<f32>,
 }
 
-#[derive(Debug, Clone)]
-pub enum DialogError {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Cancelled,
-}
-
-pub fn run() -> iced::Result {
-    iced::application("Verilog IDE", VerilogIde::update, VerilogIde::view)
-        .theme(|_| Theme::Light)
-        .subscription(VerilogIde::subscription)
-        .window(iced::window::Settings {
-            size: iced::Size::new(1360.0, 840.0),
-            min_size: Some(iced::Size::new(960.0, 600.0)),
-            ..Default::default()
-        })
-        .run_with(VerilogIde::new)
+pub fn run() -> Result<(), cpui::Error> {
+    let keymap = Keymap::new()
+        .bind("mod-s", Cmd::Save)
+        .bind("mod-shift-s", Cmd::SaveAll)
+        .bind("mod-o", Cmd::OpenProject)
+        .bind("mod-f", Cmd::Find)
+        .bind("mod-j", Cmd::ToggleOutput)
+        .bind("f5", Cmd::Run);
+    cpui::run(
+        Options::new("Verilog IDE")
+            .size(1360, 840)
+            .min_size(960, 600)
+            .keymap(keymap),
+        VerilogIde::new(),
+    )
 }
 
 impl VerilogIde {
-    fn new() -> (Self, Task<Message>) {
-        let ide = Self {
+    fn new() -> Self {
+        Self {
             project: None,
             explorer_sel: None,
             tree: None,
             expanded: HashSet::new(),
             open: Vec::new(),
             active: None,
-            editor_content: text_editor::Content::new(),
-            editor_scroll_y: 0.0,
-            editor_view_h: 480.0,
             console: "Create a new project or open an existing folder.\n".into(),
             problems: Vec::new(),
             bottom: BottomTab::Console,
             bottom_visible: true,
             status: "No project".into(),
             dialog: None,
-            menu_open: None,
             search_query: String::new(),
+            pending_select: None,
             sim_running: false,
             tool_running: false,
             waveforms: HashMap::new(),
-        };
-        (ide, Task::none())
+            sim_rx: None,
+            tool_rx: None,
+            wave_rx: Vec::new(),
+            sidebar_w: 280.0,
+            bottom_h: 180.0,
+            wave_drag_x: None,
+        }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        keyboard::on_key_press(|key, _modifiers| {
-            if matches!(key, Key::Named(keyboard::key::Named::F5)) {
-                Some(Message::RunSim)
+    fn window_title(&self) -> String {
+        match &self.project {
+            Some(project) => format!("{} — {}", project.name, project.language.label()),
+            None => "Verilog IDE".into(),
+        }
+    }
+
+    fn brand(&self) -> String {
+        match self.project.as_ref() {
+            Some(project) => format!("{} · {}", project.language.label(), project.language.simulator()),
+            None => "Verilog · VHDL".into(),
+        }
+    }
+}
+
+impl App for VerilogIde {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_appearance(Appearance::Light);
+        self.poll(ui);
+        self.take_file_dialogs(ui);
+        self.sync_actions(ui);
+        self.handle_actions(ui);
+        self.dialogs(ui);
+        ui.set_title(self.window_title());
+        self.shell(ui);
+    }
+}
+
+impl VerilogIde {
+    fn poll(&mut self, ui: &Ui<'_>) {
+        if let Some(rx) = self.sim_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.finish_sim(ui, result),
+                Err(TryRecvError::Empty) => self.sim_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => self.finish_sim(
+                    ui,
+                    SimResult {
+                        ok: false,
+                        log: "Simulation task ended.\n".into(),
+                        wave: None,
+                    },
+                ),
+            }
+        }
+        if let Some(rx) = self.tool_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.finish_wave_tool(ui, result),
+                Err(TryRecvError::Empty) => self.tool_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.finish_wave_tool(ui, Err("Waveform tool task ended.".into()))
+                }
+            }
+        }
+        let pending = std::mem::take(&mut self.wave_rx);
+        let mut still = Vec::new();
+        for (path, rx) in pending {
+            match rx.try_recv() {
+                Ok(result) => self.finish_wave(path, result),
+                Err(TryRecvError::Empty) => still.push((path, rx)),
+                Err(TryRecvError::Disconnected) => {
+                    self.finish_wave(path, Err("Waveform task ended.".into()))
+                }
+            }
+        }
+        self.wave_rx = still;
+    }
+
+    fn take_file_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if let Some(paths) = ui.file_dialog_result("open-folder") {
+            if let Some(path) = paths.first().cloned() {
+                self.open_folder_path(ui, path);
+            }
+        }
+        if let Some(paths) = ui.file_dialog_result("open-file") {
+            if let Some(path) = paths.first().cloned() {
+                self.open_picked(ui, path);
+            }
+        }
+        let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+        for path in dropped {
+            if path.is_dir() {
+                self.open_folder_path(ui, path);
             } else {
+                self.open_picked(ui, path);
+            }
+        }
+    }
+
+    fn sync_actions(&self, ui: &mut Ui<'_>) {
+        let busy = self.sim_running || self.tool_running;
+        let has_project = self.project.is_some();
+        let editing = self.active.is_some() && !self.active_is_waveform();
+        let wave = self.active_path().is_some_and(|path| is_wave_path(path));
+        ui.set_action_enabled(Cmd::Run, has_project && !busy && self.dialog.is_none());
+        ui.set_action_enabled(Cmd::Anon, !busy);
+        ui.set_action_enabled(Cmd::Saif, !busy);
+        ui.set_action_enabled(Cmd::Save, editing);
+        ui.set_action_enabled(Cmd::SaveAll, has_project);
+        ui.set_action_enabled(Cmd::NewFile, has_project);
+        ui.set_action_enabled(Cmd::NewFolder, has_project);
+        ui.set_action_enabled(Cmd::Rename, self.file_target().is_some());
+        ui.set_action_enabled(Cmd::Delete, self.file_target().is_some());
+        ui.set_action_enabled(Cmd::CloseProject, has_project);
+        ui.set_action_enabled(Cmd::Refresh, has_project);
+        ui.set_action_enabled(Cmd::Find, editing);
+        ui.set_action_enabled(Cmd::ViewText, wave);
+        ui.set_action_enabled(Cmd::ViewWave, wave);
+    }
+
+    fn handle_actions(&mut self, ui: &mut Ui<'_>) {
+        if ui.action(Cmd::NewVerilog) {
+            self.show_new_project(ProjectLanguage::Verilog);
+        }
+        if ui.action(Cmd::NewVhdl) {
+            self.show_new_project(ProjectLanguage::Vhdl);
+        }
+        if ui.action(Cmd::OpenProject) {
+            let mut dialog = FileDialog::open_folder().title("Open Folder");
+            if let Some(root) = self.project_root() {
+                dialog = dialog.directory(root);
+            }
+            ui.show_file_dialog("open-folder", dialog);
+        }
+        if ui.action(Cmd::OpenFile) {
+            let mut dialog = FileDialog::open_file().title("Open File").filter(
+                "HDL and waveforms",
+                &["v", "sv", "vh", "svh", "vhd", "vhdl", "vcd", "fst", "ghw"],
+            );
+            if let Some(root) = self.project_root() {
+                dialog = dialog.directory(root);
+            }
+            ui.show_file_dialog("open-file", dialog);
+        }
+        if ui.action(Cmd::NewFile) {
+            self.show_new_file();
+        }
+        if ui.action(Cmd::NewFolder) {
+            self.dialog = Some(Dialog::NewFolder {
+                name: "new_folder".into(),
+            });
+        }
+        if ui.action(Cmd::Rename) {
+            self.show_rename();
+        }
+        if ui.action(Cmd::Delete) {
+            self.show_delete();
+        }
+        if ui.action(Cmd::Save) {
+            self.save_active();
+        }
+        if ui.action(Cmd::SaveAll) {
+            self.save_all();
+        }
+        if ui.action(Cmd::CloseProject) {
+            self.close_project();
+        }
+        if ui.action(Cmd::SampleVerilog) {
+            self.open_sample(ui, ProjectLanguage::Verilog);
+        }
+        if ui.action(Cmd::SampleVhdl) {
+            self.open_sample(ui, ProjectLanguage::Vhdl);
+        }
+        if ui.action(Cmd::Find) {
+            self.dialog = Some(Dialog::Find {
+                query: self.search_query.clone(),
+            });
+        }
+        if ui.action(Cmd::Refresh) {
+            self.refresh_tree();
+        }
+        if ui.action(Cmd::ViewText) {
+            self.open_active_wave_as(ui, OpenMode::Text);
+        }
+        if ui.action(Cmd::ViewWave) {
+            self.open_active_wave_as(ui, OpenMode::Wave);
+        }
+        if ui.action(Cmd::Run) {
+            self.start_simulation(ui);
+        }
+        if ui.action(Cmd::Anon) {
+            self.start_wave_tool(ui, WaveToolKind::Anonymize);
+        }
+        if ui.action(Cmd::Saif) {
+            self.start_wave_tool(ui, WaveToolKind::ToSaif);
+        }
+        if ui.action(Cmd::About) {
+            self.dialog = Some(Dialog::About);
+        }
+        if ui.action(Cmd::ToggleOutput) {
+            self.bottom_visible = !self.bottom_visible;
+        }
+    }
+
+    fn shell(&mut self, ui: &mut Ui<'_>) {
+        let mut sidebar_w = self.sidebar_w;
+        let mut bottom_h = self.bottom_h;
+        ui.column().fill().children(|ui| {
+            self.shell_body(ui, &mut sidebar_w, &mut bottom_h);
+        });
+        self.sidebar_w = sidebar_w;
+        self.bottom_h = bottom_h;
+    }
+
+    fn shell_body(&mut self, ui: &mut Ui<'_>, sidebar_w: &mut f32, bottom_h: &mut f32) {
+        self.menus(ui);
+        self.toolbar(ui);
+        ui.resizable(sidebar_w)
+            .min(180.0)
+            .max(520.0)
+            .min_rest(420.0)
+            .first(|ui| self.sidebar(ui))
+            .second(|ui| self.workspace(ui, bottom_h));
+        self.status_bar(ui);
+    }
+
+    fn menus(&mut self, ui: &mut Ui<'_>) {
+        ui.menu_bar().children(|ui| {
+            let _ = ui.menu("File").children(|ui| {
+                ui.menu_item("New Verilog Project…").action(Cmd::NewVerilog);
+                ui.menu_item("New VHDL Project…").action(Cmd::NewVhdl);
+                ui.menu_separator();
+                ui.menu_item("Open Existing…").action(Cmd::OpenProject);
+                ui.menu_item("Open File…").action(Cmd::OpenFile);
+                ui.menu_separator();
+                ui.menu_item("New File…").action(Cmd::NewFile);
+                ui.menu_item("New Folder…").action(Cmd::NewFolder);
+                ui.menu_item("Rename File…").action(Cmd::Rename);
+                ui.menu_item("Delete File…").action(Cmd::Delete);
+                ui.menu_separator();
+                ui.menu_item("Save").action(Cmd::Save);
+                ui.menu_item("Save All").action(Cmd::SaveAll);
+                ui.menu_item("Close Project").action(Cmd::CloseProject);
+            });
+            let _ = ui.menu("Samples").children(|ui| {
+                ui.menu_item("Verilog half adder").action(Cmd::SampleVerilog);
+                ui.menu_item("VHDL half adder").action(Cmd::SampleVhdl);
+            });
+            let _ = ui.menu("Edit").children(|ui| {
+                ui.menu_item("Find…").action(Cmd::Find);
+                ui.menu_item("Refresh Explorer").action(Cmd::Refresh);
+            });
+            let _ = ui.menu("View").children(|ui| {
+                ui.menu_item("Text").action(Cmd::ViewText);
+                ui.menu_item("Wave").action(Cmd::ViewWave);
+                ui.menu_separator();
+                ui.menu_item("Output Panel").action(Cmd::ToggleOutput);
+            });
+            let _ = ui.menu("Run").children(|ui| {
+                ui.menu_item("Run Simulation").action(Cmd::Run);
+                ui.menu_item("Anonymize VCD").action(Cmd::Anon);
+                ui.menu_item("Convert to SAIF").action(Cmd::Saif);
+            });
+            let _ = ui.menu("Help").children(|ui| {
+                ui.menu_item("About Verilog IDE").action(Cmd::About);
+            });
+        });
+    }
+
+    fn toolbar(&self, ui: &mut Ui<'_>) {
+        ui.row().gap(8).children(|ui| {
+            ui.button("Run")
+                .primary()
+                .loading(self.sim_running)
+                .action(Cmd::Run);
+            ui.button("Anon VCD").outline().small().action(Cmd::Anon);
+            ui.button("To SAIF").outline().small().action(Cmd::Saif);
+            ui.text(self.brand()).muted();
+        });
+    }
+
+    fn workspace(&mut self, ui: &mut Ui<'_>, bottom_h: &mut f32) {
+        if self.bottom_visible {
+            ui.resizable(bottom_h)
+                .vertical()
+                .size_second()
+                .min(100.0)
+                .max(420.0)
+                .min_rest(160.0)
+                .first(|ui| self.editor_column(ui))
+                .second(|ui| self.bottom_panel(ui));
+        } else {
+            self.editor_column(ui);
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui<'_>) {
+        let rows = self.flat_tree();
+        let header = self
+            .project
+            .as_ref()
+            .map(|project| format!("{} · {}", project.name, project.language.label()));
+        let has_project = header.is_some();
+        let mut toggle = None;
+        let mut picked = None;
+        ui.column().fill().p(8).gap(6).children(|ui| {
+            ui.row().gap(4).children(|ui| {
+                ui.button("File").small().ghost().action(Cmd::NewFile);
+                ui.button("Folder").small().ghost().action(Cmd::NewFolder);
+                ui.button("Rename").small().ghost().action(Cmd::Rename);
+                ui.button("Delete").small().ghost().action(Cmd::Delete);
+                ui.button("Refresh").small().ghost().action(Cmd::Refresh);
+            });
+            if let Some(header) = &header {
+                ui.text(header);
+            } else {
+                ui.text("No project open").muted();
+                ui.button("New Verilog").ghost().action(Cmd::NewVerilog);
+                ui.button("New VHDL").ghost().action(Cmd::NewVhdl);
+                ui.button("Open existing…").ghost().action(Cmd::OpenProject);
+            }
+            ui.separator();
+            ui.scroll().fill().children(|ui| {
+                if rows.is_empty() && has_project {
+                    ui.text("This folder has no files yet.").muted();
+                }
+                for row in &rows {
+                    let marker = if row.is_dir {
+                        if row.open { "▾ " } else { "▸ " }
+                    } else {
+                        ""
+                    };
+                    let label = format!(
+                        "{}{marker}{}",
+                        "  ".repeat(row.depth.saturating_sub(1)),
+                        row.name
+                    );
+                    let button = ui.button(&label).small();
+                    let button = if row.active { button } else { button.ghost() };
+                    if button.clicked() {
+                        if row.is_dir {
+                            toggle = Some(row.path.clone());
+                        } else {
+                            picked = Some(row.path.clone());
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(path) = toggle {
+            self.toggle_dir(path);
+        }
+        if let Some(path) = picked {
+            self.open_path(ui, &path);
+        }
+    }
+
+    fn editor_column(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().children(|ui| {
+            self.tab_bar(ui);
+            self.editor_body(ui);
+        });
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui<'_>) {
+        if self.open.is_empty() {
+            return;
+        }
+        let labels: Vec<(usize, String)> = self
+            .open
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let name = file
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("untitled");
+                let title = if file.dirty {
+                    format!("● {name}")
+                } else {
+                    name.to_string()
+                };
+                (index, title)
+            })
+            .collect();
+        let mut selected = self.active.unwrap_or(0);
+        if self.open.get(selected).is_none() {
+            selected = 0;
+        }
+        let mut closed = None;
+        ui.row().gap(8).children(|ui| {
+            ui.tabs(&mut selected, &labels).closable(&mut closed).line();
+            self.view_switch(ui);
+        });
+        if let Some(index) = closed {
+            self.close_tab(index);
+        } else if self.open.get(selected).is_some() && self.active != Some(selected) {
+            self.active = Some(selected);
+        }
+    }
+
+    fn view_switch(&mut self, ui: &mut Ui<'_>) {
+        let Some(path) = self.active_path().cloned().filter(|path| is_wave_path(path)) else {
+            return;
+        };
+        let mut mode = match self.file_view(&path) {
+            Some(FileView::Waveform) => ViewMode::Waveform,
+            _ => ViewMode::TextEditor,
+        };
+        let changed = ui.segmented(&mut mode).children(|group| {
+            group.item(ViewMode::TextEditor, "Text");
+            group.item(ViewMode::Waveform, "Wave");
+        });
+        if changed {
+            let open_mode = if mode == ViewMode::Waveform {
+                OpenMode::Wave
+            } else {
+                OpenMode::Text
+            };
+            self.open_in(ui, &path, open_mode);
+        }
+    }
+
+    fn editor_body(&mut self, ui: &mut Ui<'_>) {
+        if self.project.is_none() {
+            self.home(ui);
+            return;
+        }
+        if self.open.is_empty() {
+            ui.column().fill().gap(8).children(|ui| {
+                ui.text("No file is open.").muted();
+                ui.button("New file").primary().action(Cmd::NewFile);
+            });
+            return;
+        }
+        if self.active_is_waveform() {
+            self.waveform_body(ui);
+        } else if let Some(index) = self.active {
+            let path = self.open[index].path.clone();
+            ui.key(&path, |ui| self.editor_field(ui, index));
+        }
+    }
+
+    fn home(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().gap(8).children(|ui| {
+            ui.heading("Verilog IDE");
+            ui.text("Create a new project or open an existing folder.")
+                .muted();
+            ui.row().gap(8).children(|ui| {
+                ui.button("New Verilog").primary().action(Cmd::NewVerilog);
+                ui.button("New VHDL").primary().action(Cmd::NewVhdl);
+                ui.button("Open existing").outline().action(Cmd::OpenProject);
+            });
+        });
+    }
+
+    fn editor_field(&mut self, ui: &mut Ui<'_>, index: usize) {
+        let vhdl = verilog_highlighter::vhdl_syntax_for_path(&self.open[index].path);
+        let enabled = verilog_highlighter::syntax_enabled_for_path(&self.open[index].path);
+        let spans = if enabled && self.open[index].content.len() <= 400_000 {
+            verilog_highlighter::highlight_spans(&self.open[index].content, vhdl)
+        } else {
+            Vec::new()
+        };
+        let mut field = ui
+            .textarea(&mut self.open[index].content)
+            .mono()
+            .no_wrap()
+            .h_fill();
+        for (range, color) in spans {
+            field = field.highlight(range, color);
+        }
+        let response = field.response();
+        if response.changed() {
+            self.open[index].dirty = true;
+        }
+        if let Some(range) = self.pending_select.take() {
+            ui.select_text(&response, range.clone());
+            self.open[index].cursor = range.start;
+        }
+        if let Some(selection) = ui.text_selection(&response) {
+            self.open[index].cursor = selection.caret;
+        }
+    }
+
+    fn waveform_body(&mut self, ui: &mut Ui<'_>) {
+        let Some(path) = self.active_path().cloned() else {
+            return;
+        };
+        let tools_ok = !self.sim_running && !self.tool_running;
+        let vcd = is_vcd_path(&path);
+        let file_label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("waveform")
+            .to_string();
+        let mut launch = None;
+        ui.row().gap(8).children(|ui| {
+            let anon = ui.button("Anon VCD").small().outline();
+            let anon = if tools_ok && vcd {
+                anon
+            } else {
+                anon.disabled(true)
+            };
+            if anon.clicked() {
+                launch = Some(WaveToolKind::Anonymize);
+            }
+            let saif = ui.button("To SAIF").small().outline();
+            let saif = if tools_ok { saif } else { saif.disabled(true) };
+            if saif.clicked() {
+                launch = Some(WaveToolKind::ToSaif);
+            }
+            ui.text(file_label).muted();
+        });
+        if let Some(kind) = launch {
+            self.start_wave_tool(ui, kind);
+        }
+
+        let error = match self.waveforms.get(&path) {
+            Some(WaveStatus::Error(message)) => Some(message.clone()),
+            Some(WaveStatus::Ready(wave)) => {
+                ui.text(wave.time_span_label()).muted();
                 None
             }
-        })
+            Some(WaveStatus::Loading) | None => {
+                ui.column().fill().gap(6).children(|ui| {
+                    ui.text("Loading waveform…");
+                    ui.text("Parsed with wellen (Surfer).").muted();
+                });
+                return;
+            }
+        };
+        if let Some(message) = error {
+            let mut open_text = false;
+            ui.column().fill().gap(8).children(|ui| {
+                ui.text("Could not open this waveform.");
+                ui.text(&message).muted();
+                if ui.button("Open as text").primary().clicked() {
+                    open_text = true;
+                }
+            });
+            if open_text {
+                self.open_in(ui, &path, OpenMode::Text);
+            }
+            return;
+        }
+
+        let response = {
+            let Some(WaveStatus::Ready(wave)) = self.waveforms.get(&path) else {
+                return;
+            };
+            ui.canvas(Sizing::FILL, Sizing::FILL)
+                .paint(|painter| waveform::paint(painter, wave))
+        };
+        self.wave_pointer(ui, &path, response);
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::MenuToggle(menu) => {
-                self.menu_open = if self.menu_open == Some(menu) {
-                    None
-                } else {
-                    Some(menu)
-                };
-                Task::none()
-            }
-            Message::MenuClose => {
-                self.menu_open = None;
-                Task::none()
-            }
-            Message::OpenProject => {
-                self.menu_open = None;
-                Task::perform(pick_folder("Open Folder"), Message::ProjectPicked)
-            }
-            Message::ProjectPicked(Ok(Some(path))) => {
-                let load = self.open_folder_path(path);
-                Task::batch([load, editor::scroll_to_y(0.0)])
-            }
-            Message::ProjectPicked(_) => Task::none(),
-            Message::OpenFilePicker => {
-                self.menu_open = None;
-                Task::perform(pick_file("Open File"), Message::FilePicked)
-            }
-            Message::FilePicked(Ok(Some(path))) => {
-                let load = if path.is_dir() {
-                    self.open_folder_path(path)
-                } else if self.project.is_none() {
-                    if let Some(parent) = path.parent() {
-                        let opened = self.open_project(parent.to_path_buf(), None);
-                        let file = self.open_path(&path);
-                        Task::batch([opened, file])
+    fn wave_pointer(&mut self, ui: &Ui<'_>, path: &Path, response: cpui::Response) {
+        let rect = response.rect();
+        if rect.w < 2.0 || rect.h < 2.0 {
+            return;
+        }
+        let scroll = ui.input().scroll;
+        let notches = ui.input().scroll_notches;
+        let pointer = ui.pointer();
+        let local = pointer.map(|(x, y)| (x - rect.x, y - rect.y));
+        let mut drag = self.wave_drag_x;
+        if let Some(WaveStatus::Ready(wave)) = self.waveforms.get_mut(path) {
+            if response.hovered() && scroll.abs() > f32::EPSILON {
+                if let Some((x, _)) = local {
+                    if let Some(time) = wave.time_at(x, rect.w) {
+                        let factor = if scroll > 0.0 { 0.8 } else { 1.25 };
+                        wave.apply_nav(WaveNav::Zoom {
+                            factor,
+                            anchor_time: time,
+                        });
                     } else {
-                        self.log_err(&format!("Not a folder: {}", path.display()));
-                        Task::none()
-                    }
-                } else {
-                    self.open_path(&path)
-                };
-                Task::batch([load, editor::scroll_to_y(0.0)])
-            }
-            Message::FilePicked(_) => Task::none(),
-            Message::ShowNewProject(language) => {
-                self.menu_open = None;
-                self.dialog = Some(Dialog::NewProject {
-                    language,
-                    name: "half_adder".into(),
-                });
-                Task::none()
-            }
-            Message::OpenSample(language) => {
-                self.menu_open = None;
-                if let Some(sample) = project::locate_language_sample(language) {
-                    let load = self.open_project(sample, Some(language));
-                    let which = match language {
-                        ProjectLanguage::Verilog => {
-                            "Opened the Verilog half adder. Press F5 to simulate with xezim.\n"
-                        }
-                        ProjectLanguage::Vhdl => {
-                            "Opened the VHDL half adder. Press F5 to simulate with yavs.\n"
-                        }
-                    };
-                    self.log(which);
-                    Task::batch([load, editor::scroll_to_y(0.0)])
-                } else {
-                    self.log_err("That bundled sample was not found under samples/.");
-                    Task::none()
-                }
-            }
-            Message::LanguageChosen(language) => {
-                let root = match self.dialog.take() {
-                    Some(Dialog::ChooseLanguage { root }) => root,
-                    other => {
-                        self.dialog = other;
-                        return Task::none();
-                    }
-                };
-                let load = self.open_project(root, Some(language));
-                Task::batch([load, editor::scroll_to_y(0.0)])
-            }
-            Message::ShowRename => {
-                self.show_rename();
-                Task::none()
-            }
-            Message::ShowDelete => {
-                self.show_delete();
-                Task::none()
-            }
-            Message::DumpModeHint => {
-                self.menu_open = None;
-                self.status = "Open a .vcd, .fst, or .ghw file to choose Text or Wave.".into();
-                Task::none()
-            }
-            Message::CloseProject => {
-                self.menu_open = None;
-                if !self.save_dirty() {
-                    return Task::none();
-                }
-                self.project = None;
-                self.tree = None;
-                self.explorer_sel = None;
-                self.expanded.clear();
-                self.open.clear();
-                self.active = None;
-                self.waveforms.clear();
-                self.status = "No project".into();
-                self.reload_editor()
-            }
-            Message::RefreshExplorer => {
-                if let Some(project) = self.project.as_ref() {
-                    self.tree = Some(project.refresh_tree());
-                }
-                Task::none()
-            }
-            Message::OpenFile(path) => {
-                let load = self.open_path(&path);
-                Task::batch([load, editor::scroll_to_y(0.0)])
-            }
-            Message::OpenAs(path, mode) => {
-                self.menu_open = None;
-                let mode = match mode {
-                    ViewMode::TextEditor => OpenMode::Text,
-                    ViewMode::Waveform => OpenMode::Wave,
-                };
-                let load = self.open_in(&path, mode);
-                Task::batch([load, editor::scroll_to_y(0.0)])
-            }
-            Message::ToggleDir(path) => {
-                self.explorer_sel = Some(path.clone());
-                if self.expanded.contains(&path) {
-                    self.expanded.remove(&path);
-                } else {
-                    self.expanded.insert(path);
-                }
-                Task::none()
-            }
-            Message::SelectTab(idx) => {
-                self.sync_editor_to_active();
-                self.active = Some(idx);
-                self.reload_editor()
-            }
-            Message::CloseTab(idx) => {
-                self.sync_editor_to_active();
-                if self.open.get(idx).map(|f| f.dirty).unwrap_or(false) {
-                    let _ = save_file(&mut self.open[idx]);
-                }
-                if let Some(file) = self.open.get(idx) {
-                    self.waveforms.remove(&file.path);
-                }
-                self.open.remove(idx);
-                self.active = if self.open.is_empty() {
-                    None
-                } else {
-                    Some(idx.min(self.open.len() - 1))
-                };
-                self.reload_editor()
-            }
-            Message::EditorScrolled { offset_y, view_h } => {
-                self.editor_scroll_y = offset_y.max(0.0);
-                if view_h > 1.0 {
-                    self.editor_view_h = view_h;
-                }
-                Task::none()
-            }
-            Message::EditorPage(direction) => self.page_cursor(direction),
-            Message::EditorAction(action) => {
-                if self.active_is_waveform() {
-                    return Task::none();
-                }
-                if let text_editor::Action::Scroll { lines } = action {
-                    return editor::scroll_by_lines(lines);
-                }
-                if action.is_edit() {
-                    if let Some(i) = self.active {
-                        if let Some(file) = self.open.get_mut(i) {
-                            file.dirty = true;
-                        }
+                        let dy = if notches { scroll * 48.0 } else { scroll };
+                        wave.scroll_by(-dy, rect.h);
                     }
                 }
-                let follow = matches!(
-                    action,
-                    text_editor::Action::Move(_)
-                        | text_editor::Action::Select(_)
-                        | text_editor::Action::Click(_)
-                        | text_editor::Action::Edit(_)
-                );
-                self.editor_content.perform(action);
-                self.sync_editor_to_active();
-                if follow {
-                    self.ensure_cursor_visible()
-                } else {
-                    Task::none()
-                }
             }
-            Message::Save => {
-                self.menu_open = None;
-                self.sync_editor_to_active();
-                if let Some(i) = self.active {
-                    match save_file(&mut self.open[i]) {
-                        Ok(()) => {
-                            let path = self.open[i].path.display().to_string();
-                            self.status = format!("Saved {path}");
-                            self.log(&format!("Saved {path}\n"));
-                        }
-                        Err(e) => self.log_err(&e),
-                    }
-                }
-                Task::none()
-            }
-            Message::SaveAll => {
-                self.menu_open = None;
-                self.sync_editor_to_active();
-                let mut errors = Vec::new();
-                for f in &mut self.open {
-                    if f.dirty {
-                        if let Err(e) = save_file(f) {
-                            errors.push(e);
-                        }
-                    }
-                }
-                for e in errors {
-                    self.problems.push(e.clone());
-                    self.log(&format!("ERROR: {e}\n"));
-                }
-                self.status = "Saved all".into();
-                Task::none()
-            }
-            Message::ShowNewFile => {
-                self.menu_open = None;
-                let ext = self
-                    .project
-                    .as_ref()
-                    .map(|project| project.language.source_extension())
-                    .unwrap_or("v");
-                self.dialog = Some(Dialog::NewFile {
-                    name: format!("untitled.{ext}"),
-                });
-                Task::none()
-            }
-            Message::ShowNewFolder => {
-                self.menu_open = None;
-                self.dialog = Some(Dialog::NewFolder {
-                    name: "new_folder".into(),
-                });
-                Task::none()
-            }
-            Message::ShowFind => {
-                self.menu_open = None;
-                self.dialog = Some(Dialog::Find {
-                    query: self.search_query.clone(),
-                });
-                Task::none()
-            }
-            Message::ShowAbout => {
-                self.menu_open = None;
-                self.dialog = Some(Dialog::About);
-                Task::none()
-            }
-            Message::DialogInput(value) => {
-                match &mut self.dialog {
-                    Some(Dialog::NewFile { name }) => *name = value,
-                    Some(Dialog::NewFolder { name }) => *name = value,
-                    Some(Dialog::RenameFile { name, .. }) => *name = value,
-                    Some(Dialog::Find { query }) => *query = value,
-                    Some(Dialog::NewProject { name, .. }) => *name = value,
-                    _ => {}
-                }
-                Task::none()
-            }
-            Message::DialogConfirm => {
-                let dialog = self.dialog.take();
-                if let Some(dialog) = dialog {
-                    match dialog {
-                        Dialog::NewFile { name } => {
-                            self.create_file(&name);
-                            return editor::scroll_to_y(0.0);
-                        }
-                        Dialog::NewFolder { name } => self.create_folder(&name),
-                        Dialog::RenameFile { from, name } => self.rename_selected(&from, &name),
-                        Dialog::DeleteFile { path } => self.delete_selected(&path),
-                        Dialog::Find { query } => {
-                            self.search_query = query;
-                            self.find_next();
-                            return self.ensure_cursor_visible();
-                        }
-                        Dialog::About => {}
-                        Dialog::NewProject { language, name } => {
-                            match project::create_project(&name, language) {
-                                Ok(created) => {
-                                    let root = created.root.clone();
-                                    return self.open_project(root, Some(language));
-                                }
-                                Err(err) => self.log_err(&err),
+            if response.pressed() {
+                if let Some((x, _)) = local {
+                    if wave.time_at(x, rect.w).is_some() {
+                        if let Some(last) = drag {
+                            let dx = x - last;
+                            if dx.abs() > 0.5 {
+                                let dt = wave.dt_of_dx(dx, rect.w);
+                                wave.apply_nav(WaveNav::Pan { dt });
                             }
+                        } else if let Some(time) = wave.time_at(x, rect.w) {
+                            wave.apply_nav(WaveNav::SetCursor { time });
                         }
-                        Dialog::ChooseLanguage { .. } => {}
+                        drag = Some(x);
                     }
                 }
-                Task::none()
+            } else {
+                drag = None;
             }
-            Message::DialogCancel => {
-                self.dialog = None;
-                Task::none()
+        }
+        self.wave_drag_x = drag;
+    }
+
+    fn bottom_panel(&mut self, ui: &mut Ui<'_>) {
+        let problems = format!("Problems ({})", self.problems.len());
+        ui.column().fill().p(8).gap(6).children(|ui| {
+            self.bottom_toolbar(ui, &problems);
+            self.bottom_body(ui);
+        });
+    }
+
+    fn bottom_toolbar(&mut self, ui: &mut Ui<'_>, problems: &str) {
+        ui.row().gap(8).children(|ui| {
+            ui.segmented(&mut self.bottom).children(|group| {
+                group.item(BottomTab::Console, "Output");
+                group.item(BottomTab::Problems, problems);
+            });
+            if ui.button("Hide").ghost().small().clicked() {
+                self.bottom_visible = false;
             }
-            Message::BottomTabSelected(tab) => {
-                self.bottom = tab;
-                Task::none()
-            }
-            Message::ToggleBottomPanel => {
-                self.bottom_visible = !self.bottom_visible;
-                Task::none()
-            }
-            Message::ClearBottom => {
+            if ui.button("Clear").ghost().small().clicked() {
                 match self.bottom {
                     BottomTab::Console => self.console.clear(),
                     BottomTab::Problems => self.problems.clear(),
                 }
-                Task::none()
             }
-            Message::RunSim => self.start_simulation(),
-            Message::AnonymizeVcd => self.start_wave_tool(WaveToolKind::Anonymize),
-            Message::VcdToSaif => self.start_wave_tool(WaveToolKind::ToSaif),
-            Message::WaveToolFinished(result) => self.finish_wave_tool(result),
-            Message::SimFinished(result) => {
-                self.sim_running = false;
-                self.bottom = BottomTab::Console;
-                self.bottom_visible = true;
-                if !result.log.is_empty() {
-                    if !self.console.ends_with('\n') && !self.console.is_empty() {
-                        self.console.push('\n');
-                    }
-                    self.console.push_str(&result.log);
-                    if !result.log.ends_with('\n') {
-                        self.console.push('\n');
-                    }
-                }
-                let tool = self
-                    .project
-                    .as_ref()
-                    .map(|project| project.language.simulator())
-                    .unwrap_or("simulator");
-                self.refresh_tree();
-                if !result.ok {
-                    self.problems
-                        .push(format!("{tool} simulation failed. See OUTPUT."));
-                    self.status = "Simulation failed".into();
-                }
-                if let Some(wave) = result.wave {
-                    if result.ok {
-                        self.status = format!("Wrote {}", wave.display());
-                    }
-                    self.waveforms.remove(&wave);
-                    let load = self.open_in(&wave, OpenMode::Wave);
-                    return Task::batch([load, editor::scroll_to_y(0.0)]);
-                }
-                if result.ok {
-                    self.status = "Simulation finished (no waveform)".into();
-                    let hint = match self.project.as_ref().map(|project| project.language) {
-                        Some(ProjectLanguage::Vhdl) => {
-                            "Simulation finished but no waveform was produced."
-                        }
-                        _ => {
-                            "Simulation finished but no .vcd was produced. Add $dumpfile / $dumpvars to the testbench."
-                        }
-                    };
-                    self.problems.push(hint.into());
-                }
-                Task::none()
+        });
+    }
+
+    fn bottom_body(&mut self, ui: &mut Ui<'_>) {
+        match self.bottom {
+            BottomTab::Console => {
+                let console = self.console.clone();
+                ui.scroll().fill().children(|ui| {
+                    ui.text(console).mono();
+                });
             }
-            Message::WaveNav(nav) => {
-                if let Some(path) = self.active_path().cloned() {
-                    if let Some(WaveStatus::Ready(wave)) = self.waveforms.get_mut(&path) {
-                        wave.apply_nav(nav);
-                    }
-                }
-                Task::none()
-            }
-            Message::WaveLoaded(path, result) => {
-                match result {
-                    Ok(wave) => {
-                        let n = wave.trace_count();
-                        self.log(&format!(
-                            "Loaded waveform {} ({n} signals) with wellen (Surfer).\n",
-                            path.display()
-                        ));
-                        self.waveforms
-                            .insert(path.clone(), WaveStatus::Ready(wave));
-                        self.status = format!("Waveform {} ({n} signals)", path.display());
-                    }
-                    Err(e) => {
-                        self.waveforms
-                            .insert(path.clone(), WaveStatus::Error(e.clone()));
-                        self.log_err(&e);
-                        if let Some(file) = self.open.iter_mut().find(|f| f.path == path) {
-                            file.view = FileView::Text;
+            BottomTab::Problems => {
+                if self.problems.is_empty() {
+                    ui.text("No problems detected.").muted();
+                } else {
+                    let problems = self.problems.clone();
+                    ui.scroll().fill().children(|ui| {
+                        for (index, problem) in problems.iter().enumerate() {
+                            ui.text(format!("{}. {problem}", index + 1));
                         }
-                        let reload = self.active_path() == Some(&path);
-                        if reload {
-                            return self.reload_editor();
-                        }
-                    }
+                    });
                 }
-                Task::none()
             }
         }
     }
 
-    fn start_simulation(&mut self) -> Task<Message> {
-        self.menu_open = None;
-        if self.sim_running || self.tool_running {
-            return Task::none();
+    fn status_bar(&self, ui: &mut Ui<'_>) {
+        let branch = self
+            .project
+            .as_ref()
+            .map(|project| format!("{} · {}", project.name, project.language.label()))
+            .unwrap_or_else(|| "No project".into());
+        let sim = if self.sim_running {
+            "Simulating"
+        } else if self.tool_running {
+            "Working"
+        } else {
+            self.project
+                .as_ref()
+                .map(|project| project.language.simulator())
+                .unwrap_or("Ready")
+        };
+        let detail = self.status_detail();
+        ui.separator();
+        ui.row().gap(16).children(|ui| {
+            ui.text(branch);
+            ui.text(sim).muted();
+            ui.text(detail).muted();
+        });
+    }
+
+    fn status_detail(&self) -> String {
+        let Some(index) = self.active else {
+            return self.status.clone();
+        };
+        let Some(file) = self.open.get(index) else {
+            return self.status.clone();
+        };
+        if file.view == FileView::Waveform {
+            let extra = self
+                .waveforms
+                .get(&file.path)
+                .map(|status| match status {
+                    WaveStatus::Ready(wave) => wave
+                        .cursor_label()
+                        .unwrap_or_else(|| wave.time_span_label()),
+                    WaveStatus::Loading => "loading…".into(),
+                    WaveStatus::Error(_) => "error".into(),
+                })
+                .unwrap_or_else(|| "waveform".into());
+            return format!("{extra}   {}", file.path.display());
         }
-        if self.dialog.is_some() {
-            return Task::none();
+        let (line, column) = cursor_line_col(&file.content, file.cursor);
+        let dirty = if file.dirty { " *" } else { "" };
+        format!("Ln {line}, Col {column}{dirty}   {}", file.path.display())
+    }
+
+    fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if ui.dialog_dismissed(DIALOG) {
+            self.dialog = None;
+            return;
         }
-        self.sync_editor_to_active();
+        let Some(dialog) = self.dialog.clone() else {
+            return;
+        };
+        if !ui.is_dialog_open(DIALOG) {
+            ui.open_dialog(DIALOG);
+        }
+        let title = dialog_title(&dialog);
+        let mut next = dialog;
+        let mut action = DialogAction::None;
+        let _ = ui.dialog(DIALOG).title(title).children(|ui| {
+            fill_dialog(ui, &mut next, &mut action);
+        });
+        match action {
+            DialogAction::None => self.dialog = Some(next),
+            DialogAction::Cancel => {
+                self.dialog = None;
+                ui.close_dialog(DIALOG);
+            }
+            DialogAction::Confirm => {
+                self.dialog = None;
+                ui.close_dialog(DIALOG);
+                self.apply_dialog(ui, next);
+            }
+            DialogAction::Language(language) => {
+                let Dialog::ChooseLanguage { root } = next else {
+                    self.dialog = Some(next);
+                    return;
+                };
+                self.dialog = None;
+                ui.close_dialog(DIALOG);
+                self.open_project(ui, root, Some(language));
+            }
+        }
+    }
+
+    fn apply_dialog(&mut self, ui: &Ui<'_>, dialog: Dialog) {
+        match dialog {
+            Dialog::NewFile { name } => self.create_file(ui, &name),
+            Dialog::NewFolder { name } => self.create_folder(&name),
+            Dialog::RenameFile { from, name } => self.rename_selected(&from, &name),
+            Dialog::DeleteFile { path } => self.delete_selected(&path),
+            Dialog::Find { query } => {
+                self.search_query = query;
+                self.find_next();
+            }
+            Dialog::About | Dialog::ChooseLanguage { .. } => {}
+            Dialog::NewProject { language, name } => match project::create_project(&name, language)
+            {
+                Ok(created) => {
+                    let root = created.root.clone();
+                    self.open_project(ui, root, Some(language));
+                }
+                Err(err) => self.log_err(&err),
+            },
+        }
+    }
+
+    fn show_new_project(&mut self, language: ProjectLanguage) {
+        self.dialog = Some(Dialog::NewProject {
+            language,
+            name: "half_adder".into(),
+        });
+    }
+
+    fn show_new_file(&mut self) {
+        let ext = self
+            .project
+            .as_ref()
+            .map(|project| project.language.source_extension())
+            .unwrap_or("v");
+        self.dialog = Some(Dialog::NewFile {
+            name: format!("untitled.{ext}"),
+        });
+    }
+
+    fn open_sample(&mut self, ui: &Ui<'_>, language: ProjectLanguage) {
+        if let Some(sample) = project::locate_language_sample(language) {
+            self.open_project(ui, sample, Some(language));
+            let which = match language {
+                ProjectLanguage::Verilog => {
+                    "Opened the Verilog half adder. Press F5 to simulate with xezim.\n"
+                }
+                ProjectLanguage::Vhdl => {
+                    "Opened the VHDL half adder. Press F5 to simulate with xezim.\n"
+                }
+            };
+            self.log(which);
+        } else {
+            self.log_err("That bundled sample was not found under samples/.");
+        }
+    }
+
+    fn open_active_wave_as(&mut self, ui: &Ui<'_>, mode: OpenMode) {
+        match self.active_path().cloned().filter(|path| is_wave_path(path)) {
+            Some(path) => self.open_in(ui, &path, mode),
+            None => {
+                self.status = "Open a .vcd, .fst, or .ghw file to choose Text or Wave.".into();
+            }
+        }
+    }
+
+    fn start_simulation(&mut self, ui: &Ui<'_>) {
+        if self.sim_running || self.tool_running || self.dialog.is_some() {
+            return;
+        }
         let mut errors = Vec::new();
-        for f in &mut self.open {
-            if f.dirty {
-                if let Err(e) = save_file(f) {
-                    errors.push(e);
+        for file in &mut self.open {
+            if file.dirty {
+                if let Err(err) = save_file(file) {
+                    errors.push(err);
                 }
             }
         }
         if !errors.is_empty() {
-            for e in errors {
-                self.problems.push(e.clone());
-                self.log(&format!("ERROR: {e}\n"));
+            for err in errors {
+                self.log_err(&err);
             }
             self.log_err("Save failed; simulation not started.");
-            return Task::none();
+            return;
         }
-
         let Some(project) = self.project.clone() else {
             self.log_err("Create or open a Verilog or VHDL project, then click Run.");
-            return Task::none();
+            return;
         };
         let active = self.active_path().cloned();
         let root = project.root.clone();
+        let open = self.open.clone();
         match project.language {
-            ProjectLanguage::Verilog => match sim::prepare_job(&root, active.as_deref(), &self.open)
-            {
+            ProjectLanguage::Verilog => match sim::prepare_job(&root, active.as_deref(), &open) {
                 Ok(job) => {
                     self.sim_running = true;
                     self.bottom = BottomTab::Console;
@@ -672,37 +999,102 @@ impl VerilogIde {
                     self.status = "Running xezim…".into();
                     self.log("Simulating with xezim (--wave) to generate a VCD…\n");
                     self.log(&format!("{}\n", job.command_preview()));
-                    Task::perform(sim::run_job_async(job), Message::SimFinished)
+                    self.spawn_sim(ui, job);
                 }
-                Err(err) => {
-                    self.log_err(&err);
-                    Task::none()
-                }
+                Err(err) => self.log_err(&err),
             },
-            ProjectLanguage::Vhdl => {
-                match vhdl_sim::prepare_job(&root, active.as_deref(), &self.open) {
-                    Ok(job) => {
-                        self.sim_running = true;
-                        self.bottom = BottomTab::Console;
-                        self.bottom_visible = true;
-                        self.status = "Running yavs…".into();
-                        self.log("Simulating with yavs (--wave) to generate an FST…\n");
-                        self.log(&format!("{}\n", job.command_preview()));
-                        Task::perform(vhdl_sim::run_job_async(job), Message::SimFinished)
-                    }
-                    Err(err) => {
-                        self.log_err(&err);
-                        Task::none()
-                    }
+            ProjectLanguage::Vhdl => match vhdl_sim::prepare_job(&root, active.as_deref(), &open) {
+                Ok(job) => {
+                    self.sim_running = true;
+                    self.bottom = BottomTab::Console;
+                    self.bottom_visible = true;
+                    self.status = "Running xezim…".into();
+                    self.log("Simulating with xezim (--wave) to generate a VCD…\n");
+                    self.log(&format!("{}\n", job.command_preview()));
+                    self.spawn_vhdl(ui, job);
                 }
+                Err(err) => self.log_err(&err),
+            },
+        }
+    }
+
+    fn spawn_sim(&mut self, ui: &Ui<'_>, job: sim::SimJob) {
+        let (tx, rx) = mpsc::channel();
+        let waker = ui.waker();
+        match std::thread::Builder::new().name("xezim".into()).spawn(move || {
+            let result = sim::run_job(&job);
+            let _ = tx.send(result);
+            waker.wake();
+        }) {
+            Ok(_) => self.sim_rx = Some(rx),
+            Err(err) => {
+                self.sim_running = false;
+                self.log_err(&err.to_string());
             }
         }
     }
 
-    fn start_wave_tool(&mut self, kind: WaveToolKind) -> Task<Message> {
-        self.menu_open = None;
+    fn spawn_vhdl(&mut self, ui: &Ui<'_>, job: vhdl_sim::VhdlJob) {
+        let (tx, rx) = mpsc::channel();
+        let waker = ui.waker();
+        match std::thread::Builder::new().name("xezim".into()).spawn(move || {
+            let result = vhdl_sim::run_job(&job);
+            let _ = tx.send(result);
+            waker.wake();
+        }) {
+            Ok(_) => self.sim_rx = Some(rx),
+            Err(err) => {
+                self.sim_running = false;
+                self.log_err(&err.to_string());
+            }
+        }
+    }
+
+    fn finish_sim(&mut self, ui: &Ui<'_>, result: SimResult) {
+        self.sim_running = false;
+        self.bottom = BottomTab::Console;
+        self.bottom_visible = true;
+        if !result.log.is_empty() {
+            if !self.console.ends_with('\n') && !self.console.is_empty() {
+                self.console.push('\n');
+            }
+            self.console.push_str(&result.log);
+            if !result.log.ends_with('\n') {
+                self.console.push('\n');
+            }
+        }
+        let tool = self
+            .project
+            .as_ref()
+            .map(|project| project.language.simulator())
+            .unwrap_or("simulator");
+        self.refresh_tree();
+        if !result.ok {
+            self.problems
+                .push(format!("{tool} simulation failed. See Output."));
+            self.status = "Simulation failed".into();
+        }
+        if let Some(wave) = result.wave {
+            if result.ok {
+                self.status = format!("Wrote {}", wave.display());
+            }
+            self.waveforms.remove(&wave);
+            self.open_in(ui, &wave, OpenMode::Wave);
+            return;
+        }
+        if result.ok {
+            self.status = "Simulation finished (no waveform)".into();
+            let hint = match self.project.as_ref().map(|project| project.language) {
+                Some(ProjectLanguage::Vhdl) => "Simulation finished but no .vcd was produced.",
+                _ => "Simulation finished but no .vcd was produced. Add $dumpfile / $dumpvars to the testbench.",
+            };
+            self.problems.push(hint.into());
+        }
+    }
+
+    fn start_wave_tool(&mut self, ui: &Ui<'_>, kind: WaveToolKind) {
         if self.sim_running || self.tool_running {
-            return Task::none();
+            return;
         }
         let open: Vec<PathBuf> = self.open.iter().map(|file| file.path.clone()).collect();
         let input = match wave_tools::pick_input(
@@ -712,12 +1104,11 @@ impl VerilogIde {
             kind,
         ) {
             Ok(path) => path,
-            Err(e) => {
-                self.log_err(&e);
-                return Task::none();
+            Err(err) => {
+                self.log_err(&err);
+                return;
             }
         };
-
         self.tool_running = true;
         self.bottom = BottomTab::Console;
         self.bottom_visible = true;
@@ -727,18 +1118,32 @@ impl VerilogIde {
         };
         self.status = status.into();
         self.log(&format!("{label}: {}\n", input.display()));
-        Task::perform(wave_tools::run_async(kind, input), Message::WaveToolFinished)
+        let (tx, rx) = mpsc::channel();
+        let waker = ui.waker();
+        match std::thread::Builder::new()
+            .name("wave-tool".into())
+            .spawn(move || {
+                let result = wave_tools::run(kind, &input);
+                let _ = tx.send(result);
+                waker.wake();
+            }) {
+            Ok(_) => self.tool_rx = Some(rx),
+            Err(err) => {
+                self.tool_running = false;
+                self.log_err(&err.to_string());
+            }
+        }
     }
 
-    fn finish_wave_tool(&mut self, result: Result<WaveToolOutput, String>) -> Task<Message> {
+    fn finish_wave_tool(&mut self, ui: &Ui<'_>, result: Result<WaveToolOutput, String>) {
         self.tool_running = false;
         self.bottom = BottomTab::Console;
         self.bottom_visible = true;
         let output = match result {
             Ok(output) => output,
-            Err(e) => {
-                self.log_err(&e);
-                return Task::none();
+            Err(err) => {
+                self.log_err(&err);
+                return;
             }
         };
         self.log(&output.log);
@@ -750,24 +1155,37 @@ impl VerilogIde {
         } else {
             OpenMode::Auto
         };
-        let load = self.open_in(&output.output, mode);
-        Task::batch([load, editor::scroll_to_y(0.0)])
+        self.open_in(ui, &output.output, mode);
     }
 
-    fn drop_open_path(&mut self, path: &Path) {
-        self.sync_editor_to_active();
-        let Some(idx) = self.open.iter().position(|file| file.path == path) else {
-            return;
-        };
-        self.waveforms.remove(path);
-        self.open.remove(idx);
-        self.active = match self.active {
-            // The editor still shows this buffer. Leave no active file so the
-            // next open does not copy that text into a different tab.
-            Some(active) if active == idx => None,
-            Some(active) if active > idx => Some(active - 1),
-            other => other,
-        };
+    fn finish_wave(&mut self, path: PathBuf, result: Result<WaveView, String>) {
+        match result {
+            Ok(wave) => {
+                let count = wave.trace_count();
+                self.log(&format!(
+                    "Loaded waveform {} ({count} signals) with wellen (Surfer).\n",
+                    path.display()
+                ));
+                self.status = format!("Waveform {} ({count} signals)", path.display());
+                self.waveforms.insert(path, WaveStatus::Ready(wave));
+            }
+            Err(err) => {
+                self.log_err(&err);
+                self.waveforms
+                    .insert(path.clone(), WaveStatus::Error(err));
+                if let Some(file) = self.open.iter_mut().find(|file| file.path == path) {
+                    file.view = FileView::Text;
+                }
+            }
+        }
+    }
+
+    fn cancel_jobs(&mut self) {
+        self.sim_rx = None;
+        self.tool_rx = None;
+        self.wave_rx.clear();
+        self.sim_running = false;
+        self.tool_running = false;
     }
 
     fn refresh_tree(&mut self) {
@@ -776,7 +1194,7 @@ impl VerilogIde {
         }
     }
 
-    fn open_folder_path(&mut self, path: PathBuf) -> Task<Message> {
+    fn open_folder_path(&mut self, ui: &Ui<'_>, path: PathBuf) {
         let folder = if path.is_dir() {
             path
         } else if let Some(parent) = path.parent() {
@@ -788,33 +1206,47 @@ impl VerilogIde {
             parent.to_path_buf()
         } else {
             self.log_err(&format!("Not a folder: {}", path.display()));
-            return Task::none();
+            return;
         };
-
         if !folder.is_dir() {
             self.log_err(&format!("Not a folder: {}", folder.display()));
-            return Task::none();
+            return;
         }
-
-        self.open_project(folder, None)
+        self.open_project(ui, folder, None);
     }
 
-    fn open_project(&mut self, root: PathBuf, language: Option<ProjectLanguage>) -> Task<Message> {
+    fn open_picked(&mut self, ui: &Ui<'_>, path: PathBuf) {
+        if path.is_dir() {
+            self.open_folder_path(ui, path);
+        } else if self.project.is_none() {
+            if let Some(parent) = path.parent() {
+                self.open_project(ui, parent.to_path_buf(), None);
+                self.open_path(ui, &path);
+            } else {
+                self.log_err(&format!("Not a folder: {}", path.display()));
+            }
+        } else {
+            self.open_path(ui, &path);
+        }
+    }
+
+    fn open_project(&mut self, ui: &Ui<'_>, root: PathBuf, language: Option<ProjectLanguage>) {
         if !self.save_dirty() {
-            return Task::none();
+            return;
         }
         let project = match project::load_project(root.clone(), language) {
             Ok(project) => project,
             Err(LoadError::NeedLanguage) => {
                 self.dialog = Some(Dialog::ChooseLanguage { root });
                 self.status = "Choose Verilog or VHDL for this folder.".into();
-                return Task::none();
+                return;
             }
             Err(LoadError::Io(err)) => {
                 self.log_err(&err);
-                return Task::none();
+                return;
             }
         };
+        self.cancel_jobs();
         self.log(&format!(
             "Opened {} project {} ({})\nRun simulates with {}.\n",
             project.language.label(),
@@ -837,30 +1269,37 @@ impl VerilogIde {
         self.open.clear();
         self.active = None;
         self.waveforms.clear();
+        self.pending_select = None;
         self.status = format!(
             "{} · {}",
             self.project.as_ref().unwrap().name,
             language.label()
         );
-        self.load_active_into_editor();
-
-        let mut tasks = Vec::new();
         for path in initial_editor_files(&root, language) {
-            tasks.push(self.open_path(&path));
+            self.open_path(ui, &path);
         }
         if !self.open.is_empty() {
             self.active = Some(0);
-            self.load_active_into_editor();
-        }
-        if tasks.is_empty() {
-            Task::none()
-        } else {
-            Task::batch(tasks)
         }
     }
 
+    fn close_project(&mut self) {
+        if !self.save_dirty() {
+            return;
+        }
+        self.cancel_jobs();
+        self.project = None;
+        self.tree = None;
+        self.explorer_sel = None;
+        self.expanded.clear();
+        self.open.clear();
+        self.active = None;
+        self.waveforms.clear();
+        self.pending_select = None;
+        self.status = "No project".into();
+    }
+
     fn save_dirty(&mut self) -> bool {
-        self.sync_editor_to_active();
         let mut errors = Vec::new();
         for file in &mut self.open {
             if file.dirty {
@@ -876,26 +1315,57 @@ impl VerilogIde {
         ok
     }
 
-    fn open_path(&mut self, path: &Path) -> Task<Message> {
-        self.open_in(path, OpenMode::Auto)
+    fn save_active(&mut self) {
+        let Some(index) = self.active else {
+            return;
+        };
+        if self.active_is_waveform() {
+            return;
+        }
+        match save_file(&mut self.open[index]) {
+            Ok(()) => {
+                let path = self.open[index].path.display().to_string();
+                self.status = format!("Saved {path}");
+                self.log(&format!("Saved {path}\n"));
+            }
+            Err(err) => self.log_err(&err),
+        }
     }
 
-    fn open_in(&mut self, path: &Path, mode: OpenMode) -> Task<Message> {
-        self.sync_editor_to_active();
+    fn save_all(&mut self) {
+        let mut errors = Vec::new();
+        for file in &mut self.open {
+            if file.dirty {
+                if let Err(err) = save_file(file) {
+                    errors.push(err);
+                }
+            }
+        }
+        for err in errors {
+            self.log_err(&err);
+        }
+        self.status = "Saved all".into();
+    }
+
+    fn open_path(&mut self, ui: &Ui<'_>, path: &Path) {
+        self.open_in(ui, path, OpenMode::Auto)
+    }
+
+    fn open_in(&mut self, ui: &Ui<'_>, path: &Path, mode: OpenMode) {
         self.explorer_sel = Some(path.to_path_buf());
         let existing = self.open.iter().position(|file| file.path == path);
         let want_wave = match mode {
             OpenMode::Wave => true,
             OpenMode::Text => false,
             OpenMode::Auto => existing
-                .and_then(|idx| self.open.get(idx))
+                .and_then(|index| self.open.get(index))
                 .map(|file| file.view == FileView::Waveform)
                 .unwrap_or_else(|| is_wave_path(path)),
         } && is_wave_path(path);
 
-        if let Some(idx) = existing {
-            self.active = Some(idx);
-            if let Some(file) = self.open.get_mut(idx) {
+        if let Some(index) = existing {
+            self.active = Some(index);
+            if let Some(file) = self.open.get_mut(index) {
                 file.view = if want_wave {
                     FileView::Waveform
                 } else {
@@ -907,13 +1377,10 @@ impl VerilogIde {
                     }
                 }
             }
-            let load = if want_wave {
-                self.ensure_wave_loaded(path)
-            } else {
-                Task::none()
-            };
-            self.load_active_into_editor();
-            return load;
+            if want_wave {
+                self.ensure_wave_loaded(ui, path);
+            }
+            return;
         }
 
         let mut file = match load_file(path) {
@@ -927,8 +1394,7 @@ impl VerilogIde {
             },
             Err(err) => {
                 self.log_err(&err);
-                self.problems.push(err);
-                return Task::none();
+                return;
             }
         };
         file.view = if want_wave {
@@ -939,128 +1405,84 @@ impl VerilogIde {
         self.open.push(file);
         self.active = Some(self.open.len() - 1);
         self.status = format!("Opened {}", path.display());
-        let load = if want_wave {
-            self.ensure_wave_loaded(path)
-        } else {
-            Task::none()
-        };
-        self.load_active_into_editor();
-        load
+        if want_wave {
+            self.ensure_wave_loaded(ui, path);
+        }
     }
 
-    fn ensure_wave_loaded(&mut self, path: &Path) -> Task<Message> {
+    fn ensure_wave_loaded(&mut self, ui: &Ui<'_>, path: &Path) {
         let skip = matches!(
             self.waveforms.get(path),
             Some(WaveStatus::Ready(_)) | Some(WaveStatus::Loading)
         );
         if skip {
-            Task::none()
-        } else {
-            self.waveforms
-                .insert(path.to_path_buf(), WaveStatus::Loading);
-            self.status = format!("Loading waveform {}…", path.display());
-            Task::perform(waveform::load_wave_async(path.to_path_buf()), |(p, r)| {
-                Message::WaveLoaded(p, r)
-            })
-        }
-    }
-
-    fn active_is_waveform(&self) -> bool {
-        self.active
-            .and_then(|i| self.open.get(i))
-            .is_some_and(|f| f.view == FileView::Waveform)
-    }
-
-    fn sync_editor_to_active(&mut self) {
-        if self.active_is_waveform() {
             return;
         }
-        if let Some(i) = self.active {
-            if let Some(file) = self.open.get_mut(i) {
-                file.content = self.editor_content.text();
-                let (line, col) = self.editor_content.cursor_position();
-                file.cursor = cursor_from_line_col(&file.content, line, col);
+        let path_buf = path.to_path_buf();
+        self.waveforms
+            .insert(path_buf.clone(), WaveStatus::Loading);
+        self.status = format!("Loading waveform {}…", path_buf.display());
+        let (tx, rx) = mpsc::channel();
+        let waker = ui.waker();
+        let thread_path = path_buf.clone();
+        match std::thread::Builder::new()
+            .name("wellen".into())
+            .spawn(move || {
+                let result = waveform::load_wave(&thread_path);
+                let _ = tx.send(result);
+                waker.wake();
+            }) {
+            Ok(_) => self.wave_rx.push((path_buf, rx)),
+            Err(err) => {
+                self.waveforms
+                    .insert(path_buf, WaveStatus::Error(err.to_string()));
             }
         }
     }
 
-    fn load_active_into_editor(&mut self) {
-        self.editor_scroll_y = 0.0;
-        if self.active_is_waveform() {
-            return;
+    fn close_tab(&mut self, index: usize) {
+        if self.open.get(index).map(|file| file.dirty).unwrap_or(false) {
+            let _ = save_file(&mut self.open[index]);
         }
-        if let Some(i) = self.active {
-            if let Some(file) = self.open.get(i) {
-                let cursor = file.cursor;
-                let content = file.content.clone();
-                self.editor_content = text_editor::Content::with_text(&content);
-                let (line, _) = cursor_line_col(&content, cursor);
-                let y = (line.saturating_sub(1)) as f32 * EDITOR_LINE_HEIGHT
-                    + EDITOR_LINE_HEIGHT * 0.4;
-                self.editor_content
-                    .perform(text_editor::Action::Click(Point::new(2.0, y)));
-            }
+        if let Some(file) = self.open.get(index) {
+            self.waveforms.remove(&file.path);
+        }
+        self.open.remove(index);
+        self.active = if self.open.is_empty() {
+            None
         } else {
-            self.editor_content = text_editor::Content::new();
-        }
-    }
-
-    fn reload_editor(&mut self) -> Task<Message> {
-        if self.active_is_waveform() {
-            self.load_active_into_editor();
-            return Task::none();
-        }
-        self.load_active_into_editor();
-        let (line, _) = self.editor_content.cursor_position();
-        let y = (editor::line_top(line) - self.editor_view_h * 0.25).max(0.0);
-        editor::scroll_to_y(y)
-    }
-
-    fn ensure_cursor_visible(&self) -> Task<Message> {
-        let view_h = self.editor_view_h;
-        if view_h <= EDITOR_LINE_HEIGHT {
-            return Task::none();
-        }
-        let (line, _) = self.editor_content.cursor_position();
-        let line_top = editor::line_top(line);
-        let line_bot = line_top + EDITOR_LINE_HEIGHT;
-        let view_top = self.editor_scroll_y;
-        let view_bot = view_top + view_h;
-        let margin = EDITOR_LINE_HEIGHT;
-        let y = if line_top < view_top + margin {
-            (line_top - margin).max(0.0)
-        } else if line_bot + margin > view_bot {
-            (line_bot + margin - view_h).max(0.0)
-        } else {
-            return Task::none();
+            Some(index.min(self.open.len() - 1))
         };
-        editor::scroll_to_y(y)
+        if self.active.is_some_and(|active| active >= self.open.len()) {
+            self.active = None;
+        }
     }
 
-    fn page_cursor(&mut self, direction: i32) -> Task<Message> {
-        let (line, _) = self.editor_content.cursor_position();
-        let last = self.editor_content.line_count().saturating_sub(1);
-        let page = ((self.editor_view_h / EDITOR_LINE_HEIGHT).floor() as i32 - 2).max(1);
-        let target = (line as i32 + direction * page).clamp(0, last as i32) as usize;
-        let y = target as f32 * EDITOR_LINE_HEIGHT + EDITOR_LINE_HEIGHT * 0.4;
-        self.editor_content
-            .perform(text_editor::Action::Click(Point::new(2.0, y)));
-        self.sync_editor_to_active();
-        self.ensure_cursor_visible()
+    fn drop_open_path(&mut self, path: &Path) {
+        let Some(index) = self.open.iter().position(|file| file.path == path) else {
+            return;
+        };
+        self.waveforms.remove(path);
+        self.open.remove(index);
+        self.active = match self.active {
+            Some(active) if active == index => None,
+            Some(active) if active > index => Some(active - 1),
+            other => other,
+        };
     }
 
-    fn log(&mut self, msg: &str) {
-        self.console.push_str(msg);
+    fn log(&mut self, message: &str) {
+        self.console.push_str(message);
     }
 
-    fn log_err(&mut self, msg: &str) {
-        self.console.push_str(&format!("ERROR: {msg}\n"));
-        self.status = msg.to_string();
-        self.problems.push(msg.to_string());
+    fn log_err(&mut self, message: &str) {
+        self.console.push_str(&format!("ERROR: {message}\n"));
+        self.status = message.to_string();
+        self.problems.push(message.to_string());
     }
 
     fn project_root(&self) -> Option<PathBuf> {
-        self.project.as_ref().map(|p| p.root.clone())
+        self.project.as_ref().map(|project| project.root.clone())
     }
 
     fn destination_dir(&self) -> Option<PathBuf> {
@@ -1090,7 +1512,6 @@ impl VerilogIde {
     }
 
     fn show_rename(&mut self) {
-        self.menu_open = None;
         match self.file_target() {
             Some(path) => {
                 let name = path
@@ -1104,7 +1525,6 @@ impl VerilogIde {
     }
 
     fn show_delete(&mut self) {
-        self.menu_open = None;
         match self.file_target() {
             Some(path) => self.dialog = Some(Dialog::DeleteFile { path }),
             None => self.log_err("Select a file to delete."),
@@ -1137,7 +1557,6 @@ impl VerilogIde {
                     self.explorer_sel = None;
                 }
                 self.refresh_tree();
-                self.load_active_into_editor();
                 self.log(&format!("Deleted {}\n", path.display()));
                 self.status = format!("Deleted {}", path.display());
             }
@@ -1145,7 +1564,7 @@ impl VerilogIde {
         }
     }
 
-    fn create_file(&mut self, name: &str) {
+    fn create_file(&mut self, ui: &Ui<'_>, name: &str) {
         let name = match project::validate_entry_name(name) {
             Ok(name) => name,
             Err(err) => {
@@ -1172,7 +1591,7 @@ impl VerilogIde {
             return;
         }
         self.refresh_tree();
-        let _ = self.open_path(&path);
+        self.open_path(ui, &path);
         self.log(&format!("Created file {}\n", path.display()));
     }
 
@@ -1204,21 +1623,26 @@ impl VerilogIde {
             return;
         }
         if self.active_is_waveform() {
-            self.status = "Switch to Text Editor to search in a dump file.".into();
+            self.status = "Switch to Text to search in a dump file.".into();
             return;
         }
-        self.sync_editor_to_active();
-        let Some(i) = self.active else { return };
-        let content = self.open[i].content.clone();
-        let start = self.open[i].cursor.saturating_add(1).min(content.len());
+        let Some(index) = self.active else {
+            return;
+        };
+        let content = self.open[index].content.clone();
+        let mut start = self.open[index].cursor.saturating_add(1).min(content.len());
+        while start < content.len() && !content.is_char_boundary(start) {
+            start += 1;
+        }
         let found = content[start..]
             .find(&self.search_query)
-            .map(|o| start + o)
+            .map(|offset| start + offset)
             .or_else(|| content.find(&self.search_query));
         if let Some(pos) = found {
-            self.open[i].cursor = pos;
+            let end = (pos + self.search_query.len()).min(content.len());
+            self.open[index].cursor = pos;
+            self.pending_select = Some(pos..end);
             self.status = format!("Found at {pos}");
-            self.load_active_into_editor();
         } else {
             self.status = "Not found".into();
         }
@@ -1226,1455 +1650,142 @@ impl VerilogIde {
 
     fn active_path(&self) -> Option<&PathBuf> {
         self.active
-            .and_then(|i| self.open.get(i))
-            .map(|f| &f.path)
+            .and_then(|index| self.open.get(index))
+            .map(|file| &file.path)
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        let main = row![
-            self.view_activity_bar(),
-            self.view_sidebar(),
-            column![
-                self.view_editor_column(),
-                if self.bottom_visible {
-                    Element::from(self.view_bottom_panel())
-                } else {
-                    Space::new(Length::Fill, Length::Fixed(0.0)).into()
-                },
-            ]
-            .width(Fill)
-            .spacing(0),
-        ]
-        .height(Fill)
-        .spacing(0);
+    fn active_is_waveform(&self) -> bool {
+        self.active
+            .and_then(|index| self.open.get(index))
+            .is_some_and(|file| file.view == FileView::Waveform)
+    }
 
-        let content = column![
-            container(main)
-                .width(Fill)
-                .height(Fill)
-                .style(|_| panel_style(BG_EDITOR)),
-            self.view_status_bar(),
-        ]
-        .height(Fill)
-        .spacing(0);
+    fn file_view(&self, path: &Path) -> Option<FileView> {
+        self.open
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.view)
+    }
 
-        let content_area: Element<'_, Message> = if let Some(menu) = self.menu_open {
-            stack![
-                content,
-                mouse_area(Space::new(Fill, Fill)).on_press(Message::MenuClose),
-                container(
-                    row![
-                        Space::new(Length::Fixed(menu_dropdown_left(menu)), Length::Shrink),
-                        self.view_menu_dropdown(menu),
-                    ]
-                    .align_y(Alignment::Start),
-                )
-                .width(Fill)
-                .height(Length::Shrink)
-                .align_x(Alignment::Start)
-                .align_y(Alignment::Start)
-                .padding(Padding {
-                    top: 2.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                }),
-            ]
-            .height(Fill)
-            .into()
+    fn toggle_dir(&mut self, path: PathBuf) {
+        self.explorer_sel = Some(path.clone());
+        if self.expanded.contains(&path) {
+            self.expanded.remove(&path);
         } else {
-            content.into()
-        };
-
-        column![
-            self.view_menu_bar(),
-            content_area,
-        ]
-        .height(Fill)
-        .spacing(0)
-        .into()
-    }
-
-    fn view_menu_dropdown(&self, menu: TopMenu) -> Element<'_, Message> {
-        match menu {
-            TopMenu::File => menu_dropdown(column![
-                menu_item(
-                    "New Verilog Project…",
-                    Message::ShowNewProject(ProjectLanguage::Verilog),
-                ),
-                menu_item(
-                    "New VHDL Project…",
-                    Message::ShowNewProject(ProjectLanguage::Vhdl),
-                ),
-                menu_item("Open Existing…", Message::OpenProject),
-                menu_item("Open File…", Message::OpenFilePicker),
-                menu_item("New File…", Message::ShowNewFile),
-                menu_item("Rename File…", Message::ShowRename),
-                menu_item("Delete File…", Message::ShowDelete),
-                menu_item("New Folder…", Message::ShowNewFolder),
-                menu_item("Save", Message::Save),
-                menu_item("Save All", Message::SaveAll),
-                menu_item("Close Project", Message::CloseProject),
-            ]),
-            TopMenu::Samples => menu_dropdown(column![
-                menu_item(
-                    "Verilog half adder",
-                    Message::OpenSample(ProjectLanguage::Verilog),
-                ),
-                menu_item(
-                    "VHDL half adder",
-                    Message::OpenSample(ProjectLanguage::Vhdl),
-                ),
-            ]),
-            TopMenu::Edit => menu_dropdown(column![
-                menu_item("Find…", Message::ShowFind),
-                menu_item("Refresh Explorer", Message::RefreshExplorer),
-            ]),
-            TopMenu::View => {
-                let dump = self
-                    .active_path()
-                    .cloned()
-                    .filter(|path| is_wave_path(path));
-                let view = dump
-                    .as_ref()
-                    .and_then(|path| self.file_view(path));
-                menu_dropdown(match dump {
-                    Some(path) => column![
-                        menu_item_owned(
-                            view_mode_label("Text", view == Some(FileView::Text)),
-                            Message::OpenAs(path.clone(), ViewMode::TextEditor),
-                        ),
-                        menu_item_owned(
-                            view_mode_label("Wave", view == Some(FileView::Waveform)),
-                            Message::OpenAs(path, ViewMode::Waveform),
-                        ),
-                    ],
-                    None => column![
-                        menu_item("Text", Message::DumpModeHint),
-                        menu_item("Wave", Message::DumpModeHint),
-                    ],
-                })
-            }
-            TopMenu::Run => menu_dropdown(column![
-                menu_item("Run Simulation (F5)", Message::RunSim),
-                menu_item("Anonymize VCD", Message::AnonymizeVcd),
-                menu_item("Convert VCD to SAIF", Message::VcdToSaif),
-            ]),
-            TopMenu::Help => {
-                menu_dropdown(column![menu_item("About Verilog IDE", Message::ShowAbout)])
-            }
+            self.expanded.insert(path);
         }
     }
 
-    fn view_menu_bar(&self) -> Element<'_, Message> {
-        let file_active = self.menu_open == Some(TopMenu::File);
-        let samples_active = self.menu_open == Some(TopMenu::Samples);
-        let edit_active = self.menu_open == Some(TopMenu::Edit);
-        let view_active = self.menu_open == Some(TopMenu::View);
-        let run_active = self.menu_open == Some(TopMenu::Run);
-        let help_active = self.menu_open == Some(TopMenu::Help);
-
-        container(
-            row![
-                menu_label("File", file_active, Message::MenuToggle(TopMenu::File)),
-                menu_label(
-                    "Samples",
-                    samples_active,
-                    Message::MenuToggle(TopMenu::Samples),
-                ),
-                menu_label("Edit", edit_active, Message::MenuToggle(TopMenu::Edit)),
-                menu_label("View", view_active, Message::MenuToggle(TopMenu::View)),
-                menu_label("Run", run_active, Message::MenuToggle(TopMenu::Run)),
-                menu_label("Help", help_active, Message::MenuToggle(TopMenu::Help)),
-                horizontal_space(),
-                run_toolbar_button(self.sim_running, !self.tool_running),
-                vcd_tool_button(
-                    "Anon VCD",
-                    !self.sim_running && !self.tool_running,
-                    Message::AnonymizeVcd,
-                ),
-                vcd_tool_button(
-                    "To SAIF",
-                    !self.sim_running && !self.tool_running,
-                    Message::VcdToSaif,
-                ),
-                text(self.window_brand()).size(13).color(ACCENT),
-            ]
-            .height(Fill)
-            .spacing(2)
-            .padding([0, 8])
-            .align_y(Alignment::Center),
-        )
-        .width(Fill)
-        .height(Length::Fixed(MENU_HEIGHT))
-        .style(|_| panel_style(BG_MENU))
-        .into()
+    fn flat_tree(&self) -> Vec<FlatRow> {
+        let mut rows = Vec::new();
+        if let Some(tree) = &self.tree {
+            self.flatten(tree, 0, &mut rows);
+        }
+        rows
     }
 
-    fn view_activity_bar(&self) -> Element<'_, Message> {
-        container(
-            column![
-                container(icons::mark(Kind::Logo).size(22.0))
-                    .width(Length::Fixed(36.0))
-                    .height(Length::Fixed(36.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(|_| iced::widget::container::Style {
-                        background: Some(iced::Background::Color(Color::from_rgb(0.86, 0.94, 0.95))),
-                        border: Border {
-                            color: ACCENT,
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-                Space::new(Length::Fill, Length::Shrink),
-            ]
-            .height(Fill)
-            .padding(10)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fixed(ACTIVITY_WIDTH))
-        .height(Fill)
-        .style(|_| panel_style(BG_ACTIVITY))
-        .into()
-    }
-
-    fn view_sidebar(&self) -> Element<'_, Message> {
-        let title = row![
-            text("PROJECT").size(11).color(ACCENT),
-            horizontal_space(),
-            sidebar_icon(Kind::NewFile, "New file", Message::ShowNewFile),
-            sidebar_icon(Kind::NewFolder, "New folder", Message::ShowNewFolder),
-            sidebar_icon(Kind::Rename, "Rename file", Message::ShowRename),
-            sidebar_icon(Kind::Delete, "Delete file", Message::ShowDelete),
-            sidebar_icon(Kind::Refresh, "Refresh", Message::RefreshExplorer),
-        ]
-        .align_y(Alignment::Center)
-        .padding([8, 10]);
-
-        let project_header: Element<'_, Message> = if let Some(p) = self.project.as_ref() {
-            row![
-                icons::mark(Kind::FolderOpen).size(14.0),
-                text(p.name.as_str()).size(13).color(FG_TEXT),
-                text(p.language.label()).size(11).color(ACCENT),
-            ]
-            .spacing(6)
-            .padding([4, 10])
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            Space::new(Length::Fill, Length::Fixed(0.0)).into()
-        };
-
-        let tree_body: Element<'_, Message> = if let Some(tree) = &self.tree {
-            scrollable(
-                column(self.render_tree_nodes(tree, 0))
-                    .spacing(0)
-                    .padding([0, 4]),
-            )
-            .height(Fill)
-            .into()
-        } else {
-            scrollable(self.view_project_links().padding(12).spacing(6))
-            .height(Fill)
-            .into()
-        };
-
-        container(
-            column![title, horizontal_rule(1), project_header, tree_body]
-                .spacing(0)
-                .height(Fill),
-        )
-        .width(Length::Fixed(SIDEBAR_WIDTH))
-        .height(Fill)
-        .style(|_| panel_style(BG_SIDEBAR))
-        .into()
-    }
-
-    fn render_tree_nodes(
-        &self,
-        node: &TreeNode,
-        depth: usize,
-    ) -> Vec<Element<'static, Message>> {
-        let mut items = Vec::new();
-        let indent = depth as f32 * 16.0;
-        let is_active = self.explorer_sel.as_ref() == Some(&node.path)
-            || self.active_path().is_some_and(|p| p == &node.path);
-
+    fn flatten(&self, node: &TreeNode, depth: usize, out: &mut Vec<FlatRow>) {
         if depth > 0 {
-            if node.is_dir {
-                let expanded = self.expanded.contains(&node.path);
-                items.push(tree_row(
-                    indent,
-                    Some(expanded),
-                    if expanded { Kind::FolderOpen } else { Kind::Folder },
-                    node.name.clone(),
-                    is_active,
-                    Message::ToggleDir(node.path.clone()),
-                ));
-            } else {
-                items.push(tree_row(
-                    indent,
-                    None,
-                    file_kind(&node.path),
-                    node.name.clone(),
-                    is_active,
-                    Message::OpenFile(node.path.clone()),
-                ));
-            }
+            let active = self.explorer_sel.as_ref() == Some(&node.path)
+                || self.active_path().is_some_and(|path| path == &node.path);
+            out.push(FlatRow {
+                path: node.path.clone(),
+                name: node.name.clone(),
+                is_dir: node.is_dir,
+                depth,
+                open: node.is_dir && self.expanded.contains(&node.path),
+                active,
+            });
         }
-
         if node.is_dir && (depth == 0 || self.expanded.contains(&node.path)) {
             for child in &node.children {
-                items.extend(self.render_tree_nodes(child, depth + 1));
+                self.flatten(child, depth + 1, out);
             }
         }
-
-        items
     }
+}
 
-    fn view_editor_column(&self) -> Element<'_, Message> {
-        let editor = column![
-            self.view_tab_bar(),
-            container(self.view_editor_body())
-                .width(Fill)
-                .height(Fill)
-                .style(|_| panel_style(BG_EDITOR)),
-        ]
-        .spacing(0)
-        .height(Fill);
-
-        if self.dialog.is_some() {
-            column![editor, self.view_dialog_bar()].spacing(0).height(Fill).into()
-        } else {
-            editor.into()
-        }
+fn dialog_title(dialog: &Dialog) -> String {
+    match dialog {
+        Dialog::NewFile { .. } => "New file".into(),
+        Dialog::NewFolder { .. } => "New folder".into(),
+        Dialog::RenameFile { .. } => "Rename".into(),
+        Dialog::DeleteFile { .. } => "Delete file".into(),
+        Dialog::Find { .. } => "Find".into(),
+        Dialog::About => "About Verilog IDE".into(),
+        Dialog::NewProject { language, .. } => format!("New {} project", language.label()),
+        Dialog::ChooseLanguage { .. } => "Choose a project type".into(),
     }
+}
 
-    fn view_tab_bar(&self) -> Element<'_, Message> {
-        if self.open.is_empty() {
-            return container(Space::new(Length::Fill, Length::Fixed(TAB_HEIGHT - 4.0)))
-                .width(Fill)
-                .style(|_| panel_style(BG_TABS))
-                .into();
-        }
-
-        let mode_switch = self.view_dump_switch();
-        let tabs = scrollable(
-            row(
-                self.open.iter().enumerate().map(|(i, f)| {
-                    let name = f
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("untitled");
-                    let mut title = String::new();
-                    if f.dirty {
-                        title.push('●');
-                        title.push(' ');
-                    }
-                    title.push_str(name);
-                    let selected = self.active == Some(i);
-                    row![
-                        container(icons::mark(file_kind(&f.path)).size(14.0))
-                            .align_y(Alignment::Center),
-                        tab_button(title, selected, Message::SelectTab(i)),
-                        button(text("×"))
-                            .on_press(Message::CloseTab(i))
-                            .padding([2, 6])
-                            .style(|_, _| tab_close_style()),
-                    ]
-                    .spacing(2)
-                    .align_y(Alignment::Center)
-                    .into()
-                }),
-            )
-            .spacing(0)
-            .padding([0, 4]),
-        )
-        .direction(iced::widget::scrollable::Direction::Horizontal(
-            Default::default(),
-        ))
-        .width(Fill);
-
-        container(
-            row![tabs, mode_switch]
-                .width(Fill)
-                .align_y(Alignment::Center)
-                .height(Fill),
-        )
-        .width(Fill)
-        .height(Length::Fixed(TAB_HEIGHT))
-        .style(|_| panel_style(BG_TABS))
-        .into()
-    }
-
-    fn view_dump_switch(&self) -> Element<'_, Message> {
-        let Some(path) = self.active_path().cloned().filter(|path| is_wave_path(path)) else {
-            return Space::new(Length::Shrink, Length::Shrink).into();
-        };
-        let view = self.file_view(&path);
-        row![
-            text("View").size(12).color(FG_MUTED),
-            vcd_switch(
-                "Text",
-                view == Some(FileView::Text),
-                Message::OpenAs(path.clone(), ViewMode::TextEditor),
-            ),
-            vcd_switch(
-                "Wave",
-                view == Some(FileView::Waveform),
-                Message::OpenAs(path, ViewMode::Waveform),
-            ),
-        ]
-        .spacing(6)
-        .padding([0, 10])
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn view_project_links(&self) -> Column<'_, Message> {
-        column![
-            text("No project open").size(13).color(FG_MUTED),
-            sidebar_link(
-                "New Verilog project",
-                Message::ShowNewProject(ProjectLanguage::Verilog),
-            ),
-            sidebar_link(
-                "New VHDL project",
-                Message::ShowNewProject(ProjectLanguage::Vhdl),
-            ),
-            sidebar_link("Open existing…", Message::OpenProject),
-        ]
-        .spacing(6)
-    }
-
-    fn window_brand(&self) -> String {
-        match self.project.as_ref() {
-            Some(project) => format!("{} · {}", project.language.label(), project.language.simulator()),
-            None => "Verilog · VHDL".into(),
-        }
-    }
-
-    fn view_home(&self) -> Element<'_, Message> {
-        container(
-            column![
-                text("Verilog IDE").size(36).color(FG_TEXT),
-                text("Create a new project or open an existing folder.")
-                    .size(15)
-                    .color(FG_MUTED),
-                Space::new(Length::Shrink, Length::Fixed(8.0)),
-                row![
-                    welcome_button(
-                        "New Verilog",
-                        Message::ShowNewProject(ProjectLanguage::Verilog),
-                        true,
-                    ),
-                    welcome_button(
-                        "New VHDL",
-                        Message::ShowNewProject(ProjectLanguage::Vhdl),
-                        true,
-                    ),
-                    welcome_button("Open existing", Message::OpenProject, false),
-                ]
-                .spacing(10),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(8)
-            .width(Length::Fixed(560.0)),
-        )
-        .width(Fill)
-        .height(Fill)
-        .center_x(Fill)
-        .center_y(Fill)
-        .into()
-    }
-
-    fn view_editor_body(&self) -> Element<'_, Message> {
-        if self.project.is_none() {
-            return self.view_home();
-        }
-        if self.open.is_empty() {
-            return view_empty_project();
-        }
-
-        if self.active_is_waveform() {
-            return self.view_waveform_body();
-        }
-
-        let line_count = self.editor_content.line_count().max(1);
-        let current_line = self.editor_content.cursor_position().0 + 1;
-        let content_h = editor::content_height(line_count, self.editor_view_h);
-
-        let editor = text_editor(&self.editor_content)
-            .font(Font::MONOSPACE)
-            .size(EDITOR_FONT_SIZE)
-            .line_height(editor::line_height())
-            .padding(EDITOR_PADDING)
-            .wrapping(Wrapping::None)
-            .height(Length::Fixed(content_h))
-            .on_action(Message::EditorAction)
-            .key_binding(|press| match &press.key {
-                Key::Named(keyboard::key::Named::PageDown) => {
-                    Some(text_editor::Binding::Custom(Message::EditorPage(1)))
+fn fill_dialog(ui: &mut Ui<'_>, dialog: &mut Dialog, action: &mut DialogAction) {
+    match dialog {
+        Dialog::NewFile { name } | Dialog::NewFolder { name } => prompt(ui, name, "Create", action),
+        Dialog::RenameFile { name, .. } => prompt(ui, name, "Rename", action),
+        Dialog::Find { query } => prompt(ui, query, "Find", action),
+        Dialog::NewProject { name, .. } => {
+            prompt(ui, name, "Create", action);
+            match project::sanitize_project_name(name) {
+                Ok(folder) => {
+                    let dest = project::default_projects_dir().join(folder);
+                    ui.text(format!("Folder: {}", dest.display())).muted();
                 }
-                Key::Named(keyboard::key::Named::PageUp) => {
-                    Some(text_editor::Binding::Custom(Message::EditorPage(-1)))
-                }
-                Key::Named(keyboard::key::Named::F5) => {
-                    Some(text_editor::Binding::Custom(Message::RunSim))
-                }
-                _ => text_editor::Binding::from_key_press(press),
-            })
-            .highlight_with::<VerilogHighlighter>(
-                VerilogHighlightSettings {
-                    enabled: self
-                        .active_path()
-                        .is_some_and(|path| verilog_highlighter::syntax_enabled_for_path(path.as_path())),
-                    rust: false,
-                    vhdl: self
-                        .active_path()
-                        .is_some_and(|path| verilog_highlighter::vhdl_syntax_for_path(path.as_path())),
-                },
-                verilog_highlighter::format_highlight,
-            )
-            .style(|_, _| editor_style());
-
-        let body = row![
-            editor::line_gutter(line_count, current_line, self.editor_view_h),
-            container(editor)
-                .width(Fill)
-                .height(Length::Fixed(content_h)),
-        ]
-        .spacing(0)
-        .width(Fill)
-        .height(Length::Fixed(content_h));
-
-        let editor_view = container(
-            scrollable(body)
-                .id(editor::scroll_id())
-                .width(Fill)
-                .height(Fill)
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    iced::widget::scrollable::Scrollbar::new(),
-                ))
-                .on_scroll(|viewport| Message::EditorScrolled {
-                    offset_y: viewport.absolute_offset().y,
-                    view_h: viewport.bounds().height,
-                }),
-        )
-        .width(Fill)
-        .height(Fill)
-        .style(|_| panel_style(BG_EDITOR));
-
-        editor_view.into()
-    }
-
-    fn file_view(&self, path: &std::path::Path) -> Option<FileView> {
-        self.open.iter().find(|file| file.path == path).map(|file| file.view)
-    }
-
-    fn view_waveform_body(&self) -> Element<'_, Message> {
-        let path = match self.active_path() {
-            Some(p) => p,
-            None => {
-                return container(text("No waveform").color(FG_MUTED))
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill)
-                    .into();
-            }
-        };
-
-        let tools_enabled = !self.sim_running && !self.tool_running;
-        let vcd_only = is_vcd_path(path);
-        let file_label = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("waveform")
-            .to_string();
-        let tool_bar = container(
-            iced::widget::Row::<'_, Message>::new()
-                .spacing(6)
-                .padding([6, 8])
-                .align_y(Alignment::Center)
-                .push(vcd_tool_button(
-                    "Anon VCD",
-                    tools_enabled && vcd_only,
-                    Message::AnonymizeVcd,
-                ))
-                .push(vcd_tool_button("To SAIF", tools_enabled, Message::VcdToSaif))
-                .push(horizontal_space())
-                .push(text(file_label).size(12).color(FG_MUTED)),
-        )
-        .width(Fill)
-        .style(|_| panel_style(BG_TABS));
-
-        let body: Element<'_, Message> = match self.waveforms.get(path) {
-            Some(WaveStatus::Ready(wave)) => {
-                let height = wave.content_height().max(self.editor_view_h);
-                scrollable(
-                    container(waveform::canvas(wave, Message::WaveNav))
-                        .width(Fill)
-                        .height(Length::Fixed(height)),
-                )
-                .width(Fill)
-                .height(Fill)
-                .into()
-            }
-            Some(WaveStatus::Loading) | None => container(
-                column![
-                    text("Loading waveform…").size(16).color(FG_TEXT),
-                    text("Parsed with wellen (Surfer).")
-                        .size(13)
-                        .color(FG_MUTED),
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center),
-            )
-            .width(Fill)
-            .height(Fill)
-            .center_x(Fill)
-            .center_y(Fill)
-            .into(),
-            Some(WaveStatus::Error(e)) => container(
-                column![
-                    text("Could not open waveform").size(16).color(FG_TEXT),
-                    text(e.as_str()).size(13).color(FG_MUTED),
-                    Space::new(Length::Shrink, Length::Fixed(8.0)),
-                    welcome_button(
-                        "Open as text",
-                        Message::OpenAs(path.to_path_buf(), ViewMode::TextEditor),
-                        true,
-                    ),
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center),
-            )
-            .width(Fill)
-            .height(Fill)
-            .center_x(Fill)
-            .center_y(Fill)
-            .into(),
-        };
-
-        container(column![tool_bar, body].spacing(0).height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .style(|_| panel_style(BG_EDITOR))
-            .into()
-    }
-
-    fn view_bottom_panel(&self) -> Element<'_, Message> {
-        let problems_label = format!("PROBLEMS ({})", self.problems.len());
-        let panel_tabs = row![
-            panel_tab(
-                "OUTPUT".into(),
-                self.bottom == BottomTab::Console,
-                Message::BottomTabSelected(BottomTab::Console),
-            ),
-            panel_tab(
-                problems_label,
-                self.bottom == BottomTab::Problems,
-                Message::BottomTabSelected(BottomTab::Problems),
-            ),
-            horizontal_space(),
-            button(text("^")).on_press(Message::ToggleBottomPanel),
-            button(text("Clear")).on_press(Message::ClearBottom),
-        ]
-        .spacing(4)
-        .padding([4, 8])
-        .align_y(Alignment::Center);
-
-        let body: Element<'_, Message> = match self.bottom {
-            BottomTab::Console => scrollable(
-                text(self.console.as_str())
-                    .size(12)
-                    .font(Font::MONOSPACE)
-                    .color(FG_TEXT),
-            )
-            .height(Fill)
-            .into(),
-            BottomTab::Problems => {
-                if self.problems.is_empty() {
-                    text("No problems detected.").size(12).color(FG_MUTED).into()
-                } else {
-                    scrollable(
-                        column(
-                            self.problems
-                                .iter()
-                                .enumerate()
-                                .map(|(i, p)| {
-                                    text(format!("{}. {p}", i + 1))
-                                        .size(12)
-                                        .color(FG_TEXT)
-                                        .into()
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .spacing(2)
-                        .padding(8),
-                    )
-                    .height(Fill)
-                    .into()
+                Err(err) => {
+                    ui.text(err).muted();
                 }
             }
-        };
-
-        container(column![panel_tabs, horizontal_rule(1), body].spacing(0).height(Fill))
-            .width(Fill)
-            .height(Length::Fixed(BOTTOM_HEIGHT))
-            .style(|_| panel_style(BG_SIDEBAR))
-            .into()
-    }
-
-    fn view_status_bar(&self) -> Element<'_, Message> {
-        let branch = self
-            .project
-            .as_ref()
-            .map(|p| format!("{} · {}", p.name, p.language.label()))
-            .unwrap_or_else(|| "No project".into());
-
-        let detail = if let Some(i) = self.active {
-            if let Some(f) = self.open.get(i) {
-                if f.view == FileView::Waveform {
-                    let extra = self
-                        .waveforms
-                        .get(&f.path)
-                        .and_then(|s| match s {
-                            WaveStatus::Ready(w) => Some(w.cursor_label().unwrap_or_else(|| {
-                                w.time_span_label()
-                            })),
-                            WaveStatus::Loading => Some("loading…".into()),
-                            WaveStatus::Error(_) => Some("error".into()),
-                        })
-                        .unwrap_or_else(|| "waveform".into());
-                    format!("{extra}   {}", f.path.display())
-                } else {
-                    let (line, col) = cursor_line_col(&f.content, f.cursor);
-                    let dirty = if f.dirty { " *" } else { "" };
-                    format!(
-                        "Ln {line}, Col {col}{dirty}   {}",
-                        f.path.display()
-                    )
-                }
-            } else {
-                self.status.clone()
-            }
-        } else {
-            self.status.clone()
-        };
-
-        let sim = if self.sim_running {
-            "Simulating"
-        } else if self.tool_running {
-            "Working"
-        } else {
-            self.project
-                .as_ref()
-                .map(|project| project.language.simulator())
-                .unwrap_or("Ready")
-        };
-
-        container(
-            row![
-                text(branch).size(12).color(STATUS_FG),
-                text("   ").size(12),
-                text(sim).size(12).color(Color::from_rgb(0.75, 0.95, 0.93)),
-                horizontal_space(),
-                text(detail).size(12).color(STATUS_FG),
-            ]
-            .padding([2, 12])
-            .align_y(Alignment::Center),
-        )
-        .width(Fill)
-        .height(Length::Fixed(STATUS_HEIGHT))
-        .style(|_| panel_style(BG_STATUS))
-        .into()
-    }
-
-    fn view_dialog_bar(&self) -> Element<'_, Message> {
-        let Some(dialog) = &self.dialog else {
-            return Space::new(Length::Shrink, Length::Fixed(0.0)).into();
-        };
-
-        let body: Element<'_, Message> = match dialog {
-            Dialog::NewFile { name } => dialog_prompt("New file", name, "Create"),
-            Dialog::NewFolder { name } => dialog_prompt("New folder", name, "Create"),
-            Dialog::RenameFile { name, .. } => dialog_prompt("Rename file", name, "Rename"),
-            Dialog::Find { query } => dialog_prompt("Find", query, "Find"),
-            Dialog::NewProject { language, name } => {
-                let folder = project::sanitize_project_name(name)
-                    .unwrap_or_else(|_| name.clone());
-                let dest = project::default_projects_dir().join(folder);
-                column![
-                    text(format!("New {} project", language.label()))
-                        .size(14)
-                        .color(FG_TEXT),
-                    text_input("Project name…", name).on_input(Message::DialogInput),
-                    text(format!("Folder: {}", dest.display()))
-                        .size(12)
-                        .color(FG_MUTED),
-                    row![
-                        button("Create").on_press(Message::DialogConfirm),
-                        button("Cancel").on_press(Message::DialogCancel),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(8)
-                .into()
-            }
-            Dialog::DeleteFile { path } => {
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("this file");
-                column![
-                    text("Delete file").size(14).color(FG_TEXT),
-                    text(format!("{name} will be removed from disk."))
-                        .size(13)
-                        .color(FG_MUTED),
-                    row![
-                        button("Delete").on_press(Message::DialogConfirm),
-                        button("Cancel").on_press(Message::DialogCancel),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(8)
-                .into()
-            }
-            Dialog::ChooseLanguage { root } => column![
-                text("Choose a project type").size(14).color(FG_TEXT),
-                text(root.display().to_string()).size(12).color(FG_MUTED),
-                row![
-                    button("Verilog")
-                        .on_press(Message::LanguageChosen(ProjectLanguage::Verilog)),
-                    button("VHDL").on_press(Message::LanguageChosen(ProjectLanguage::Vhdl)),
-                    button("Cancel").on_press(Message::DialogCancel),
-                ]
-                .spacing(8),
-            ]
-            .spacing(8)
-            .into(),
-            Dialog::About => column![
-                text("Verilog IDE").size(18).color(FG_TEXT),
-                text("A desktop editor for Verilog and VHDL.").color(FG_MUTED),
-                text("Verilog projects simulate with xezim and write a .vcd. VHDL projects simulate with yavs, write an .fst, and convert it to a .vcd with wellen.").color(FG_TEXT),
-                text("Text and Wave for a dump sit on the right of the tab bar. Anon VCD and To SAIF stay on the waveform toolbar.").color(FG_TEXT),
-                button("Close").on_press(Message::DialogCancel).style(|_, status| {
-                    let hovered = matches!(
-                        status,
-                        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-                    );
-                    accent_button_style(true, hovered)
-                }),
-            ]
-            .spacing(6)
-            .into(),
-        };
-
-        container(body)
-            .padding(12)
-            .width(Fill)
-            .style(|_| dialog_style())
-            .into()
-    }
-}
-
-fn dialog_prompt(title: &'static str, value: &str, confirm: &'static str) -> Element<'static, Message> {
-    column![
-        text(title).size(14).color(FG_TEXT),
-        text_input("Name…", value).on_input(Message::DialogInput),
-        row![
-            button(confirm).on_press(Message::DialogConfirm),
-            button("Cancel").on_press(Message::DialogCancel),
-        ]
-        .spacing(8),
-    ]
-    .spacing(8)
-    .into()
-}
-
-fn panel_style(bg: Color) -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        background: Some(iced::Background::Color(bg)),
-        border: Border {
-            color: BORDER,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn editor_style() -> text_editor::Style {
-    text_editor::Style {
-        background: Background::Color(BG_EDITOR),
-        border: Border {
-            radius: 0.0.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        icon: FG_MUTED,
-        placeholder: FG_MUTED,
-        value: FG_TEXT,
-        selection: Color::from_rgb(0.73, 0.88, 0.93),
-    }
-}
-
-fn dialog_style() -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        background: Some(iced::Background::Color(BG_ELEVATED)),
-        border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.10, 0.14, 0.18, 0.12),
-            offset: iced::Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
-        ..Default::default()
-    }
-}
-
-fn tab_close_style() -> iced::widget::button::Style {
-    iced::widget::button::Style {
-        background: None,
-        text_color: FG_MUTED,
-        ..Default::default()
-    }
-}
-
-fn menu_label(label: &'static str, active: bool, msg: Message) -> Element<'static, Message> {
-    button(
-        text(label)
-            .size(13)
-            .color(FG_TEXT),
-    )
-    .on_press(msg)
-    .padding([6, 12])
-    .style(move |_, status| {
-        let hovered = matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed);
-        iced::widget::button::Style {
-            background: if active {
-                Some(iced::Background::Color(BG_SELECT))
-            } else if hovered {
-                Some(iced::Background::Color(BG_HOVER))
-            } else {
-                None
-            },
-            text_color: FG_TEXT,
-            border: Border {
-                radius: 3.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
         }
-    })
-    .into()
-}
-
-fn menu_item(label: &'static str, msg: Message) -> Element<'static, Message> {
-    menu_item_owned(label.to_string(), msg)
-}
-
-fn menu_item_owned(label: String, msg: Message) -> Element<'static, Message> {
-    button(text(label).size(13))
-        .on_press(msg)
-        .width(Fill)
-        .padding([7, 12])
-        .style(|_, status| {
-            let hovered = matches!(
-                status,
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-            );
-            iced::widget::button::Style {
-                background: if hovered {
-                    Some(iced::Background::Color(BG_SELECT))
-                } else {
-                    None
-                },
-                text_color: FG_TEXT,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
+        Dialog::DeleteFile { path } => {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("this file");
+            ui.text(format!("{name} will be removed from disk."));
+            ui.row().gap(8).children(|ui| {
+                if ui.button("Delete").danger().clicked() {
+                    *action = DialogAction::Confirm;
+                }
+                if ui.button("Cancel").clicked() {
+                    *action = DialogAction::Cancel;
+                }
+            });
+        }
+        Dialog::ChooseLanguage { root } => {
+            ui.text(root.display().to_string()).muted();
+            ui.row().gap(8).children(|ui| {
+                if ui.button("Verilog").primary().clicked() {
+                    *action = DialogAction::Language(ProjectLanguage::Verilog);
+                }
+                if ui.button("VHDL").primary().clicked() {
+                    *action = DialogAction::Language(ProjectLanguage::Vhdl);
+                }
+                if ui.button("Cancel").clicked() {
+                    *action = DialogAction::Cancel;
+                }
+            });
+        }
+        Dialog::About => {
+            ui.text("A desktop editor for Verilog and VHDL.");
+            ui.text("Verilog and VHDL projects simulate with xezim and write a .vcd.");
+            ui.text("Text and Wave for a dump sit beside the tab bar. Anon VCD and To SAIF are on the Run menu and the waveform toolbar.");
+            if ui.button("Close").primary().clicked() {
+                *action = DialogAction::Cancel;
             }
-        })
-        .into()
-}
-
-fn view_mode_label(name: &str, selected: bool) -> String {
-    if selected {
-        format!("●  {name}")
-    } else {
-        format!("   {name}")
+        }
     }
 }
 
-fn menu_dropdown_left(menu: TopMenu) -> f32 {
-    match menu {
-        TopMenu::File => 8.0,
-        TopMenu::Samples => 56.0,
-        TopMenu::Edit => 140.0,
-        TopMenu::View => 184.0,
-        TopMenu::Run => 236.0,
-        TopMenu::Help => 280.0,
-    }
-}
-
-fn vcd_switch(label: &'static str, selected: bool, msg: Message) -> Element<'static, Message> {
-    button(text(label).size(11))
-        .on_press(msg)
-        .padding([3, 7])
-        .style(move |_, status| {
-            let hovered = matches!(
-                status,
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-            );
-            iced::widget::button::Style {
-                background: Some(iced::Background::Color(if selected {
-                    ACCENT
-                } else if hovered {
-                    BG_SELECT
-                } else {
-                    BG_ELEVATED
-                })),
-                text_color: if selected { Color::WHITE } else { FG_TEXT },
-                border: Border {
-                    color: if selected { ACCENT } else { BORDER },
-                    width: 1.0,
-                    radius: 7.0.into(),
-                },
-                ..Default::default()
-            }
-        })
-        .into()
-}
-
-fn run_toolbar_button(running: bool, enabled: bool) -> Element<'static, Message> {
-    let label = if running { "Running…" } else { "Run" };
-    let mut btn = button(text(label).size(13)).padding([5, 16]).style(move |_, status| {
-        let hovered = matches!(
-            status,
-            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-        );
-        iced::widget::button::Style {
-            background: Some(iced::Background::Color(if running {
-                Color::from_rgb(0.12, 0.40, 0.30)
-            } else if hovered {
-                Color::from_rgb(0.20, 0.68, 0.50)
-            } else {
-                RUN_GREEN
-            })),
-            text_color: Color::WHITE,
-            border: Border {
-                radius: 8.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
+fn prompt(ui: &mut Ui<'_>, value: &mut String, confirm: &str, action: &mut DialogAction) {
+    let input = ui.text_input(value).autofocus().response();
+    ui.row().gap(8).children(|ui| {
+        if ui.button(confirm).primary().clicked() {
+            *action = DialogAction::Confirm;
+        }
+        if ui.button("Cancel").clicked() {
+            *action = DialogAction::Cancel;
         }
     });
-    if !running && enabled {
-        btn = btn.on_press(Message::RunSim);
-    }
-    btn.into()
-}
-
-fn vcd_tool_button(label: &'static str, enabled: bool, msg: Message) -> Element<'static, Message> {
-    let mut btn = button(text(label).size(12)).padding([4, 10]).style(move |_, status| {
-        let hovered = matches!(
-            status,
-            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-        );
-        iced::widget::button::Style {
-            background: Some(iced::Background::Color(if !enabled {
-                Color::from_rgb(0.92, 0.93, 0.95)
-            } else if hovered {
-                ACCENT_HOVER
-            } else {
-                ACCENT
-            })),
-            text_color: if enabled { Color::WHITE } else { FG_MUTED },
-            border: Border {
-                color: if enabled { ACCENT } else { BORDER },
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        }
-    });
-    if enabled {
-        btn = btn.on_press(msg);
-    }
-    btn.into()
-}
-
-fn menu_dropdown(items: Column<'_, Message>) -> Element<'_, Message> {
-    container(items.padding(6).spacing(2))
-        .width(Length::Fixed(280.0))
-        .style(|_| iced::widget::container::Style {
-            background: Some(iced::Background::Color(BG_ELEVATED)),
-            border: Border {
-                color: BORDER,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.10, 0.14, 0.18, 0.16),
-                offset: iced::Vector::new(0.0, 4.0),
-                blur_radius: 12.0,
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn sidebar_icon(kind: Kind, tip: &'static str, msg: Message) -> Element<'static, Message> {
-    let button = button(icons::mark(kind).size(15.0))
-        .on_press(msg)
-        .padding(4)
-        .style(|_, status| {
-            let hovered = matches!(
-                status,
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-            );
-            iced::widget::button::Style {
-                background: if hovered {
-                    Some(iced::Background::Color(BG_SELECT))
-                } else {
-                    None
-                },
-                text_color: FG_TEXT,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        });
-    tooltip(
-        button,
-        container(text(tip).size(12).color(FG_TEXT))
-            .padding([4, 8])
-            .style(|_| iced::widget::container::Style {
-                background: Some(iced::Background::Color(BG_ELEVATED)),
-                border: Border {
-                    color: BORDER,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            }),
-        tooltip::Position::Bottom,
-    )
-    .into()
-}
-
-fn sidebar_link(label: impl Into<String>, msg: Message) -> Element<'static, Message> {
-    button(text(label.into()).size(13))
-        .on_press(msg)
-        .padding([4, 0])
-        .style(|_, status| {
-            let hovered = matches!(
-                status,
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-            );
-            iced::widget::button::Style {
-                background: None,
-                text_color: if hovered { ACCENT_HOVER } else { ACCENT },
-                ..Default::default()
-            }
-        })
-        .into()
-}
-
-fn file_kind(path: &Path) -> Kind {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".vcd") {
-        Kind::Vcd
-    } else if is_wave_path(path) {
-        Kind::Wave
-    } else if lower.ends_with(".saif") {
-        Kind::Saif
-    } else if templates::is_testbench_filename(name) {
-        Kind::Testbench
-    } else if lower.ends_with(".vh") || lower.ends_with(".svh") {
-        Kind::Header
-    } else if lower.ends_with(".vhd") || lower.ends_with(".vhdl") {
-        Kind::Vhdl
-    } else if lower.ends_with(".v") || lower.ends_with(".sv") || lower.ends_with(".vl") {
-        Kind::Verilog
-    } else if lower.ends_with(".txt") || lower.ends_with(".md") {
-        Kind::TextFile
-    } else {
-        Kind::File
-    }
-}
-
-fn tree_button_style(active: bool, status: iced::widget::button::Status) -> iced::widget::button::Style {
-    let hovered = matches!(
-        status,
-        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-    );
-    iced::widget::button::Style {
-        background: if active {
-            Some(iced::Background::Color(BG_SELECT))
-        } else if hovered {
-            Some(iced::Background::Color(BG_HOVER))
-        } else {
-            None
-        },
-        text_color: FG_TEXT,
-        border: Border {
-            color: if active { ACCENT } else { Color::TRANSPARENT },
-            width: if active { 1.0 } else { 0.0 },
-            radius: 6.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn tree_label(kind: Kind, label: String, chevron: Option<bool>) -> Element<'static, Message> {
-    let marker: Element<'static, Message> = match chevron {
-        Some(expanded) => icons::mark(if expanded {
-            Kind::ChevronDown
-        } else {
-            Kind::ChevronRight
-        })
-        .size(12.0)
-        .into(),
-        None => Space::new(Length::Fixed(12.0), Length::Fixed(12.0)).into(),
-    };
-    row![
-        container(marker)
-            .width(Length::Fixed(14.0))
-            .align_y(Alignment::Center),
-        icons::mark(kind).size(16.0),
-        text(label)
-            .size(13)
-            .color(FG_TEXT)
-            .wrapping(Wrapping::None),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn tree_row(
-    indent: f32,
-    chevron: Option<bool>,
-    kind: Kind,
-    label: String,
-    active: bool,
-    msg: Message,
-) -> Element<'static, Message> {
-    row![
-        Space::new(Length::Fixed(indent), Length::Shrink),
-        button(tree_label(kind, label, chevron))
-            .on_press(msg)
-            .width(Fill)
-            .padding([3, 6])
-            .style(move |_, status| tree_button_style(active, status)),
-    ]
-    .width(Fill)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn tab_button(title: String, selected: bool, msg: Message) -> Element<'static, Message> {
-    button(text(title).size(12))
-        .on_press(msg)
-        .padding([8, 14])
-        .style(move |_, _| iced::widget::button::Style {
-            background: Some(iced::Background::Color(if selected {
-                BG_TAB_ACTIVE
-            } else {
-                BG_TABS
-            })),
-            text_color: if selected { FG_TEXT } else { FG_MUTED },
-            border: Border {
-                color: if selected { ACCENT } else { Color::TRANSPARENT },
-                width: if selected { 1.0 } else { 0.0 },
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn view_empty_project() -> Element<'static, Message> {
-    container(
-        column![
-            text("This project has no open files.").size(18).color(FG_TEXT),
-            text("Create a file from the sidebar, or click a file in the explorer.")
-                .size(14)
-                .color(FG_MUTED),
-            welcome_button("New file", Message::ShowNewFile, true),
-        ]
-        .align_x(Alignment::Center)
-        .spacing(8),
-    )
-    .width(Fill)
-    .height(Fill)
-    .center_x(Fill)
-    .center_y(Fill)
-    .into()
-}
-
-fn welcome_button(label: &'static str, msg: Message, primary: bool) -> Element<'static, Message> {
-    button(text(label).size(13))
-        .on_press(msg)
-        .padding([8, 16])
-        .style(move |_, status| {
-            let hovered = matches!(
-                status,
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-            );
-            accent_button_style(primary, hovered)
-        })
-        .into()
-}
-
-fn accent_button_style(primary: bool, hovered: bool) -> iced::widget::button::Style {
-    iced::widget::button::Style {
-        background: Some(iced::Background::Color(if primary {
-            if hovered { ACCENT_HOVER } else { ACCENT }
-        } else if hovered {
-            BG_HOVER
-        } else {
-            BG_ELEVATED
-        })),
-        text_color: if primary { Color::WHITE } else { FG_TEXT },
-        border: Border {
-            color: if primary { ACCENT } else { BORDER },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn panel_tab(label: String, selected: bool, msg: Message) -> Element<'static, Message> {
-    button(text(label).size(11))
-        .on_press(msg)
-        .padding([4, 8])
-        .style(move |_, _| iced::widget::button::Style {
-            background: if selected {
-                Some(iced::Background::Color(BG_EDITOR))
-            } else {
-                None
-            },
-            text_color: if selected { FG_TEXT } else { FG_MUTED },
-            ..Default::default()
-        })
-        .into()
-}
-
-async fn pick_folder(title: &str) -> Result<Option<PathBuf>, DialogError> {
-    let title = title.to_owned();
-
-    #[cfg(target_os = "linux")]
-    if zenity_available() {
-        return tokio::task::spawn_blocking(move || pick_folder_zenity(&title))
-            .await
-            .map_err(|_| DialogError::Cancelled)?;
-    }
-
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title(&title)
-        .pick_folder()
-        .await
-        .map(|handle| handle.path().to_path_buf());
-    Ok(picked)
-}
-
-async fn pick_file(title: &str) -> Result<Option<PathBuf>, DialogError> {
-    let title = title.to_owned();
-
-    #[cfg(target_os = "linux")]
-    if zenity_available() {
-        return tokio::task::spawn_blocking(move || pick_file_zenity(&title))
-            .await
-            .map_err(|_| DialogError::Cancelled)?;
-    }
-
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title(&title)
-        .add_filter("Verilog", &["v", "sv", "vh", "svh"])
-        .add_filter("VHDL", &["vhd", "vhdl"])
-        .add_filter("Text", &["txt", "md"])
-        .add_filter("Waveform", &["vcd", "fst", "ghw"])
-        .pick_file()
-        .await
-        .map(|handle| handle.path().to_path_buf());
-    Ok(picked)
-}
-
-#[cfg(target_os = "linux")]
-fn zenity_available() -> bool {
-    std::process::Command::new("zenity")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(target_os = "linux")]
-fn pick_folder_zenity(title: &str) -> Result<Option<PathBuf>, DialogError> {
-    let output = std::process::Command::new("zenity")
-        .args(["--file-selection", "--directory", "--title", title])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|_| DialogError::Cancelled)?;
-
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok((!path.is_empty()).then(|| PathBuf::from(path)))
-    } else if output.status.code() == Some(1) {
-        Ok(None)
-    } else {
-        Err(DialogError::Cancelled)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn pick_file_zenity(title: &str) -> Result<Option<PathBuf>, DialogError> {
-    let output = std::process::Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title",
-            title,
-            "--file-filter",
-            "Verilog | *.v *.sv *.vh *.svh",
-            "--file-filter",
-            "VHDL | *.vhd *.vhdl",
-            "--file-filter",
-            "Waveform | *.vcd *.fst *.ghw",
-            "--file-filter",
-            "Text | *.txt *.md",
-            "--file-filter",
-            "All | *",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|_| DialogError::Cancelled)?;
-
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok((!path.is_empty()).then(|| PathBuf::from(path)))
-    } else if output.status.code() == Some(1) {
-        Ok(None)
-    } else {
-        Err(DialogError::Cancelled)
+    if input.submitted() {
+        *action = DialogAction::Confirm;
     }
 }

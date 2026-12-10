@@ -13,15 +13,6 @@
 
 use xezim::simulate;
 
-fn m(sim: &xezim::compiler::Simulator, n: &str) -> u64 {
-    sim.get_signal(n)
-        .or_else(|| sim.get_signal(&format!("top.{}", n)))
-        .unwrap_or_else(|| panic!("signal not found: {}", n))
-        .to_u64()
-        .unwrap_or_else(|| panic!("{} not u64-able", n))
-        & 0xFFFF_FFFF
-}
-
 /// A queue member with an inline default initializer (`int q[$] = '{1,2,3}`)
 /// must be populated at construction time, not left empty.
 #[test]
@@ -40,7 +31,11 @@ endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("size 3")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("size 3")),
+        "outs: {:?}",
+        outs
+    );
 }
 
 /// Assigning FROM a class member queue to a local must copy all elements.
@@ -62,7 +57,11 @@ endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("b.size 3")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("b.size 3")),
+        "outs: {:?}",
+        outs
+    );
 }
 
 /// Returning a queue member from a class method must propagate the elements.
@@ -88,7 +87,11 @@ endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("size 3")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("size 3")),
+        "outs: {:?}",
+        outs
+    );
 }
 
 /// A typedef'd queue return type (UVM `queue_of_element` pattern) must work
@@ -130,7 +133,11 @@ endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("rq.size 2")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("rq.size 2")),
+        "outs: {:?}",
+        outs
+    );
 }
 
 /// Queue initialized via push_back in the constructor must also be readable
@@ -161,7 +168,11 @@ endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("first 10 second 20")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("first 10 second 20")),
+        "outs: {:?}",
+        outs
+    );
 }
 
 /// Calling `.size()` / `.len()` as a chained method call on a class handle
@@ -198,7 +209,11 @@ endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("chained 3")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("chained 3")),
+        "outs: {:?}",
+        outs
+    );
 }
 
 /// Same chained-call pattern but with `.len()` instead of `.size()`, and a
@@ -230,15 +245,25 @@ module top;
     msg.add();
     msg.add();
     // Both captured and chained reads must agree.
-    container c = msg.get_ec();
-    $display("captured %0d", c.len());
-    $display("chained %0d", msg.get_ec().len());
+    begin
+      container c = msg.get_ec();
+      $display("captured %0d", c.len());
+      $display("chained %0d", msg.get_ec().len());
+    end
     $finish;
   end
 endmodule
 "#;
     let sim = simulate(src, 1000).expect("simulate failed");
     let outs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
-    assert!(outs.iter().any(|s| s.contains("captured 2")), "outs: {:?}", outs);
-    assert!(outs.iter().any(|s| s.contains("chained 2")), "outs: {:?}", outs);
+    assert!(
+        outs.iter().any(|s| s.contains("captured 2")),
+        "outs: {:?}",
+        outs
+    );
+    assert!(
+        outs.iter().any(|s| s.contains("chained 2")),
+        "outs: {:?}",
+        outs
+    );
 }

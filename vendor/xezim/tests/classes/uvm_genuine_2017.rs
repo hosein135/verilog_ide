@@ -75,8 +75,7 @@ fn messages(sim: &xezim::compiler::Simulator) -> Vec<String> {
     sim.output.iter().map(|o| o.message.clone()).collect()
 }
 
-#[test]
-fn objection_gated_run_phase_reaches_target_time() {
+pub(super) fn objection_gated_run_phase_reaches_target_time() {
     let sim = simulate(SRC, 1000).expect("simulate failed");
     let msgs = messages(&sim);
 
@@ -106,7 +105,9 @@ fn objection_gated_run_phase_reaches_target_time() {
     );
     // No fatal/error surfaced during the run.
     assert!(
-        !msgs.iter().any(|m| m.to_lowercase().contains("fatal") || m.to_lowercase().contains("error")),
+        !msgs
+            .iter()
+            .any(|m| m.to_lowercase().contains("fatal") || m.to_lowercase().contains("error")),
         "expected a clean run (no fatal/error); output: {:?}",
         msgs
     );

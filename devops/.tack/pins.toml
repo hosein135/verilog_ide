@@ -1,0 +1,19 @@
+# tack pins. edit by hand or with tack add / rm / alias
+# nix reads pins.lock.json; this file drives tack update
+#
+# nixpkgs is NixOS 25.05, frozen at the revision this repo already locked.
+# rust-overlay is the same revision previously recorded in flake.lock.
+# `tack update <name>` is required to move a pin. `nix flake update` cannot.
+#
+# Both pins are trees (`type = "fetch"`). The dev shell imports nixpkgs and the
+# rust-overlay overlay file. It does not evaluate those repos as flakes.
+
+[inputs.nixpkgs]
+url = "github:NixOS/nixpkgs/nixos-25.05"
+frozen = "ac62194c3917d5f474c1a844b6fd6da2db95077d"
+type = "fetch"
+
+[inputs.rust-overlay]
+url = "github:oxalica/rust-overlay/d03cd474bd97389dcc2e8cd3b3bb6b8c6e346b1a"
+frozen = "d03cd474bd97389dcc2e8cd3b3bb6b8c6e346b1a"
+type = "fetch"

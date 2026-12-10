@@ -1,7 +1,9 @@
 //! Lexer module.
 
-pub mod token;
 pub mod scanner;
+pub mod stream;
+pub mod token;
 
-pub use token::{Token, TokenKind};
 pub use scanner::Lexer;
+pub use stream::{TokenIter, TokenStream};
+pub use token::{OwnedToken, Token, TokenKind};

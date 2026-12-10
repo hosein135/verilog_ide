@@ -36,10 +36,10 @@
 //! and restores the previous value.
 
 use std::sync::{Mutex, OnceLock};
+use sv_parser::ast::Description;
 use sv_parser::ast::decl::{ClassItem, ModuleItem};
 use sv_parser::ast::types::PortDirection;
-use sv_parser::ast::Description;
-use sv_parser::{is_sv2023, parse, set_sv2023, ParseResult};
+use sv_parser::{ParseResult, is_sv2023, parse, set_sv2023};
 
 /// Serialise access to the global standard flag and restore it afterwards, so
 /// these tests are safe under the default multi-threaded test runner.
@@ -66,7 +66,11 @@ fn parse_2023(src: &str) -> ParseResult {
 
 fn first_function_first_port_direction(src: &str) -> Option<PortDirection> {
     let result = parse_2023(src);
-    assert!(result.errors.is_empty(), "parse errors: {:?}", result.errors);
+    assert!(
+        result.errors.is_empty(),
+        "parse errors: {:?}",
+        result.errors
+    );
     for desc in &result.source.descriptions {
         if let Description::Module(m) = desc {
             for item in &m.items {
@@ -342,7 +346,10 @@ fn plain_coverpoint_keeps_is_real_false() {
                  endgroup\n\
                endmodule";
     let cp = first_coverpoint(src, true);
-    assert!(!cp.is_real, "an integral coverpoint must leave is_real false");
+    assert!(
+        !cp.is_real,
+        "an integral coverpoint must leave is_real false"
+    );
 }
 
 /// Under SV-2017 `real` is not a coverpoint modifier, so the declaration must
@@ -360,4 +367,33 @@ fn coverpoint_real_is_not_recognized_under_sv2017() {
         !r.errors.is_empty(),
         "`coverpoint real` must not be accepted under SV-2017"
     );
+}
+
+/// §6.24.1, §19.5: a real cast is the operand in both modes. Its keyword
+/// does not mark the coverpoint declaration; the expression carries the type.
+#[test]
+fn coverpoint_real_cast_is_an_expression() {
+    use sv_parser::ast::expr::ExprKind;
+    use sv_parser::ast::types::DataType;
+
+    for sv2023 in [false, true] {
+        for cast in ["real'(x)", "real /* casting type */ ' (x)"] {
+            let src = format!(
+                "module m; int x; covergroup cg;
+                   cp: coverpoint {cast} iff (x != 0) {{ bins three = {{3.0}}; }}
+                 endgroup endmodule"
+            );
+            let cp = first_coverpoint(&src, sv2023);
+            assert!(!cp.is_real);
+            assert!(cp.iff_guard.is_some());
+            assert_eq!(cp.bins.len(), 1);
+            let ExprKind::SystemCall { name, args } = cp.expr.kind else {
+                panic!("missing cast in {cast}");
+            };
+            assert_eq!(name, "$__xz_type_cast");
+            assert!(matches!(&args[0].kind, ExprKind::TypeLiteral(dt)
+                if matches!(&**dt, DataType::Real { .. })));
+            assert!(matches!(&args[1].kind, ExprKind::Ident(_)));
+        }
+    }
 }

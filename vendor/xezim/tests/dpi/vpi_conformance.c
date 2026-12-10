@@ -21,6 +21,11 @@
 #include "vpi_user.h"
 #include "svdpi.h"
 
+/* §38 / Annex K: s_vpi_vecval's aval and bval are PLI_UINT32. Declared
+ * signed, a client's `aval >> 31` sign-extended bit 31 across the word. */
+_Static_assert((__typeof__(((s_vpi_vecval *)0)->aval))-1 > 0, "s_vpi_vecval.aval is unsigned");
+_Static_assert((__typeof__(((s_vpi_vecval *)0)->bval))-1 > 0, "s_vpi_vecval.bval is unsigned");
+
 static int errors = 0;
 static vpiHandle g_start_sim_h = NULL;
 static vpiHandle g_end_sim_h = NULL;
@@ -89,14 +94,15 @@ int vc_get_value(void) {
     vpi_get_value(h, &v);
     CHECK(strcmp(v.value.str, "02215125715") == 0, "vpiOctStrVal");
 
-    /* vpiObjTypeVal: the simulator picks, and reports what it picked. */
+    /* vpiObjTypeVal: the simulator picks, and reports what it picked —
+     * §38.15 gives a vector (this is a logic [31:0]) vpiVectorVal. */
     v.format = vpiObjTypeVal;
     vpi_get_value(h, &v);
-    CHECK(v.format == vpiIntVal, "vpiObjTypeVal on a 32-bit signal picks vpiIntVal");
+    CHECK(v.format == vpiVectorVal, "vpiObjTypeVal on a 32-bit vector picks vpiVectorVal");
 
     /* An unsupported format must set vpiSuppressVal, not leave the union
      * untouched while claiming nothing went wrong. */
-    v.format = vpiStrengthVal;
+    v.format = 99; /* no such format */
     vpi_get_value(h, &v);
     CHECK(v.format == vpiSuppressVal, "an unsupported format reports vpiSuppressVal");
     vpi_free_object(h);
@@ -183,7 +189,7 @@ int vc_put_xz(void) {
 
     /* An undecodable format must write NOTHING. tb.untouched stays 8'hA5. */
     h = vpi_handle_by_name("tb.untouched", NULL);
-    vs.format = vpiStrengthVal;
+    vs.format = 99; /* no such format */
     vpi_put_value(h, &vs, NULL, vpiNoDelay);
     vpi_free_object(h);
     return 0;

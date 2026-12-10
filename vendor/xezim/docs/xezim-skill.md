@@ -18,8 +18,8 @@ cargo build --release --features jit     # the normal build (jit feature ≠ jit
 ./target/release/xezim -V                # version + git hash/date + release tag
 ```
 
-Rust ≥ 1.92. The `xezim-core` dependency is pinned by exact rev and fetched
-automatically; for local co-development of both repos run
+Rust ≥ 1.100 and Clang/LLVM tools on `PATH`. The `xezim-core` dependency is
+pinned by exact rev and fetched automatically; for local co-development of both repos run
 `./scripts/use-local-core.sh` once. A maximum-performance binary comes from
 profile-guided optimization: `./scripts/build-pgo.sh <training-command>`
 (measured −15..18% wall on large SoCs; train on a workload shaped like the
@@ -45,11 +45,14 @@ Facts worth knowing before the first run:
   output. `+seed=1` is the default. Use two runs + `diff` as a free sanity
   check after any config change.
 - **Timescale**: modules with no `` `timescale ``/`timeunit` get the tool
-  default, which has ended real debugging sessions as "the testbench stalls".
-  Prefer `--timescale 1ns/1ps` (a default, never an override) or the named
-  `--module-timescale mod=unit/prec` form; `--dump-timescales` prints every
-  module's resolution.
-- **Exit codes**: parse errors, elaboration errors, `$fatal`, and a `-s`
+  default, `1ns/1ns` for delays and `$realtime` alike, matching the reference
+  simulator; the public AVIP benches run on it with no flag (uart alone needs
+  `--module-timescale 1ps/1ps`). When a testbench assumes a different
+  default, pass `--timescale 1ns/1ps` (a default, never an override)
+  or the named `--module-timescale mod=unit/prec` form; `--dump-timescales`
+  prints every module's resolution.
+- **Exit codes**: parse errors, elaboration errors, `$fatal`, a run-time
+  error that stops the run (a null handle, a livelock), and a `-s`
   naming a nonexistent top all exit nonzero; add `--error-exit` to make any
   `$error` fail the run too — essential in scripts and CI. A generated
   corpus with known-stale top names can restore auto-detection with
@@ -77,6 +80,9 @@ prints the seed for replay.
 xezim --simulate --fst wave.fst --fst-scope tb.dut ...        # GTKWave FST
 xezim --simulate --xtrace t.xt --xtrace-scope tb.dut \
       --xtrace-from 10000 --xtrace-to 20000 ...               # windowed text dump
+xezim --simulate --wave ... --wave-suppress mem_bank \
+      --wave-suppress tb.dut.u_bank0 ...      # exclude a module or one subtree
+                                              # from all three formats
 ```
 
 Dumping is OPT-IN: pass `--wave` to compile the model with waveform support.
@@ -97,25 +103,26 @@ What's left for the user:
   carries megabyte memories. (Known gap: NBAs into packed arrays commit
   immediately; designs whose RAM read ports read back the same element in
   the same timestep would see the new value a delta early.)
-- **`XEZIM_BUF_COLLAPSE=1`** — folds whole-net identity continuous assigns
+- **`XEZIM_BUF_COLLAPSE=0`** — buffer collapse is **ON by default**; this
+  turns it OFF. The pass folds whole-net identity continuous assigns
   (`assign y = x;`) onto their source net, the transform commercial
-  optimizers apply by default to clock and buffer trees. **The single
-  largest opt-in win available**: measured on wall-clock, c906 memcpy ×100
+  optimizers apply by default to clock and buffer trees. It was the largest
+  opt-in win while it was opt-in: measured on wall-clock, c906 memcpy ×100
   50.2 s → 42.7 s (−14.9%) and ibex CoreMark 48.2 s → 43.0 s (−10.8%);
   combined with `XEZIM_EDGE_MERGE=8`, c906 reaches 40.6 s (−19.1%). It also
   cuts combinational entries (c906 35,267 → 29,728; ibex 1,553 → 1,130).
-  Both designs stay bit-exact against the reference.
+  Both designs stay bit-exact against the reference. Those gains are in the
+  default build now — setting `=1` enables nothing that is not already on.
 
-  It stays OPT-IN for a measured reason, not caution. Forcing it on turns 7
-  suite tests red, and they name exactly what it trades: `force`/`release`
-  on a collapsed name now reaches the shared net (4 tests), a continuous
-  assign's Z pass-through stops being distinguishable from a `buf` gate,
-  a parked waiter sees the post-collapse value because the buffer's delta
-  step is gone, and a VPI/DPI backdoor can no longer find the folded name.
-  Those are the same properties that make it fast, so it cannot be both.
-  Reach for it on gate-level or clock-tree-heavy designs whose testbench
-  does not force, probe, or delta-observe buffer nets. Skipped automatically
-  under SDF, where a collapsed net would lose its annotated delay.
+  What made it opt-in is handled per net rather than per run. A net keeps
+  its own storage whenever aliasing would be observable: it is a
+  `force`/`release` or procedural-assign target anywhere in the design, its
+  two-state-ness differs from the source, or a DPI/VPI backdoor could look
+  the folded name up. The whole pass is skipped when the design carries SDF
+  delays (a collapsed net would lose its annotated delay), declares DPI
+  imports, or loads a `--dpi-lib`/VPI library. Reach for `=0` when you need
+  a buffer net's own delta step to stay observable, or to rule the pass out
+  while bisecting a mismatch.
 - **`XEZIM_EDGE_MERGE=<N>`** — merges edge blocks with identical
   sensitivities into one compiled block, at most `N` per block (8 measures
   best; large values lose more to coarser gating than they save in
@@ -123,6 +130,13 @@ What's left for the user:
   engine: it measured net-negative under `XEZIM_AOT`, where wider blocks
   shrink native coverage and defeat template deduplication.
 - **PGO build** (above) for long runs; the build cost amortizes quickly.
+  Re-measured on current code: c906 memcpy ×100 **−14.5% instructions and
+  −14.6% wall** (176.92 B → 151.31 B, 51.5 s → 44.0 s, interleaved, bit-exact).
+  The WALL gain needs the design to be instruction-bound — ibex CoreMark sheds
+  ~11% of its instructions with no wall change, being memory-bound — so judge
+  by `perf stat` instructions first and confirm wall separately. The profile
+  transfers well: a c906-trained profile beat an ibex-trained one ON IBEX
+  (−11.1% vs −10.6%), so one representative trainer suffices.
 - **Native compilation (`XEZIM_JIT=1`, optionally `+XEZIM_AOT=1`) pays on
   designs with FEW, VERY HOT blocks — measure before adopting it.** Warm
   cache, wall-clock:
@@ -145,7 +159,9 @@ What's left for the user:
   dominate short runs; `--cache` (experimental warm-start design cache) and
   `--artifact-compression` help repeated runs of an unchanged design.
 - `--report-stats[=json]` prints an end-of-run footer for dashboards.
-- There is no user-facing thread knob; the engine parallelizes internally where safe.
+- Edge-dispatch plans run serially by default. Set
+  `XEZIM_PARALLEL_SERIALIZE=0` to allow worker threads when the dispatcher
+  qualifies and calibration selects that path.
 
 ## Debugging a misbehaving simulation
 

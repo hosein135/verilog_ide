@@ -1,18 +1,14 @@
 //! `XEZIM_VCD_PARAM_AS_WIRE=1` emits VCD parameters as constant-valued `$var
 //! wire` instead of the (LRM-default) `$var parameter`, so viewers that shelve
-//! `$var parameter` separately (Verdi/nWave) still show them in the waveform
+//! `$var parameter` separately (some waveform viewers) still show them in the waveform
 //! pane. Values are dumped either way. Subprocess-based so the env var doesn't
 //! leak into the other (parallel) VCD tests.
 
 use std::process::Command;
 
 fn xezim_bin() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().expect("current_exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("xezim")
+    // Cargo names the binary it built for the integration tests.
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_xezim"))
 }
 
 const SRC: &str = r#"
@@ -59,7 +55,10 @@ fn depth_var_line(vcd: &str) -> String {
 fn default_dumps_param_kind() {
     let vcd = run_and_read(false);
     let l = depth_var_line(&vcd);
-    assert!(l.starts_with("$var parameter 32 "), "default not `parameter`: {l}");
+    assert!(
+        l.starts_with("$var parameter 32 "),
+        "default not `parameter`: {l}"
+    );
     // value still present
     assert!(vcd.contains("b10000000"), "DEPTH=128 value missing:\n{vcd}");
 }

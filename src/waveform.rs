@@ -2,22 +2,10 @@
 //! the VCD/FST/GHW engine from [Surfer](https://gitlab.com/surfer-project/surfer).
 //!
 //! Wellen is compiled with the rest of the crate (same pattern as xezim). Surfer's
-//! own GUI is egui, so traces are drawn here with iced / tiny-skia.
+//! own GUI is egui, so traces are drawn here with [CPUI](https://github.com/DEEIX-AI/cpui).
 
-use iced::advanced::layout::{self, Layout};
-use iced::advanced::renderer::{self, Quad};
-use iced::advanced::text;
-use iced::advanced::text::Renderer as TextRenderer;
-use iced::advanced::widget::tree::{self, Tree};
-use iced::advanced::widget::Widget;
-use iced::advanced::{Clipboard, Renderer as QuadRenderer, Shell};
-use iced::alignment;
-use iced::event;
-use iced::mouse;
-use iced::{
-    Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow, Size,
-};
-use std::path::{Path, PathBuf};
+use cpui::{Color, Font, Painter, Rect};
+use std::path::Path;
 
 pub const NAME_COL_WIDTH: f32 = 200.0;
 pub const RULER_HEIGHT: f32 = 26.0;
@@ -25,17 +13,21 @@ pub const TRACE_HEIGHT: f32 = 28.0;
 const TRACE_PAD: f32 = 5.0;
 const LINE: f32 = 2.0;
 
-const BG: Color = Color::from_rgb(0.99, 0.992, 0.996);
-const BG_NAME: Color = Color::from_rgb(0.955, 0.965, 0.975);
-const GRID: Color = Color::from_rgb(0.82, 0.86, 0.90);
-const FG: Color = Color::from_rgb(0.13, 0.16, 0.20);
-const FG_MUTED: Color = Color::from_rgb(0.36, 0.42, 0.48);
-const HIGH: Color = Color::from_rgb(0.08, 0.52, 0.32);
-const LOW: Color = Color::from_rgb(0.16, 0.36, 0.74);
-const UNK: Color = Color::from_rgb(0.75, 0.40, 0.08);
-const BUS: Color = Color::from_rgb(0.05, 0.45, 0.55);
-const CURSOR: Color = Color::from_rgb(0.80, 0.18, 0.18);
-const SELECT: Color = Color::from_rgb(0.91, 0.94, 0.96);
+const fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+const BG: Color = rgb(0.99, 0.992, 0.996);
+const BG_NAME: Color = rgb(0.955, 0.965, 0.975);
+const GRID: Color = rgb(0.82, 0.86, 0.90);
+const FG: Color = rgb(0.13, 0.16, 0.20);
+const FG_MUTED: Color = rgb(0.36, 0.42, 0.48);
+const HIGH: Color = rgb(0.08, 0.52, 0.32);
+const LOW: Color = rgb(0.16, 0.36, 0.74);
+const UNK: Color = rgb(0.75, 0.40, 0.08);
+const BUS: Color = rgb(0.05, 0.45, 0.55);
+const CURSOR: Color = rgb(0.80, 0.18, 0.18);
+const SELECT: Color = rgb(0.91, 0.94, 0.96);
 
 /// How the IDE should open waveform files (`.vcd` / `.fst` / `.ghw`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -78,6 +70,7 @@ pub struct WaveView {
     view_start: f64,
     view_end: f64,
     cursor: Option<f64>,
+    scroll_y: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +103,29 @@ impl WaveView {
     pub fn cursor_label(&self) -> Option<String> {
         self.cursor
             .map(|t| format!("cursor {}", format_ticks(t.round() as u64, &self.timescale)))
+    }
+
+    /// Wheel over the name column. `view_h` is the canvas height.
+    pub fn scroll_by(&mut self, delta: f32, view_h: f32) {
+        let traces_h = self.traces.len().max(1) as f32 * TRACE_HEIGHT;
+        let visible = (view_h - RULER_HEIGHT).max(1.0);
+        let max = (traces_h - visible).max(0.0);
+        self.scroll_y = (self.scroll_y + delta).clamp(0.0, max);
+    }
+
+    pub fn time_at(&self, local_x: f32, canvas_w: f32) -> Option<f64> {
+        let name_w = name_width(canvas_w);
+        let wave_w = (canvas_w - name_w).max(1.0);
+        if local_x < name_w {
+            return None;
+        }
+        let frac = f64::from((local_x - name_w) / wave_w);
+        Some(self.view_start + frac.clamp(0.0, 1.0) * self.span())
+    }
+
+    pub fn dt_of_dx(&self, dx: f32, canvas_w: f32) -> f64 {
+        let wave_w = (canvas_w - name_width(canvas_w)).max(1.0);
+        -f64::from(dx) / f64::from(wave_w) * self.span()
     }
 
     pub fn apply_nav(&mut self, nav: WaveNav) {
@@ -247,459 +263,97 @@ pub fn load_wave(path: &Path) -> Result<WaveView, String> {
         view_start: t_min as f64,
         view_end,
         cursor: None,
+        scroll_y: 0.0,
     })
 }
 
-pub async fn load_wave_async(path: PathBuf) -> (PathBuf, Result<WaveView, String>) {
-    let result = tokio::task::spawn_blocking({
-        let path = path.clone();
-        move || load_wave(&path)
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("Waveform task failed: {e}")));
-    (path, result)
+pub fn name_width(canvas_w: f32) -> f32 {
+    NAME_COL_WIDTH.min(canvas_w * 0.45).max(0.0)
 }
 
-fn decode_value(
-    value: wellen::SignalValueRef<'_>,
-    width: u32,
-    is_bit: bool,
-    time: u64,
-) -> Change {
-    match value {
-        wellen::SignalValueRef::BitVec(bits) => {
-            let raw = bits.bit_string();
-            if is_bit || bits.width() <= 1 {
-                let level = match raw.as_bytes().first().copied().unwrap_or(b'x') {
-                    b'1' | b'h' | b'H' => Level::High,
-                    b'0' | b'l' | b'L' => Level::Low,
-                    _ => Level::Unknown,
-                };
-                Change {
-                    time,
-                    label: raw,
-                    level,
-                }
-            } else {
-                Change {
-                    time,
-                    label: bus_label(&raw, width),
-                    level: Level::Bus,
-                }
-            }
-        }
-        wellen::SignalValueRef::Real(r) => Change {
-            time,
-            label: format!("{r}"),
-            level: Level::Bus,
-        },
-        wellen::SignalValueRef::String(s) => Change {
-            time,
-            label: s.to_string(),
-            level: Level::Bus,
-        },
-        wellen::SignalValueRef::Event => Change {
-            time,
-            label: "*".into(),
-            level: Level::High,
-        },
+/// Draw `view` into a CPUI canvas. The ruler stays pinned; traces scroll with `scroll_y`.
+pub fn paint(p: &mut Painter, view: &WaveView) {
+    let (w, h) = p.size();
+    if w < 2.0 || h < 2.0 {
+        return;
     }
-}
+    p.rect(Rect::new(0.0, 0.0, w, h), BG);
+    p.opaque();
 
-fn bus_label(bits: &str, width: u32) -> String {
-    if bits.chars().all(|c| c == '0' || c == '1') {
-        match u128::from_str_radix(bits, 2) {
-            Ok(v) => format!("{width}'h{v:x}"),
-            Err(_) => bits.to_string(),
-        }
-    } else if bits.len() > 24 {
-        format!("{}…", &bits[..20])
-    } else {
-        bits.to_string()
-    }
-}
+    let name_w = name_width(w);
+    p.rect(Rect::new(0.0, 0.0, name_w, h), BG_NAME);
 
-fn format_timescale(ts: Option<wellen::Timescale>) -> String {
-    match ts {
-        Some(t) => format!("{}{}", t.factor, unit_suffix(t.unit)),
-        None => "1".into(),
-    }
-}
-
-fn unit_suffix(unit: wellen::TimescaleUnit) -> &'static str {
-    use wellen::TimescaleUnit::*;
-    match unit {
-        ZeptoSeconds => "zs",
-        AttoSeconds => "as",
-        FemtoSeconds => "fs",
-        PicoSeconds => "ps",
-        NanoSeconds => "ns",
-        MicroSeconds => "us",
-        MilliSeconds => "ms",
-        Seconds => "s",
-        Unknown => "t",
-    }
-}
-
-fn format_ticks(ticks: u64, timescale: &str) -> String {
-    format!("{ticks} {timescale}")
-}
-
-#[derive(Default)]
-struct DragState {
-    last_x: Option<f32>,
-    dragging: bool,
-}
-
-pub struct WaveformCanvas<'a, Message> {
-    view: &'a WaveView,
-    on_nav: Box<dyn Fn(WaveNav) -> Message + 'a>,
-}
-
-pub fn canvas<'a, Message: 'a>(
-    view: &'a WaveView,
-    on_nav: impl Fn(WaveNav) -> Message + 'a,
-) -> WaveformCanvas<'a, Message> {
-    WaveformCanvas {
-        view,
-        on_nav: Box::new(on_nav),
-    }
-}
-
-impl<'a, Message> WaveformCanvas<'a, Message> {
-    fn time_of_x(&self, x: f32, bounds: Rectangle) -> Option<f64> {
-        let wave_x = bounds.x + NAME_COL_WIDTH;
-        let wave_w = (bounds.width - NAME_COL_WIDTH).max(1.0);
-        if x < wave_x {
-            return None;
-        }
-        let frac = ((x - wave_x) / wave_w) as f64;
-        Some(self.view.view_start + frac.clamp(0.0, 1.0) * self.view.span())
-    }
-
-    fn dt_of_dx(&self, dx: f32, bounds: Rectangle) -> f64 {
-        let wave_w = (bounds.width - NAME_COL_WIDTH).max(1.0);
-        -(dx as f64) / (wave_w as f64) * self.view.span()
-    }
-}
-
-impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WaveformCanvas<'_, Message>
-where
-    Message: 'static,
-{
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<DragState>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(DragState::default())
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(self.view.content_height()))
-    }
-
-    fn layout(
-        &self,
-        _tree: &mut Tree,
-        _renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let height = self.view.content_height();
-        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(height), Size::new(0.0, height)))
-    }
-
-    fn on_event(
-        &mut self,
-        tree: &mut Tree,
-        event: Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _renderer: &iced::Renderer,
-        _clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        _viewport: &Rectangle,
-    ) -> event::Status {
-        let bounds = layout.bounds();
-        let state = tree.state.downcast_mut::<DragState>();
-        let pos = cursor.position_in(bounds);
-
-        match event {
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let Some(p) = pos else {
-                    return event::Status::Ignored;
-                };
-                if p.x < NAME_COL_WIDTH {
-                    return event::Status::Ignored;
-                }
-                let lines = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => y,
-                    mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
-                };
-                if lines.abs() < f32::EPSILON {
-                    return event::Status::Ignored;
-                }
-                let factor = if lines > 0.0 { 0.8_f32 } else { 1.25 };
-                if let Some(time) = self.time_of_x(bounds.x + p.x, bounds) {
-                    shell.publish((self.on_nav)(WaveNav::Zoom {
-                        factor,
-                        anchor_time: time,
-                    }));
-                    return event::Status::Captured;
-                }
-                event::Status::Ignored
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let Some(p) = pos else {
-                    return event::Status::Ignored;
-                };
-                if p.x < NAME_COL_WIDTH {
-                    return event::Status::Ignored;
-                }
-                state.dragging = true;
-                state.last_x = Some(bounds.x + p.x);
-                if let Some(time) = self.time_of_x(bounds.x + p.x, bounds) {
-                    shell.publish((self.on_nav)(WaveNav::SetCursor { time }));
-                }
-                event::Status::Captured
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.dragging {
-                    state.dragging = false;
-                    state.last_x = None;
-                    event::Status::Captured
-                } else {
-                    event::Status::Ignored
-                }
-            }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if !state.dragging {
-                    return event::Status::Ignored;
-                }
-                if let Some(last) = state.last_x {
-                    let dx = position.x - last;
-                    if dx.abs() > 0.5 {
-                        shell.publish((self.on_nav)(WaveNav::Pan {
-                            dt: self.dt_of_dx(dx, bounds),
-                        }));
-                    }
-                }
-                state.last_x = Some(position.x);
-                event::Status::Captured
-            }
-            _ => event::Status::Ignored,
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        let state = tree.state.downcast_ref::<DragState>();
-        if state.dragging {
-            return mouse::Interaction::Grabbing;
-        }
-        if cursor
-            .position_in(layout.bounds())
-            .is_some_and(|p| p.x >= NAME_COL_WIDTH)
-        {
-            mouse::Interaction::Pointer
-        } else {
-            mouse::Interaction::None
-        }
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut iced::Renderer,
-        _theme: &iced::Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        let Some(visible) = bounds.intersection(viewport) else {
-            return;
-        };
-        fill(renderer, visible, BG);
-
-        let name_w = NAME_COL_WIDTH.min(bounds.width);
-        let wave = Rectangle {
-            x: bounds.x + name_w,
-            y: bounds.y,
-            width: (bounds.width - name_w).max(0.0),
-            height: bounds.height,
-        };
-
-        draw_names(renderer, self.view, bounds, visible);
-        if wave.width > 1.0 {
-            if let Some(clip) = wave.intersection(&visible) {
-                draw_waves(renderer, self.view, wave, clip);
-            }
-        }
-    }
-}
-
-fn draw_names(renderer: &mut iced::Renderer, view: &WaveView, bounds: Rectangle, visible: Rectangle) {
-    let name_rect = Rectangle {
-        x: bounds.x,
-        y: bounds.y,
-        width: NAME_COL_WIDTH.min(bounds.width),
-        height: bounds.height,
-    };
-    if let Some(clip) = name_rect.intersection(&visible) {
-        fill(renderer, clip, BG_NAME);
-    }
-
-    let ruler = Rectangle {
-        x: bounds.x,
-        y: bounds.y,
-        width: NAME_COL_WIDTH.min(bounds.width),
-        height: RULER_HEIGHT,
-    };
-    if let Some(clip) = ruler.intersection(&visible) {
-        fill(renderer, clip, SELECT);
-        paint_text(
-            renderer,
-            "Signal",
-            Point::new(bounds.x + 8.0, bounds.y + 5.0),
-            FG_MUTED,
-            visible,
-            12.0,
-            alignment::Horizontal::Left,
-        );
-    }
+    let wave_x = name_w;
+    let wave_w = (w - name_w).max(1.0);
+    let scroll = view.scroll_y;
+    let span = view.span();
+    let t0 = view.view_start;
 
     for (i, trace) in view.traces.iter().enumerate() {
-        let y = bounds.y + RULER_HEIGHT + i as f32 * TRACE_HEIGHT;
-        let row = Rectangle {
-            x: bounds.x,
-            y,
-            width: NAME_COL_WIDTH.min(bounds.width),
-            height: TRACE_HEIGHT,
-        };
-        if row.intersection(&visible).is_none() {
+        let y = RULER_HEIGHT + i as f32 * TRACE_HEIGHT - scroll;
+        if y + TRACE_HEIGHT < RULER_HEIGHT || y > h {
             continue;
         }
         if i % 2 == 1 {
-            if let Some(clip) = row.intersection(&visible) {
-                fill(renderer, clip, SELECT);
-            }
+            p.rect(
+                Rect::new(0.0, y, w, TRACE_HEIGHT),
+                Color {
+                    r: 0.91,
+                    g: 0.94,
+                    b: 0.96,
+                    a: 0.55,
+                },
+            );
         }
         let label = if trace.width > 1 {
             format!("{} [{}]", trace.name, trace.width)
         } else {
             trace.name.clone()
         };
-        paint_text(
-            renderer,
-            &label,
-            Point::new(bounds.x + 8.0, y + 6.0),
-            FG,
-            visible,
-            12.0,
-            alignment::Horizontal::Left,
-        );
+        p.text(Font::ui(12.0), (8.0, y + 6.0), label, FG);
+        draw_trace(p, trace, view, wave_x, wave_w, y);
     }
 
-    let rule = Rectangle {
-        x: bounds.x + NAME_COL_WIDTH.min(bounds.width) - 1.0,
-        y: visible.y,
-        width: 1.0,
-        height: visible.height,
-    };
-    if let Some(clip) = rule.intersection(&visible) {
-        fill(renderer, clip, GRID);
-    }
-}
+    p.rect(Rect::new(0.0, 0.0, w, RULER_HEIGHT), SELECT);
+    p.text(Font::ui(12.0), (8.0, 5.0), "Signal", FG_MUTED);
 
-fn draw_waves(renderer: &mut iced::Renderer, view: &WaveView, wave: Rectangle, visible: Rectangle) {
-    let ruler = Rectangle {
-        x: wave.x,
-        y: wave.y,
-        width: wave.width,
-        height: RULER_HEIGHT,
-    };
-    if let Some(clip) = ruler.intersection(&visible) {
-        fill(renderer, clip, SELECT);
-    }
-
-    let span = view.span();
-    let t0 = view.view_start;
-    let ticks = nice_ticks(t0, t0 + span, 8);
-    for t in ticks {
-        let x = time_to_x(t, t0, span, wave);
-        if x < wave.x || x > wave.x + wave.width {
+    for t in nice_ticks(t0, t0 + span, 8) {
+        let x = time_to_x(t, t0, span, wave_x, wave_w);
+        if x < wave_x || x > wave_x + wave_w {
             continue;
         }
-        let grid = Rectangle {
-            x,
-            y: wave.y,
-            width: 1.0,
-            height: wave.height,
-        };
-        if let Some(clip) = grid.intersection(&visible) {
-            fill(renderer, clip, GRID);
-        }
-        paint_text(
-            renderer,
-            &format_ticks(t.round() as u64, &view.timescale),
-            Point::new(x + 3.0, wave.y + 5.0),
+        p.rect(
+            Rect::new(x, RULER_HEIGHT, 1.0, (h - RULER_HEIGHT).max(0.0)),
+            GRID,
+        );
+        p.text(
+            Font::mono(11.0),
+            (x + 3.0, 6.0),
+            format_ticks(t.round() as u64, &view.timescale),
             FG_MUTED,
-            visible,
-            11.0,
-            alignment::Horizontal::Left,
         );
-    }
-
-    for (i, trace) in view.traces.iter().enumerate() {
-        let y = wave.y + RULER_HEIGHT + i as f32 * TRACE_HEIGHT;
-        let row = Rectangle {
-            x: wave.x,
-            y,
-            width: wave.width,
-            height: TRACE_HEIGHT,
-        };
-        if row.intersection(&visible).is_none() {
-            continue;
-        }
-        if i % 2 == 1 {
-            if let Some(clip) = row.intersection(&visible) {
-                fill(renderer, clip, Color::from_rgba(0.08, 0.12, 0.16, 0.04));
-            }
-        }
-        draw_trace(renderer, trace, view, wave, y, visible);
     }
 
     if let Some(cursor) = view.cursor {
         if cursor >= t0 && cursor <= t0 + span {
-            let x = time_to_x(cursor, t0, span, wave);
-            let line = Rectangle {
-                x,
-                y: wave.y,
-                width: 1.5,
-                height: wave.height,
-            };
-            if let Some(clip) = line.intersection(&visible) {
-                fill(renderer, clip, CURSOR);
-            }
+            let x = time_to_x(cursor, t0, span, wave_x, wave_w);
+            p.rect(
+                Rect::new(x, RULER_HEIGHT, 1.5, (h - RULER_HEIGHT).max(0.0)),
+                CURSOR,
+            );
         }
     }
+
+    p.rect(Rect::new((name_w - 1.0).max(0.0), 0.0, 1.0, h), GRID);
 }
 
 fn draw_trace(
-    renderer: &mut iced::Renderer,
+    p: &mut Painter,
     trace: &Trace,
     view: &WaveView,
-    wave: Rectangle,
+    wave_x: f32,
+    wave_w: f32,
     y: f32,
-    visible: Rectangle,
 ) {
     let t0 = view.view_start;
     let span = view.span();
@@ -707,6 +361,7 @@ fn draw_trace(
     let high_y = y + TRACE_PAD;
     let low_y = y + TRACE_HEIGHT - TRACE_PAD - LINE;
     let mid_y = y + TRACE_HEIGHT * 0.5;
+    let wave_right = wave_x + wave_w;
 
     let start_idx = trace
         .changes
@@ -729,8 +384,8 @@ fn draw_trace(
             break;
         }
 
-        let x0 = time_to_x(seg_start, t0, span, wave).max(wave.x);
-        let x1 = time_to_x(seg_end, t0, span, wave).min(wave.x + wave.width);
+        let x0 = time_to_x(seg_start, t0, span, wave_x, wave_w).max(wave_x);
+        let x1 = time_to_x(seg_end, t0, span, wave_x, wave_w).min(wave_right);
         if x1 - x0 < 0.5 {
             continue;
         }
@@ -742,7 +397,7 @@ fn draw_trace(
                     Level::Low => (low_y, LOW),
                     _ => (mid_y - LINE * 0.5, UNK),
                 };
-                hline(renderer, x0, x1, yy, color, visible);
+                hline(p, x0, x1, yy, color);
                 if i > start_idx {
                     let prev = &trace.changes[i.saturating_sub(1)];
                     let prev_y = match prev.level {
@@ -751,42 +406,34 @@ fn draw_trace(
                         _ => mid_y - LINE * 0.5,
                     };
                     if (prev_y - yy).abs() > 0.5 {
-                        vline(renderer, x0, prev_y.min(yy), prev_y.max(yy) + LINE, color, visible);
+                        vline(p, x0, prev_y.min(yy), prev_y.max(yy) + LINE, color);
                     }
                 }
             }
             Level::Bus => {
-                let rect = Rectangle {
-                    x: x0,
-                    y: high_y,
-                    width: (x1 - x0).max(1.0),
-                    height: (low_y - high_y).max(LINE),
-                };
-                if let Some(clip) = rect.intersection(&visible) {
-                    fill(renderer, clip, Color::from_rgba(BUS.r, BUS.g, BUS.b, 0.18));
-                    hline(renderer, x0, x1, high_y, BUS, visible);
-                    hline(renderer, x0, x1, low_y, BUS, visible);
-                    vline(renderer, x0, high_y, low_y + LINE, BUS, visible);
-                    vline(renderer, x1 - LINE, high_y, low_y + LINE, BUS, visible);
-                }
+                p.rect(
+                    Rect::new(x0, high_y, (x1 - x0).max(1.0), (low_y - high_y).max(LINE)),
+                    Color {
+                        r: BUS.r,
+                        g: BUS.g,
+                        b: BUS.b,
+                        a: 0.18,
+                    },
+                );
+                hline(p, x0, x1, high_y, BUS);
+                hline(p, x0, x1, low_y, BUS);
+                vline(p, x0, high_y, low_y + LINE, BUS);
+                vline(p, x1 - LINE, high_y, low_y + LINE, BUS);
                 if x1 - x0 > 36.0 {
-                    paint_text(
-                        renderer,
-                        &ch.label,
-                        Point::new(x0 + 6.0, y + 6.0),
-                        BUS,
-                        visible,
-                        11.0,
-                        alignment::Horizontal::Left,
-                    );
+                    p.text(Font::mono(11.0), (x0 + 6.0, y + 6.0), &ch.label, BUS);
                 }
             }
         }
     }
 }
 
-fn time_to_x(t: f64, t0: f64, span: f64, wave: Rectangle) -> f32 {
-    wave.x + (((t - t0) / span).clamp(0.0, 1.0) as f32) * wave.width
+fn time_to_x(t: f64, t0: f64, span: f64, wave_x: f32, wave_w: f32) -> f32 {
+    wave_x + (((t - t0) / span).clamp(0.0, 1.0) as f32) * wave_w
 }
 
 fn nice_ticks(start: f64, end: f64, target: usize) -> Vec<f64> {
@@ -814,89 +461,10 @@ fn nice_ticks(start: f64, end: f64, target: usize) -> Vec<f64> {
     out
 }
 
-fn fill(renderer: &mut iced::Renderer, bounds: Rectangle, color: Color) {
-    QuadRenderer::fill_quad(
-        renderer,
-        Quad {
-            bounds,
-            border: Border::default(),
-            shadow: Shadow::default(),
-        },
-        Background::Color(color),
-    );
+fn hline(p: &mut Painter, x0: f32, x1: f32, y: f32, color: Color) {
+    p.rect(Rect::new(x0, y, (x1 - x0).max(1.0), LINE), color);
 }
 
-fn hline(
-    renderer: &mut iced::Renderer,
-    x0: f32,
-    x1: f32,
-    y: f32,
-    color: Color,
-    visible: Rectangle,
-) {
-    let rect = Rectangle {
-        x: x0,
-        y,
-        width: (x1 - x0).max(1.0),
-        height: LINE,
-    };
-    if let Some(clip) = rect.intersection(&visible) {
-        fill(renderer, clip, color);
-    }
-}
-
-fn vline(
-    renderer: &mut iced::Renderer,
-    x: f32,
-    y0: f32,
-    y1: f32,
-    color: Color,
-    visible: Rectangle,
-) {
-    let rect = Rectangle {
-        x,
-        y: y0,
-        width: LINE,
-        height: (y1 - y0).max(1.0),
-    };
-    if let Some(clip) = rect.intersection(&visible) {
-        fill(renderer, clip, color);
-    }
-}
-
-fn paint_text(
-    renderer: &mut iced::Renderer,
-    content: &str,
-    position: Point,
-    color: Color,
-    clip: Rectangle,
-    size: f32,
-    align: alignment::Horizontal,
-) {
-    TextRenderer::fill_text(
-        renderer,
-        text::Text {
-            content: content.to_string(),
-            bounds: Size::new(NAME_COL_WIDTH - 12.0, TRACE_HEIGHT),
-            size: Pixels(size),
-            line_height: text::LineHeight::Absolute(Pixels(TRACE_HEIGHT - 4.0)),
-            font: Font::MONOSPACE,
-            horizontal_alignment: align,
-            vertical_alignment: alignment::Vertical::Top,
-            shaping: text::Shaping::Basic,
-            wrapping: text::Wrapping::None,
-        },
-        position,
-        color,
-        clip,
-    );
-}
-
-impl<'a, Message> From<WaveformCanvas<'a, Message>> for Element<'a, Message, iced::Theme, iced::Renderer>
-where
-    Message: 'static,
-{
-    fn from(widget: WaveformCanvas<'a, Message>) -> Self {
-        Element::new(widget)
-    }
+fn vline(p: &mut Painter, x: f32, y0: f32, y1: f32, color: Color) {
+    p.rect(Rect::new(x, y0, LINE, (y1 - y0).max(1.0)), color);
 }

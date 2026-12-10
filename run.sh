@@ -5,7 +5,7 @@
 # Host bootstrap (scripts/host-prep.sh): git + curl via the distro package
 # manager (static curl if that cannot run), xz for the Nix installer, free-disk
 # check, git work-tree repair, then pinned Nix 2.28.5. Rust and the IDE build
-# come from devops/flake.nix (nixpkgs 25.05).
+# come from devops/.tack (nixpkgs 25.05 plus the locked rust-overlay pin).
 #
 # sudo ./run.sh continues as the user who invoked sudo. A different Nix version
 # is replaced with 2.28.5. On NixOS, /nix is kept and 2.28.5 is installed into
@@ -60,8 +60,9 @@ sanitize_shell_file "${SCRIPT_DIR}/scripts/host-prep.sh"
 . "${SCRIPT_DIR}/scripts/host-prep.sh"
 # Nix 2.25+ defaults to --no-update-lock-file. A flake under a git repo is
 # rewritten to git+file://…?dir=devops, which ignores untracked files and then
-# demands a lock update. Stage flake.nix + flake.lock outside the git tree
-# (~/.cache/verilog-ide/…/flake) and always use that path: URI.
+# demands a lock update. Stage flake.nix, flake.lock, and .tack outside the
+# git tree (~/.cache/verilog-ide/…/flake) and always use that path: URI.
+# Package pins are read from the staged .tack, not from flake inputs.
 SYSTEM_FLAKE=""
 flake_ref() { echo "path:${SYSTEM_FLAKE}"; }
 cache_lock_frozen() {
@@ -157,12 +158,20 @@ file_hash() {
 }
 
 init_system_cache_paths() {
-    local key
+    local key web
     if [ ! -f "${FLAKE_DIR}/flake.nix" ]; then
         error "flake.nix missing in ${FLAKE_DIR}"
         exit 1
     fi
-    key="$(file_hash "${FLAKE_DIR}/flake.nix")"
+    if [ ! -f "${FLAKE_DIR}/.tack/pins.lock.json" ]; then
+        error "tack pin lock missing: ${FLAKE_DIR}/.tack/pins.lock.json"
+        exit 1
+    fi
+    web="none"
+    if [ -f "${FLAKE_DIR}/web-shell.nix" ]; then
+        web="$(file_hash "${FLAKE_DIR}/web-shell.nix" 2>/dev/null || echo none)"
+    fi
+    key="$(file_hash "${FLAKE_DIR}/flake.nix")-${web}-$(file_hash "${FLAKE_DIR}/.tack/pins.lock.json")"
     SYSTEM_CACHE="${SYSTEM_CACHE_ROOT}/${key}"
     SYSTEM_PROFILE="${SYSTEM_CACHE}/profile"
     SYSTEM_DEVENV="${SYSTEM_CACHE}/devenv.sh"
@@ -172,13 +181,16 @@ init_system_cache_paths() {
 }
 
 # Copy flake files out of the git worktree so Nix cannot rewrite the URI to
-# git+file://…?dir=devops.
+# git+file://…?dir=devops. .tack must travel with them: flake.nix imports it.
 stage_flake() {
     mkdir -p "${SYSTEM_FLAKE}"
     cp -f "${FLAKE_DIR}/flake.nix" "${SYSTEM_FLAKE}/flake.nix"
     if [ -f "${FLAKE_DIR}/flake.lock" ]; then
         cp -f "${FLAKE_DIR}/flake.lock" "${SYSTEM_FLAKE}/flake.lock"
     fi
+    rm -rf "${SYSTEM_FLAKE}/.tack"
+    mkdir -p "${SYSTEM_FLAKE}/.tack"
+    cp -a "${FLAKE_DIR}/.tack/." "${SYSTEM_FLAKE}/.tack/"
 }
 
 restore_cached_flake_lock() {
@@ -236,6 +248,7 @@ nix_env_ready() {
     command -v curl >/dev/null 2>&1 || return 1
     nix flake --help >/dev/null 2>&1 || return 1
     [ -f "${FLAKE_DIR}/flake.nix" ] || return 1
+    [ -f "${FLAKE_DIR}/.tack/pins.lock.json" ] || return 1
     [ -n "${SYSTEM_READY}" ] && [ -f "${SYSTEM_READY}" ] || return 1
     [ -e "${SYSTEM_PROFILE}" ] || return 1
     restore_cached_flake_lock
@@ -664,11 +677,12 @@ nix_prefer_pinned_bin() {
 }
 
 nixpkgs_25_05_rev() {
-    local lock="${FLAKE_DIR}/flake.lock" rev
+    local lock="${FLAKE_DIR}/.tack/pins.lock.json" rev
     [ -f "${lock}" ] || return 1
     rev="$(awk '
-        /"rev":/ { gsub(/[",]/, "", $2); rev = $2 }
-        /"ref": "nixos-25.05"/ { print rev; exit }
+        /"nixpkgs"[[:space:]]*:[[:space:]]*\{/ { in_np = 1; next }
+        in_np && /"rev":/ { gsub(/[",]/, "", $2); print $2; exit }
+        in_np && /^  \}/ { exit }
     ' "${lock}")"
     [ -n "${rev}" ] || return 1
     printf '%s\n' "${rev}"
@@ -678,7 +692,7 @@ nixpkgs_25_05_rev() {
 nix_install_pinned_on_nixos() {
     local rev
     rev="$(nixpkgs_25_05_rev)" || {
-        error "Could not read the nixos-25.05 revision from ${FLAKE_DIR}/flake.lock."
+        error "Could not read the nixos-25.05 revision from ${FLAKE_DIR}/.tack/pins.lock.json."
         return 1
     }
     info "This is NixOS. Installing Nix ${NIX_PIN_VERSION} into the user profile."
@@ -982,7 +996,7 @@ nix_check_existing() {
     if [ -n "${channel}" ]; then
         warn "A previous nixpkgs channel is ${channel}."
         warn "That channel is outside NixOS 25.05. This run ignores it."
-        warn "Packages come from devops/flake.lock (github:NixOS/nixpkgs/nixos-25.05)."
+        warn "Packages come from devops/.tack (github:NixOS/nixpkgs/nixos-25.05)."
     fi
 
     err="${TMPDIR:-/tmp}/verilog-ide-nix-check.$$"
@@ -1100,21 +1114,18 @@ ensure_flake_lock() {
         error "flake.nix missing in ${FLAKE_DIR}"
         exit 1
     fi
+    if [ ! -f "${FLAKE_DIR}/.tack/pins.lock.json" ]; then
+        error "tack pin lock missing: ${FLAKE_DIR}/.tack/pins.lock.json"
+        exit 1
+    fi
     restore_cached_flake_lock
     mkdir -p "${SYSTEM_CACHE}"
     stage_flake
-    local lock_needs_update=false
-    if [ ! -f "${SYSTEM_FLAKE}/flake.lock" ]; then
-        lock_needs_update=true
-    elif grep -qE 'rust-overlay' "${FLAKE_DIR}/flake.nix" \
-        && ! grep -q '"rust-overlay"' "${FLAKE_DIR}/flake.lock" 2>/dev/null; then
-        # flake.nix may declare rust-overlay across multiple lines
-        # (rust-overlay = { url = ... }), so do not require "rust-overlay.url".
-        lock_needs_update=true
-    fi
-    if [ "${lock_needs_update}" = true ]; then
-        step "Updating flake.lock ..."
-        # Allow rewriting the staged lock (path flake); copy result back to repo.
+    # This flake has no inputs. A lock that still names nixpkgs or rust-overlay
+    # was written when those were flake inputs; pins now live in .tack.
+    if [ ! -f "${FLAKE_DIR}/flake.lock" ] \
+        || grep -qE '"nixpkgs"|"rust-overlay"' "${FLAKE_DIR}/flake.lock"; then
+        step "Creating flake.lock (pins stay in .tack) ..."
         nix flake lock "$(flake_ref)"
         cp -f "${SYSTEM_FLAKE}/flake.lock" "${FLAKE_DIR}/flake.lock"
     fi

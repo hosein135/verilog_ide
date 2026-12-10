@@ -33,8 +33,14 @@ endmodule
     let sim = simulate(src, 10).expect("simulate failed");
     let o = outs(&sim);
     assert!(o.contains(&"T|sorted='{1, 2, 4, 5}".to_string()), "{o:?}");
-    assert!(o.contains(&"T|afterdel='{1, 4, 5} sum=10".to_string()), "{o:?}");
-    assert!(o.contains(&"T|wsum=20".to_string()), "named iterator in reductions: {o:?}");
+    assert!(
+        o.contains(&"T|afterdel='{1, 4, 5} sum=10".to_string()),
+        "{o:?}"
+    );
+    assert!(
+        o.contains(&"T|wsum=20".to_string()),
+        "named iterator in reductions: {o:?}"
+    );
 }
 
 /// Reference: seen=4 — the wait parks until the FIELD changes.
@@ -55,7 +61,11 @@ module tb;
 endmodule
 "#;
     let sim = simulate(src, 100).expect("simulate failed");
-    assert!(outs(&sim).contains(&"T|seen=4".to_string()), "{:?}", outs(&sim));
+    assert!(
+        outs(&sim).contains(&"T|seen=4".to_string()),
+        "{:?}",
+        outs(&sim)
+    );
 }
 
 /// §6.21 (audit #44, reference-validated): a local variable WITH an
@@ -76,7 +86,10 @@ endmodule
         Ok(_) => panic!("static-task local with init must be rejected"),
         Err(e) => e,
     };
-    assert!(err.contains("implicitly static"), "diagnostic names the rule, got: {err}");
+    assert!(
+        err.contains("implicitly static"),
+        "diagnostic names the rule, got: {err}"
+    );
 
     let bad_pkg = r#"
 package pk;
@@ -86,7 +99,10 @@ module tb;
   initial void'(pk::f());
 endmodule
 "#;
-    assert!(simulate(bad_pkg, 10).is_err(), "package-scope static function local with init must be rejected");
+    assert!(
+        simulate(bad_pkg, 10).is_err(),
+        "package-scope static function local with init must be rejected"
+    );
 
     let ok = r#"
 module tb;
@@ -106,11 +122,11 @@ endmodule
     assert_eq!(r, 8, "f2()=5 + x=3");
 }
 
-/// §21.2.1.7 (audit #44, reference-validated): %p of an ASSOCIATIVE array
-/// closes with ` }` — a space before the brace — and an empty assoc prints
-/// `'{ }`. Queues/structs/fixed arrays keep the tight `}`.
+/// §21.2.1.7 (audit #44; #566 majority of the reference simulators): %p of an
+/// ASSOCIATIVE array closes with a tight `}` like every other aggregate, and
+/// an empty assoc prints `'{}`.
 #[test]
-fn assoc_array_percent_p_trailing_space() {
+fn assoc_array_percent_p_closes_tight() {
     let src = r#"
 module tb;
   int aa[string];
@@ -130,9 +146,9 @@ endmodule
     let sim = simulate(src, 10).expect("sim");
     let out = outs(&sim).join("\n");
     for want in [
-        "T|'{\"k1\":5, \"k2\":6 }",
-        "T|'{3:7, 10:8 }",
-        "T|'{ }",
+        "T|'{\"k1\":5, \"k2\":6}",
+        "T|'{3:7, 10:8}",
+        "T|'{}",
         "T|'{1, 2}",
     ] {
         assert!(out.contains(want), "missing `{}` in:\n{}", want, out);

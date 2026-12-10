@@ -33,24 +33,35 @@ endmodule
 #[test]
 fn blocking_intra_delay_suspends_then_assigns() {
     let sim = simulate(BLOCKING_SUSPENDS, 100).expect("simulate failed");
-    assert_eq!(u(&sim, "seen_early"), 0, "assignment landed before the delay expired");
+    assert_eq!(
+        u(&sim, "seen_early"),
+        0,
+        "assignment landed before the delay expired"
+    );
     assert_eq!(u(&sim, "x"), 7);
-    assert_eq!(u(&sim, "t_after"), 3, "statement did not block for the delay");
+    assert_eq!(
+        u(&sim, "t_after"),
+        3,
+        "statement did not block for the delay"
+    );
 }
 
 /// §9.4.5 capture semantics: the RHS is evaluated BEFORE the delay, so later
-/// writes to its operands must not leak into the assigned value.
+/// writes to its operands must not leak into the assigned value. §9.3.2: a
+/// `join_none` child starts only when the parent blocks, here at `y = #4`,
+/// so the forked assignment evaluates `w` after the parent wrote 9 and
+/// before it writes 5.
 const RHS_CAPTURED: &str = r#"
 module tb;
   int w, x, y;
   initial begin
     w = 1;
     fork
-      x = #2 w;    // evaluates w NOW (=1), assigns at t=2
+      x = #2 w;    // the child starts at the parent's `#4`: w=9, assigns at t=2
     join_none
-    w = 9;         // must NOT affect the forked assignment
+    w = 9;
     y = #4 w + 10; // in-process capture: w=9 here, assigned at t=4
-    w = 5;
+    w = 5;         // must NOT affect either assignment
   end
 endmodule
 "#;
@@ -58,8 +69,16 @@ endmodule
 #[test]
 fn rhs_is_evaluated_before_the_delay() {
     let sim = simulate(RHS_CAPTURED, 100).expect("simulate failed");
-    assert_eq!(u(&sim, "x"), 1, "forked intra-assignment read the post-fork w");
-    assert_eq!(u(&sim, "y"), 19, "in-process intra-assignment lost the captured RHS");
+    assert_eq!(
+        u(&sim, "x"),
+        9,
+        "forked intra-assignment did not read w when the child started"
+    );
+    assert_eq!(
+        u(&sim, "y"),
+        19,
+        "in-process intra-assignment lost the captured RHS"
+    );
 }
 
 /// Nonblocking form `lhs <= #d rhs`: the process does NOT block, the RHS is
@@ -80,7 +99,11 @@ endmodule
 #[test]
 fn nonblocking_intra_delay_defers_the_update_without_blocking() {
     let sim = simulate(NBA_FORM, 100).expect("simulate failed");
-    assert_eq!(u(&sim, "t_fork"), 0, "an NBA with intra-assignment delay blocked the process");
+    assert_eq!(
+        u(&sim, "t_fork"),
+        0,
+        "an NBA with intra-assignment delay blocked the process"
+    );
     assert_eq!(u(&sim, "mid"), 0, "the delayed NBA update landed too early");
     assert_eq!(u(&sim, "fin"), 5, "the delayed NBA update never landed");
 }

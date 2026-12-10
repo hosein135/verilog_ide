@@ -1,3 +1,0 @@
-exit	0
-diag	note	0	0	:access_file:_p0	p.all = 6
-diag	note	0	0	:access_file:_p0	size 6, canseek true

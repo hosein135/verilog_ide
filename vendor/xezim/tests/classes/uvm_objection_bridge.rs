@@ -57,8 +57,7 @@ module top;
 endmodule
 "#;
 
-#[test]
-fn raise_then_drop_idiom_blocks_until_drop_not_t0() {
+pub(super) fn raise_then_drop_idiom_blocks_until_drop_not_t0() {
     let sim = simulate(SRC, 200).expect("simulate failed");
     let msgs = messages(&sim);
     let waiter = msgs
@@ -77,8 +76,7 @@ fn raise_then_drop_idiom_blocks_until_drop_not_t0() {
 
 /// The threshold/event may be a VARIABLE (a task argument), not only a
 /// literal. A wait driven by a runtime value must re-evaluate correctly.
-#[test]
-fn wait_idiom_works_with_a_variable_threshold() {
+pub(super) fn wait_idiom_works_with_a_variable_threshold() {
     let src = r#"
 class objection;
   int total;
@@ -114,7 +112,12 @@ endmodule
     let waiter = msgs
         .iter()
         .find(|m| m.starts_with("VAR_WAITER_DONE"))
-        .unwrap_or_else(|| panic!("variable-threshold waiter never released; output: {:?}", msgs));
+        .unwrap_or_else(|| {
+            panic!(
+                "variable-threshold waiter never released; output: {:?}",
+                msgs
+            )
+        });
     // raise at t=30 (total>0 true, then <=0 false), drop at t=70 (<=0 true).
     assert!(
         waiter.contains("at 70"),

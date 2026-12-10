@@ -13,6 +13,7 @@ pub enum Opcode {
     LoadSignal,
     LoadSignalSigned,
     LoadProcessLocal,
+    LoadProcessStatus,
     Resize,
     Add,
     Sub,
@@ -70,22 +71,46 @@ pub enum Opcode {
     SetSigned,
     Nop,
     LoadSignalRange,
+    LoadSignalRangeDyn,
     LoadSignalBit,
     NbaAssignConst,
     BranchUnlessZero,
     BranchIfSignalFalse,
     ClearSigned,
+    DropXz,
+    RealToInt,
+    StoreLocalSlice,
     Pow,
     NbaAssignArrayRead,
     BinOpConstAdd,
     BinOpConstEq,
     BinOpConstCaseEq,
     BinOpConstXor,
+    BinOpConstAnd,
+    BinOpConstOr,
+    BinOpConstMul,
+    BinOpConstSub,
     CmpBranch,
     MoveResize,
     WaitDelayReg,
     BinOpConstAdd2,
     WaitEdge,
+    LoadClassMember,
+    StoreClassMember,
+    CallMethod,
+    CallScopedMethod,
+    LoadClassStatic,
+    StoreClassStatic,
+    ConstructObject,
+    CallStaticScoped,
+    CallFreeFunction,
+    CallCollMethod,
+    LoadCollElem,
+    StoreCollElem,
+    Cast,
+    ForeachKeys,
+    ForeachNext,
+    CmpBranchConst,
 }
 
 impl Opcode {
@@ -96,6 +121,7 @@ impl Opcode {
             Insn::LoadSignal(_, _) => Self::LoadSignal,
             Insn::LoadSignalSigned(_, _) => Self::LoadSignalSigned,
             Insn::LoadProcessLocal(_, _) => Self::LoadProcessLocal,
+            Insn::LoadProcessStatus(_, _) => Self::LoadProcessStatus,
             Insn::Resize(_, _) => Self::Resize,
             Insn::Add(_, _, _) => Self::Add,
             Insn::Sub(_, _, _) => Self::Sub,
@@ -137,6 +163,7 @@ impl Opcode {
             Insn::BitSelect(_, _, _) => Self::BitSelect,
             Insn::BitSelectConst(_, _, _) => Self::BitSelectConst,
             Insn::RangeSelect(_, _, _, _) => Self::RangeSelect,
+            Insn::RangeSelectW(_, _, _, _, _) => Self::RangeSelect,
             Insn::RangeSelectConst(_, _, _, _) => Self::RangeSelectConst,
             Insn::Concat(_, _) => Self::Concat,
             Insn::Replicate(_, _, _) => Self::Replicate,
@@ -152,18 +179,24 @@ impl Opcode {
             Insn::BlockingAssignRangeDyn(_, _, _, _) => Self::BlockingAssignRangeDyn,
             Insn::BlockingAssignBitDyn(_, _, _) => Self::BlockingAssignBitDyn,
             Insn::LoadArrayElem(_, _, _) => Self::LoadArrayElem,
+            Insn::LoadDynElem(..) => Self::LoadArrayElem,
             Insn::NbaAssignArray(_, _, _, _) => Self::NbaAssignArray,
             Insn::BlockingAssignArray(_, _, _, _) => Self::BlockingAssignArray,
             Insn::NbaAssignArrayRange(_, _, _, _, _) => Self::NbaAssignArrayRange,
             Insn::BlockingAssignArrayRange(_, _, _, _, _) => Self::BlockingAssignArrayRange,
             Insn::Move(_, _) => Self::Move,
             Insn::StmtFallback(_) => Self::StmtFallback,
+            Insn::InitLocalColl(_) => Self::StmtFallback,
             Insn::EvalExprFallback(..) => Self::StmtFallback,
             Insn::SetSigned(_) => Self::SetSigned,
             Insn::ClearSigned(_) => Self::ClearSigned,
+            Insn::DropXz(_) => Self::DropXz,
+            Insn::RealToInt(_) => Self::RealToInt,
+            Insn::StoreLocalSlice(..) => Self::StoreLocalSlice,
             Insn::Pow(_, _, _) => Self::Pow,
-            Insn::Nop => Self::Nop,
+            Insn::Nop | Insn::CovHit(_) => Self::Nop,
             Insn::LoadSignalRange(_, _, _, _) => Self::LoadSignalRange,
+            Insn::LoadSignalRangeDyn(_, _, _, _) => Self::LoadSignalRangeDyn,
             Insn::LoadSignalBit(_, _, _) => Self::LoadSignalBit,
             Insn::NbaAssignConst(_, _, _) => Self::NbaAssignConst,
             Insn::BranchUnlessZero(_, _) => Self::BranchUnlessZero,
@@ -176,12 +209,34 @@ impl Opcode {
                 BinOpConstKind::Eq => Self::BinOpConstEq,
                 BinOpConstKind::CaseEq => Self::BinOpConstCaseEq,
                 BinOpConstKind::Xor => Self::BinOpConstXor,
+                BinOpConstKind::And => Self::BinOpConstAnd,
+                BinOpConstKind::Or => Self::BinOpConstOr,
+                BinOpConstKind::Mul => Self::BinOpConstMul,
+                BinOpConstKind::Sub => Self::BinOpConstSub,
             },
             Insn::CmpBranch(..) => Self::CmpBranch,
+            Insn::CmpBranchConst(..) => Self::CmpBranchConst,
             Insn::MoveResize(..) => Self::MoveResize,
             Insn::WaitDelayReg(..) => Self::WaitDelayReg,
             Insn::BinOpConstAdd2(..) => Self::BinOpConstAdd2,
             Insn::WaitEdge(..) => Self::WaitEdge,
+            Insn::LoadClassMember(..) => Self::LoadClassMember,
+            Insn::StoreClassMember(..) => Self::StoreClassMember,
+            Insn::CallMethod(..) => Self::CallMethod,
+            Insn::CallScopedMethod(..) => Self::CallScopedMethod,
+            Insn::LoadClassStatic(..) => Self::LoadClassStatic,
+            Insn::StoreClassStatic(..) => Self::StoreClassStatic,
+            Insn::ConstructObject(..) => Self::ConstructObject,
+            Insn::CallStaticScoped(..) => Self::CallStaticScoped,
+            Insn::CallFreeFunction(..) => Self::CallFreeFunction,
+            Insn::CallCollMethod(..) => Self::CallCollMethod,
+            Insn::LoadCollElem(..) => Self::LoadCollElem,
+            Insn::StoreCollElem(..) => Self::StoreCollElem,
+            Insn::Cast(..) => Self::Cast,
+            Insn::ForeachKeys(..) => Self::ForeachKeys,
+            Insn::ForeachNext(..) => Self::ForeachNext,
+            Insn::RetCollection(..) => Self::Nop, // census: no register ops
+            Insn::AssignPendingColl(..) => Self::Nop, // census only; exec via generic match
         }
     }
 
@@ -191,12 +246,12 @@ impl Opcode {
     }
 }
 
-pub const NUM_OPCODES: usize = 77;
+pub const NUM_OPCODES: usize = 102;
 
 /// Sizes the opcode-census arrays, which are indexed by `Opcode as usize`. A
 /// stale value panics at run time under `XEZIM_OPCODE_CENSUS=1`, so pin it to
 /// the last discriminant at compile time instead.
-const _: () = assert!(NUM_OPCODES == Opcode::WaitEdge as usize + 1);
+const _: () = assert!(NUM_OPCODES == Opcode::CmpBranchConst as usize + 1);
 
 /// Dispatch table - proof of concept.
 #[derive(Debug, Clone)]
@@ -206,7 +261,9 @@ pub struct DispatchTable {
 
 impl DispatchTable {
     pub fn new() -> Self {
-        Self { opcode_count: NUM_OPCODES }
+        Self {
+            opcode_count: NUM_OPCODES,
+        }
     }
 
     #[inline]
@@ -229,7 +286,7 @@ mod tests {
     fn test_opcode_from_insn() {
         let insn = Insn::Add(0, 1, 2);
         assert_eq!(Opcode::from_insn(&insn), Opcode::Add);
-        
+
         let insn = Insn::Nop;
         assert_eq!(Opcode::from_insn(&insn), Opcode::Nop);
     }

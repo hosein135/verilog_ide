@@ -5,6 +5,10 @@ dump.vcd
 xezim_cov.json
 *.pat
 
+# Python bytecode and pytest state (contrib/cocotb and its tests)
+__pycache__/
+.pytest_cache/
+
 # Third-party Accellera UVM source — kept as a local working copy,
 # not vendored into the repo (see tests/uvm_integration_tests.rs).
 uvm-1.2/
@@ -15,10 +19,7 @@ uvm-1.2/
 /IMPROVEMENT-SUGGESTIONS.md
 /IN-PLACE-SETTLE-SCOPE.md
 /JIT-REDESIGN-NOTES.md
-/MULTIKERNEL-NOTES.md
 /PARALLELIZATION-ALTERNATIVES.md
-/PER-LP-NEXT-STEPS.md
-/PERLP-EVENTLOOP-PLAN.md
 /SESSION-3-SUMMARY.md
 /SESSION-4-SUMMARY.md
 /SESSION-SUMMARY.md
@@ -66,10 +67,14 @@ c10_tmp.txt
 
 Cargo.lock
 
-# Repo-local cargo config written by scripts/use-local-core.sh (per-machine)
-/.cargo/config.toml
+# Dependency overrides written by scripts/use-local-core.sh (per-machine)
+/.cargo/local-core.toml
 # A nested local xezim-core checkout used via use-local-core.sh
 /xezim-core/
 
 # Local PGO/experiment build dirs (cargo-local variants)
 target-*/
+
+# Local-only working notes (perf resume docs etc.) — never published.
+*_RESUME.md
+*-target/

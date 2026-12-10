@@ -1,16 +1,15 @@
 //! Statement parsing (IEEE 1800-2017 §A.6)
 
-use super::Parser;
+use super::{Parser, compact_syntax_list};
+use crate::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral};
 use crate::ast::stmt::*;
-use crate::ast::expr::{ExprKind, BinaryOp, Expression, NumberLiteral, NumberBase};
 use crate::ast::types::{DataType, Lifetime, SimpleType};
 use crate::lexer::token::TokenKind;
-use std::cell::Cell;
 use std::collections::HashMap;
 
-impl Parser {
+impl<'a> Parser<'a> {
     pub(super) fn parse_statement(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
 
         // IEEE 1800-2023 §9.3.1: optional statement label
         //   <label> : <statement_item> ;
@@ -24,6 +23,7 @@ impl Parser {
             let stmt_starter = matches!(
                 after_colon,
                 TokenKind::KwAssert | TokenKind::KwAssume | TokenKind::KwCover
+                    | TokenKind::KwRestrict
                     | TokenKind::KwExpect | TokenKind::KwBegin | TokenKind::KwFork
                     | TokenKind::KwIf | TokenKind::KwCase | TokenKind::KwCasex
                     | TokenKind::KwCasez | TokenKind::KwFor | TokenKind::KwForeach
@@ -53,17 +53,14 @@ impl Parser {
                 // `disable <label>` (§9.6.2 / §12.7) resume AFTER the labelled
                 // statement — e.g. a labelled loop exits and control continues
                 // past it, instead of the whole process terminating.
-                if matches!(
-                    after_colon,
-                    TokenKind::KwBegin | TokenKind::KwFork
-                ) {
+                if matches!(after_colon, TokenKind::KwBegin | TokenKind::KwFork) {
                     return inner;
                 }
                 let span = self.span_from(start);
                 return Statement::new(
                     StatementKind::SeqBlock {
                         name: Some(label),
-                        stmts: vec![inner],
+                        stmts: vec![inner].into(),
                     },
                     span,
                 );
@@ -71,97 +68,107 @@ impl Parser {
         }
 
         match self.current_kind() {
-            TokenKind::Directive => { self.bump(); self.parse_statement() }
+            TokenKind::Directive => {
+                if self.recover_undefined_macro() {
+                    self.eat(TokenKind::Semicolon);
+                    return Statement::new(StatementKind::Null, self.span_from(start));
+                }
+                self.bump();
+                self.parse_statement()
+            }
             TokenKind::KwBegin => self.parse_seq_block(),
             TokenKind::KwFork => self.parse_par_block(),
-            TokenKind::KwIf | TokenKind::KwUnique | TokenKind::KwUnique0 | TokenKind::KwPriority => {
-                self.parse_if_or_case()
+            // §11.13: a let declaration is a block item. The block loops take
+            // it before reaching here; this covers any other statement list.
+            TokenKind::KwLet => {
+                self.parse_let_declaration();
+                Statement::new(StatementKind::Null, self.span_from(start))
             }
-            TokenKind::KwCase | TokenKind::KwCasex | TokenKind::KwCasez => self.parse_case_statement(),
+            TokenKind::KwIf
+            | TokenKind::KwUnique
+            | TokenKind::KwUnique0
+            | TokenKind::KwPriority => self.parse_if_or_case(),
+            TokenKind::KwCase | TokenKind::KwCasex | TokenKind::KwCasez => {
+                self.parse_case_statement()
+            }
             TokenKind::KwParameter | TokenKind::KwLocalparam => {
-                // Local `parameter`/`localparam` inside a procedural block is
-                // semantically equivalent to a const var decl with an init.
+                let is_local = self.at(TokenKind::KwLocalparam);
                 let decl = self.parse_parameter_decl_stmt();
                 let span = self.span_from(start);
-                if let crate::ast::decl::ParameterKind::Data { data_type, assignments } = decl.kind {
-                    // §6.20.2: an UNTYPED local `localparam`/`parameter` is
-                    // SELF-DETERMINED from its initializer — NOT the 1-bit that
-                    // an implicit `logic` resolves to (which truncates
-                    // `localparam Q = 24;` to 0). Infer a concrete type from
-                    // the first init: a real literal → real, a string → string,
-                    // otherwise a 32-bit signed integer. (A genuine `var v =
-                    // 24;` keeps its 1-bit `logic` type — this only rewrites the
-                    // localparam/parameter path, where the identity is known.)
-                    let is_implicit_untyped = matches!(
-                        &data_type,
-                        crate::ast::types::DataType::Implicit { dimensions, .. }
-                            if dimensions.is_empty()
+                if let crate::ast::decl::ParameterKind::Data {
+                    data_type,
+                    assignments,
+                } = decl.kind
+                {
+                    let declarators: Vec<VarDeclarator> = assignments
+                        .into_iter()
+                        .map(|a| VarDeclarator {
+                            decl: crate::ast::binding::Bound::UNSET,
+                            name: a.name,
+                            dimensions: a.dimensions,
+                            init: a.init.map(Box::new),
+                            span: a.span,
+                        })
+                        .collect();
+                    return Statement::new(
+                        StatementKind::ParamDecl {
+                            is_local,
+                            data_type,
+                            declarators,
+                        },
+                        span,
                     );
-                    let data_type = if is_implicit_untyped {
-                        use crate::ast::expr::{ExprKind, NumberLiteral};
-                        let init0 = assignments.first().and_then(|a| a.init.as_ref());
-                        match init0.map(|e| &e.kind) {
-                            Some(ExprKind::Number(NumberLiteral::Real(_))) => {
-                                crate::ast::types::DataType::Real {
-                                    kind: crate::ast::types::RealType::Real,
-                                    span,
-                                }
-                            }
-                            Some(ExprKind::StringLiteral(_)) => {
-                                crate::ast::types::DataType::Simple {
-                                    kind: crate::ast::types::SimpleType::String,
-                                    span,
-                                }
-                            }
-                            _ => crate::ast::types::DataType::IntegerAtom {
-                                kind: crate::ast::types::IntegerAtomType::Int,
-                                signing: Some(crate::ast::types::Signing::Signed),
-                                span,
-                            },
-                        }
-                    } else {
-                        data_type
-                    };
-                    let declarators: Vec<VarDeclarator> = assignments.into_iter().map(|a| {
-                        VarDeclarator { name: a.name, dimensions: a.dimensions, init: a.init, span: a.span }
-                    }).collect();
-                    // §6.20.4: a block-scope localparam/parameter is a
-                    // CONSTANT — mark the lowered decl `static` so the §6.21
-                    // implicitly-static check (which targets variables with
-                    // initializers) does not fire on it. A localparam MUST
-                    // carry an initializer; the reference accepts it inside
-                    // static tasks (customer testbench task-body
-                    // `localparam int MIN = 24;` was wrongly rejected).
-                    return Statement::new(StatementKind::VarDecl {
-                        data_type,
-                        lifetime: Some(crate::ast::types::Lifetime::Static),
-                        declarators,
-                    }, span);
                 }
                 return Statement::new(StatementKind::Null, span);
             }
             TokenKind::KwRandcase => self.parse_randcase(),
             TokenKind::KwRandsequence => self.parse_randsequence(),
-            TokenKind::KwFor => self.parse_for_statement(),
-            TokenKind::KwForeach => self.parse_foreach_statement(),
+            // A loop that declares its variables is a scope for them (§12.7).
+            TokenKind::KwFor => {
+                self.push_let_scope();
+                let st = self.parse_for_statement();
+                self.pop_let_scope();
+                st
+            }
+            TokenKind::KwForeach => {
+                self.push_let_scope();
+                let st = self.parse_foreach_statement();
+                self.pop_let_scope();
+                st
+            }
             TokenKind::KwWhile => self.parse_while_statement(),
             TokenKind::KwDo => self.parse_do_while_statement(),
             TokenKind::KwRepeat => self.parse_repeat_statement(),
             TokenKind::KwForever => {
                 self.bump();
                 let body = self.parse_statement();
-                Statement::new(StatementKind::Forever { body: Box::new(body) }, self.span_from(start))
+                Statement::new(
+                    StatementKind::Forever {
+                        body: Box::new(body),
+                    },
+                    self.span_from(start),
+                )
             }
             TokenKind::KwReturn => {
                 self.bump();
                 let expr = if !self.at(TokenKind::Semicolon) {
                     Some(self.parse_expression())
-                } else { None };
+                } else {
+                    None
+                };
                 self.expect(TokenKind::Semicolon);
                 Statement::new(StatementKind::Return(expr), self.span_from(start))
             }
-            TokenKind::KwBreak => { self.bump(); self.expect(TokenKind::Semicolon); Statement::new(StatementKind::Break, self.span_from(start)) }
-            TokenKind::KwContinue => { self.bump(); self.expect(TokenKind::Semicolon); Statement::new(StatementKind::Continue, self.span_from(start)) }
+            TokenKind::KwBreak => {
+                self.bump();
+                self.expect(TokenKind::Semicolon);
+                Statement::new(StatementKind::Break, self.span_from(start))
+            }
+            TokenKind::KwContinue => {
+                self.bump();
+                self.expect(TokenKind::Semicolon);
+                Statement::new(StatementKind::Continue, self.span_from(start))
+            }
             TokenKind::KwWait_order => {
                 // §15.5.3: wait_order ( event {, event} ) action_block
                 // action_block ::= statement_or_null [ else statement ]
@@ -170,7 +177,9 @@ impl Parser {
                 let mut events = Vec::new();
                 loop {
                     events.push(self.parse_identifier());
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::RParen);
                 let pass = if self.eat(TokenKind::Semicolon).is_some() {
@@ -185,10 +194,17 @@ impl Parser {
                 } else {
                     None
                 };
-                Statement::new(StatementKind::WaitOrder {
-                    events, pass, fail, armed: false, idx: 0,
-                    span: self.span_from(start),
-                }, self.span_from(start))
+                Statement::new(
+                    StatementKind::WaitOrder {
+                        events,
+                        pass,
+                        fail,
+                        armed: false,
+                        idx: 0,
+                        span: self.span_from(start),
+                    },
+                    self.span_from(start),
+                )
             }
             TokenKind::KwWait => {
                 self.bump();
@@ -200,37 +216,91 @@ impl Parser {
                     let cond = self.parse_expression();
                     self.expect(TokenKind::RParen);
                     let stmt = self.parse_statement();
-                    Statement::new(StatementKind::Wait { condition: cond, stmt: Box::new(stmt) }, self.span_from(start))
+                    Statement::new(
+                        StatementKind::Wait {
+                            condition: cond,
+                            stmt: Box::new(stmt),
+                        },
+                        self.span_from(start),
+                    )
                 }
             }
             TokenKind::KwStatic | TokenKind::KwAutomatic | TokenKind::KwLocal => {
                 let mut lifetime = None;
-                if self.at(TokenKind::KwStatic) { lifetime = Some(Lifetime::Static); self.bump(); }
-                else if self.at(TokenKind::KwAutomatic) { lifetime = Some(Lifetime::Automatic); self.bump(); }
-                else if self.at(TokenKind::KwLocal) { self.bump(); } // skip local
-                
+                if self.at(TokenKind::KwStatic) {
+                    lifetime = Some(Lifetime::Static);
+                    self.bump();
+                } else if self.at(TokenKind::KwAutomatic) {
+                    lifetime = Some(Lifetime::Automatic);
+                    self.bump();
+                } else if self.at(TokenKind::KwLocal) {
+                    self.bump();
+                } // skip local
+
                 if lifetime.is_none() {
-                    if self.at(TokenKind::KwStatic) { lifetime = Some(Lifetime::Static); self.bump(); }
-                    else if self.at(TokenKind::KwAutomatic) { lifetime = Some(Lifetime::Automatic); self.bump(); }
+                    if self.at(TokenKind::KwStatic) {
+                        lifetime = Some(Lifetime::Static);
+                        self.bump();
+                    } else if self.at(TokenKind::KwAutomatic) {
+                        lifetime = Some(Lifetime::Automatic);
+                        self.bump();
+                    }
+                }
+                // XEZIM_RELAX_STATIC_CONST (#624): `static const int k = 3;`
+                // puts `const` after the lifetime, which A.2.1.3 does not
+                // allow; read it as `const static`, as other tools do.
+                if lifetime.is_some()
+                    && self.at(TokenKind::KwConst)
+                    && crate::RELAX_STATIC_CONST.get()
+                {
+                    let tok = self.bump();
+                    let span = self.token_span(tok);
+                    self.diagnostics
+                        .push(crate::diagnostics::Diagnostic::warning(
+                            "`const` belongs before the lifetime; read as `const static` \
+                             (IEEE 1800-2023 §6.20.6, A.2.1.3, XEZIM_RELAX_STATIC_CONST)",
+                            span,
+                        ));
                 }
                 let data_type = if self.is_data_type_keyword() || self.at(TokenKind::Identifier) {
                     self.parse_data_type()
                 } else {
-                    DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
+                    DataType::Implicit {
+                        signing: None,
+                        dimensions: Vec::new(),
+                        span: self.span_from(start),
+                    }
                 };
                 let mut declarators = Vec::new();
                 loop {
-                    let ds = self.current().span.start;
+                    let ds = self.current_span().start;
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
-                    declarators.push(VarDeclarator { name, dimensions, init, span: self.span_from(ds) });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    } else {
+                        None
+                    };
+                    declarators.push(VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
+                        name,
+                        dimensions,
+                        init: init.map(Box::new),
+                        span: self.span_from(ds),
+                    });
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::VarDecl { data_type, lifetime, declarators }, self.span_from(start))
+                Statement::new(
+                    StatementKind::VarDecl {
+                        data_type,
+                        lifetime,
+                        declarators,
+                    },
+                    self.span_from(start),
+                )
             }
             TokenKind::KwTypedef => {
                 let td = self.parse_typedef_declaration();
@@ -242,22 +312,30 @@ impl Parser {
                     self.expect(TokenKind::Semicolon);
                     Statement::new(StatementKind::DisableFork, self.span_from(start))
                 } else {
-                    // §9.6.2: the disable target may be a HIERARCHICAL block or
-                    // task name (`disable top.be_name`). Runtime resolution is by
-                    // the block LABEL (the leaf), so consume the dotted path and
-                    // keep its last segment. Previously a `.` after the first
-                    // identifier errored ("expected Semicolon, found Dot").
-                    let mut name = self.parse_identifier();
-                    while self.at(TokenKind::Dot) {
-                        self.bump();
-                        name = self.parse_identifier();
-                    }
+                    // §9.6.2: a task or block name, possibly hierarchical.
+                    let name = self.parse_hierarchical_identifier();
                     self.expect(TokenKind::Semicolon);
                     Statement::new(StatementKind::Disable(name), self.span_from(start))
                 }
             }
-            TokenKind::KwAssert | TokenKind::KwAssume | TokenKind::KwCover | TokenKind::KwExpect => {
-                Statement::new(StatementKind::Assertion(self.parse_assertion_statement()), self.span_from(start))
+            TokenKind::KwExpect => {
+                let a = self.parse_assertion_statement();
+                let span = self.span_from(start);
+                match Self::lower_expect(&a, span) {
+                    Some(lowered) => lowered,
+                    None => Statement::new(StatementKind::Assertion(a), span),
+                }
+            }
+            // §16.14.4: a restriction is for formal tools; a simulator
+            // reads it and checks nothing (#614).
+            TokenKind::KwRestrict => {
+                self.skip_restrict_property();
+                Statement::new(StatementKind::Null, self.span_from(start))
+            }
+            TokenKind::KwAssert | TokenKind::KwAssume | TokenKind::KwCover => {
+                let mut a = self.parse_assertion_statement();
+                a.procedural = true;
+                Statement::new(StatementKind::Assertion(a), self.span_from(start))
             }
             TokenKind::KwAssign => {
                 self.bump();
@@ -265,9 +343,13 @@ impl Parser {
                 self.expect(TokenKind::Assign);
                 let rv = self.parse_expression();
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::ProceduralContinuous(
-                    ProceduralContinuous::Assign { lvalue: lv, rvalue: rv }
-                ), self.span_from(start))
+                Statement::new(
+                    StatementKind::ProceduralContinuous(ProceduralContinuous::Assign {
+                        lvalue: lv,
+                        rvalue: rv,
+                    }),
+                    self.span_from(start),
+                )
             }
             TokenKind::KwForce => {
                 self.bump();
@@ -275,50 +357,75 @@ impl Parser {
                 self.expect(TokenKind::Assign);
                 let rv = self.parse_expression();
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::ProceduralContinuous(
-                    ProceduralContinuous::Force { lvalue: lv, rvalue: rv }
-                ), self.span_from(start))
+                Statement::new(
+                    StatementKind::ProceduralContinuous(ProceduralContinuous::Force {
+                        lvalue: lv,
+                        rvalue: rv,
+                    }),
+                    self.span_from(start),
+                )
             }
             TokenKind::KwDeassign => {
                 self.bump();
                 let lv = self.parse_expression();
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::ProceduralContinuous(
-                    ProceduralContinuous::Deassign(lv)
-                ), self.span_from(start))
+                Statement::new(
+                    StatementKind::ProceduralContinuous(ProceduralContinuous::Deassign(lv)),
+                    self.span_from(start),
+                )
             }
             TokenKind::KwCoverpoint => {
                 self.bump();
                 let expr = self.parse_expression();
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::Coverpoint { name: None, expr, span: self.span_from(start) }, self.span_from(start))
+                Statement::new(
+                    StatementKind::Coverpoint {
+                        name: None,
+                        expr,
+                        span: self.span_from(start),
+                    },
+                    self.span_from(start),
+                )
             }
             TokenKind::KwCross => {
                 self.bump();
                 let mut items = Vec::new();
                 loop {
                     items.push(self.parse_expression());
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::Cross { name: None, items, span: self.span_from(start) }, self.span_from(start))
+                Statement::new(
+                    StatementKind::Cross {
+                        name: None,
+                        items,
+                        span: self.span_from(start),
+                    },
+                    self.span_from(start),
+                )
             }
             TokenKind::KwRelease => {
                 self.bump();
                 let lv = self.parse_expression();
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::ProceduralContinuous(
-                    ProceduralContinuous::Release(lv)
-                ), self.span_from(start))
+                Statement::new(
+                    StatementKind::ProceduralContinuous(ProceduralContinuous::Release(lv)),
+                    self.span_from(start),
+                )
             }
             // Timing control: @
             TokenKind::At => {
                 let ctrl = self.parse_event_control();
                 let stmt = self.parse_statement();
-                Statement::new(StatementKind::TimingControl {
-                    control: TimingControl::Event(ctrl),
-                    stmt: Box::new(stmt),
-                }, self.span_from(start))
+                Statement::new(
+                    StatementKind::TimingControl {
+                        control: TimingControl::Event(ctrl),
+                        stmt: Box::new(stmt),
+                    },
+                    self.span_from(start),
+                )
             }
             // Event trigger: ->, ->>
             TokenKind::Arrow | TokenKind::DoubleArrow => {
@@ -329,13 +436,25 @@ impl Parser {
                 let name = match target.kind {
                     // Trailing element select parses as Index (`-> ev_arr[1]`):
                     // bake a literal index into the element sync-object name.
-                    ExprKind::Index { ref expr, ref index } => {
+                    ExprKind::Index {
+                        ref expr,
+                        ref index,
+                    } => {
                         let base = if let ExprKind::Ident(h) = &expr.kind {
                             h.path.last().map(|s| s.name.name.clone())
-                        } else { None };
-                        let idx = if let ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { value, .. }) = &index.kind {
-                            Some(value.clone())
-                        } else { None };
+                        } else {
+                            None
+                        };
+                        let idx =
+                            if let ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                                value,
+                                ..
+                            }) = &index.kind
+                            {
+                                Some(value.clone())
+                            } else {
+                                None
+                            };
                         match (base, idx) {
                             (Some(b), Some(i)) => crate::ast::Identifier {
                                 name: format!("{}[{}]", b, i),
@@ -352,22 +471,31 @@ impl Parser {
                         }
                     }
                     ExprKind::Ident(hier) => {
-                        hier.path.last().map(|seg| {
-                            // §15.5.5 event-array element trigger
-                            // (`-> ev_arr[1]`): bake integer-literal selects
-                            // into the name so the element's sync object is
-                            // fired, not the base name.
-                            let mut nm = seg.name.name.clone();
-                            for sel in &seg.selects {
-                                if let ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { value, .. }) = &sel.kind {
-                                    nm = format!("{}[{}]", nm, value);
+                        hier.path
+                            .last()
+                            .map(|seg| {
+                                // §15.5.5 event-array element trigger
+                                // (`-> ev_arr[1]`): bake integer-literal selects
+                                // into the name so the element's sync object is
+                                // fired, not the base name.
+                                let mut nm = seg.name.name.clone();
+                                for sel in &seg.selects {
+                                    if let ExprKind::Number(
+                                        crate::ast::expr::NumberLiteral::Integer { value, .. },
+                                    ) = &sel.kind
+                                    {
+                                        nm = format!("{}[{}]", nm, value);
+                                    }
                                 }
-                            }
-                            crate::ast::Identifier { name: nm, span: seg.name.span }
-                        }).unwrap_or_else(|| crate::ast::Identifier {
-                            name: "event".to_string(),
-                            span: self.span_from(start),
-                        })
+                                crate::ast::Identifier {
+                                    name: nm,
+                                    span: seg.name.span,
+                                }
+                            })
+                            .unwrap_or_else(|| crate::ast::Identifier {
+                                name: "event".to_string(),
+                                span: self.span_from(start),
+                            })
                     }
                     // §15.5 an event that is a CLASS PROPERTY reached through
                     // a handle (`-> h.ce`, `-> this.ce`) parses as a
@@ -404,13 +532,17 @@ impl Parser {
                                         return false;
                                     }
                                     let idx = match &index.kind {
-                                        ExprKind::Ident(h) if h.path.len() == 1
-                                            && h.path[0].selects.is_empty() => {
+                                        ExprKind::Ident(h)
+                                            if h.path.len() == 1
+                                                && h.path[0].selects.is_empty() =>
+                                        {
                                             h.path[0].name.name.clone()
                                         }
-                                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { value, .. }) => {
-                                            value.clone()
-                                        }
+                                        ExprKind::Number(
+                                            crate::ast::expr::NumberLiteral::Integer {
+                                                value, ..
+                                            },
+                                        ) => value.clone(),
                                         _ => return false,
                                     };
                                     if let Some(last) = out.last_mut() {
@@ -449,7 +581,15 @@ impl Parser {
                         span: self.span_from(start),
                     },
                 };
-                Statement::new(StatementKind::EventTrigger { nonblocking, name, target: Some(Box::new(target_expr)), span: self.span_from(start) }, self.span_from(start))
+                Statement::new(
+                    StatementKind::EventTrigger {
+                        nonblocking,
+                        name,
+                        target: Some(Box::new(target_expr)),
+                        span: self.span_from(start),
+                    },
+                    self.span_from(start),
+                )
             }
             // Delay control: #
             TokenKind::Hash => {
@@ -464,7 +604,9 @@ impl Parser {
                         self.expect(TokenKind::Colon);
                         let _max = self.parse_expression();
                         typ
-                    } else { first };
+                    } else {
+                        first
+                    };
                     self.expect(TokenKind::RParen);
                     chosen
                 } else {
@@ -478,10 +620,13 @@ impl Parser {
                     self.parse_expr_bp(3)
                 };
                 let stmt = self.parse_statement();
-                Statement::new(StatementKind::TimingControl {
-                    control: TimingControl::Delay(delay),
-                    stmt: Box::new(stmt),
-                }, self.span_from(start))
+                Statement::new(
+                    StatementKind::TimingControl {
+                        control: TimingControl::Delay(delay),
+                        stmt: Box::new(stmt),
+                    },
+                    self.span_from(start),
+                )
             }
             // §14.11: procedural cycle delay `##N [stmt]` — wait N cycles of
             // the DEFAULT clocking block's clock event. Desugared here to
@@ -505,13 +650,20 @@ impl Parser {
                 };
                 let sp = self.span_from(start);
                 let stmt = self.parse_statement();
-                let mk_wait = |name: &str| Statement::new(StatementKind::TimingControl {
-                    control: TimingControl::Event(EventControl::Identifier(crate::ast::Identifier {
-                        name: name.to_string(),
-                        span: sp,
-                    })),
-                    stmt: Box::new(Statement::new(StatementKind::Null, sp)),
-                }, sp);
+                let mk_wait = |name: &str| {
+                    Statement::new(
+                        StatementKind::TimingControl {
+                            control: TimingControl::Event(EventControl::Identifier(
+                                crate::ast::Identifier {
+                                    name: name.to_string(),
+                                    span: sp,
+                                },
+                            )),
+                            stmt: Box::new(Statement::new(StatementKind::Null, sp)),
+                        },
+                        sp,
+                    )
+                };
                 // §14.11: a LITERAL `##0` does not wait a cycle — it
                 // SYNCHRONIZES to the clocking event (the simulator's
                 // `__xz_default_clocking0` handler is a no-op when the
@@ -528,15 +680,21 @@ impl Parser {
                 let wait_stmt = if is_lit_zero {
                     mk_wait("__xz_default_clocking0")
                 } else {
-                    Statement::new(StatementKind::Repeat {
-                        count,
-                        body: Box::new(mk_wait("__xz_default_clocking")),
-                    }, sp)
+                    Statement::new(
+                        StatementKind::Repeat {
+                            count,
+                            body: Box::new(mk_wait("__xz_default_clocking")),
+                        },
+                        sp,
+                    )
                 };
-                Statement::new(StatementKind::SeqBlock {
-                    name: None,
-                    stmts: vec![wait_stmt, stmt],
-                }, self.span_from(start))
+                Statement::new(
+                    StatementKind::SeqBlock {
+                        name: None,
+                        stmts: vec![wait_stmt, stmt].into(),
+                    },
+                    self.span_from(start),
+                )
             }
             // §26.3: a local `import pkg::item;` / `import pkg::*;` inside a
             // statement block (UVM's `initial begin import uvm_pkg::…; … end`).
@@ -555,30 +713,61 @@ impl Parser {
                 let _is_const = self.eat(TokenKind::KwConst).is_some();
                 let var_kw = self.eat(TokenKind::KwVar).is_some();
                 let lifetime = match self.current_kind() {
-                    TokenKind::KwStatic => { self.bump(); Some(Lifetime::Static) }
-                    TokenKind::KwAutomatic => { self.bump(); Some(Lifetime::Automatic) }
+                    TokenKind::KwStatic => {
+                        self.bump();
+                        Some(Lifetime::Static)
+                    }
+                    TokenKind::KwAutomatic => {
+                        self.bump();
+                        Some(Lifetime::Automatic)
+                    }
                     _ => None,
                 };
                 // §6.8: `var name;` with no explicit type — implicit `logic`.
-                let data_type = if var_kw && self.at(TokenKind::Identifier)
-                    && matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::Comma | TokenKind::Assign) {
-                    DataType::Implicit { signing: None, dimensions: Vec::new(), span: self.span_from(start) }
+                let data_type = if var_kw
+                    && self.at(TokenKind::Identifier)
+                    && matches!(
+                        self.peek_kind(),
+                        TokenKind::Semicolon | TokenKind::Comma | TokenKind::Assign
+                    ) {
+                    DataType::Implicit {
+                        signing: None,
+                        dimensions: Vec::new(),
+                        span: self.span_from(start),
+                    }
                 } else {
                     self.parse_data_type()
                 };
                 let mut declarators = Vec::new();
                 loop {
-                    let ds = self.current().span.start;
+                    let ds = self.current_span().start;
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
-                    declarators.push(VarDeclarator { name, dimensions, init, span: self.span_from(ds) });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    } else {
+                        None
+                    };
+                    declarators.push(VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
+                        name,
+                        dimensions,
+                        init: init.map(Box::new),
+                        span: self.span_from(ds),
+                    });
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::VarDecl { data_type, lifetime, declarators }, self.span_from(start))
+                Statement::new(
+                    StatementKind::VarDecl {
+                        data_type,
+                        lifetime,
+                        declarators,
+                    },
+                    self.span_from(start),
+                )
             }
             // §25.9: a `virtual interface` local variable declaration inside a
             // procedural block — `virtual <iface> [#(...)] [.modport] name;`
@@ -586,48 +775,91 @@ impl Parser {
             // Only when an identifier (the interface type) and then a declarator
             // name follow, so a stray `virtual` elsewhere isn't misparsed.
             TokenKind::KwVirtual
-                if matches!(self.peek_kind(), TokenKind::Identifier | TokenKind::KwInterface) => {
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::Identifier | TokenKind::KwInterface
+                ) =>
+            {
                 let data_type = self.parse_data_type();
                 let mut declarators = Vec::new();
                 loop {
-                    let ds = self.current().span.start;
+                    let ds = self.current_span().start;
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
-                    declarators.push(VarDeclarator { name, dimensions, init, span: self.span_from(ds) });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    } else {
+                        None
+                    };
+                    declarators.push(VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
+                        name,
+                        dimensions,
+                        init: init.map(Box::new),
+                        span: self.span_from(ds),
+                    });
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::VarDecl { data_type, lifetime: None, declarators }, self.span_from(start))
+                Statement::new(
+                    StatementKind::VarDecl {
+                        data_type,
+                        lifetime: None,
+                        declarators,
+                    },
+                    self.span_from(start),
+                )
             }
             // Variable declaration (data type keywords)
-            k if self.is_data_type_keyword() && k != TokenKind::KwEvent &&
-                 !(self.peek_kind() == TokenKind::IntegerLiteral && {
-                     let next_text = self.tokens.get(self.pos + 1).map(|t| t.text.as_str()).unwrap_or("");
-                     next_text == "'"
-                 }) => {
+            k if self.is_data_type_keyword()
+                && k != TokenKind::KwEvent
+                && !(self.peek_kind() == TokenKind::IntegerLiteral
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| self.token_text(t) == "'")) =>
+            {
                 let data_type = self.parse_data_type();
                 let lifetime = None;
                 let mut declarators = Vec::new();
                 loop {
-                    let ds = self.current().span.start;
+                    let ds = self.current_span().start;
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
-                    declarators.push(VarDeclarator { name, dimensions, init, span: self.span_from(ds) });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    } else {
+                        None
+                    };
+                    declarators.push(VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
+                        name,
+                        dimensions,
+                        init: init.map(Box::new),
+                        span: self.span_from(ds),
+                    });
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::VarDecl { data_type, lifetime, declarators }, self.span_from(start))
+                Statement::new(
+                    StatementKind::VarDecl {
+                        data_type,
+                        lifetime,
+                        declarators,
+                    },
+                    self.span_from(start),
+                )
             }
             TokenKind::KwInput | TokenKind::KwOutput | TokenKind::KwInout | TokenKind::KwRef => {
-                let start = self.current().span.start;
+                let start = self.current_span().start;
                 self.bump();
-                while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) { self.bump(); }
+                while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
+                    self.bump();
+                }
                 self.expect(TokenKind::Semicolon);
                 Statement::new(StatementKind::Null, self.span_from(start))
             }
@@ -640,7 +872,7 @@ impl Parser {
             TokenKind::KwEvent => {
                 // §6.17/§15.5: block-local `event e;` declares a real event —
                 // it was parsed and DISCARDED, so a later `->e` errored.
-                let ev_span = self.current().span;
+                let ev_span = self.current_span();
                 self.bump();
                 let mut declarators = Vec::new();
                 loop {
@@ -652,14 +884,19 @@ impl Parser {
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
+                    } else {
+                        None
+                    };
                     declarators.push(VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
                         name,
                         dimensions,
-                        init,
+                        init: init.map(Box::new),
                         span: self.span_from(ds),
                     });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
                 Statement::new(
@@ -680,142 +917,368 @@ impl Parser {
             // Expressions starting with Identifier: class_scope::member, pkg::member, obj.member
             // Also: `typedef_t [packed-dims] var;` — distinguish from `arr[idx] = ...`
             // by requiring an Identifier after the balanced [..] block.
-            TokenKind::Identifier if !self.peek_is_class_scope() && (
-                matches!(self.peek_kind(), TokenKind::Identifier | TokenKind::Hash | TokenKind::DoubleColon)
-                || (self.peek_kind() == TokenKind::LBracket && {
-                    // Look-ahead: balance brackets and check what follows.
-                    let mut depth: i32 = 0;
-                    let mut k: usize = 0;
-                    let mut next_after = TokenKind::Eof;
-                    loop {
-                        let kind = self.peek_kind_n(k + 1);
-                        match kind {
-                            TokenKind::LBracket => depth += 1,
-                            TokenKind::RBracket => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    next_after = self.peek_kind_n(k + 2);
-                                    break;
-                                }
-                            }
-                            TokenKind::Eof => break,
-                            _ => {}
-                        }
-                        k += 1;
-                        if k > 64 { break; }
-                    }
-                    matches!(next_after, TokenKind::Identifier)
-                })
-            ) =>
+            TokenKind::Identifier
+                if !self.peek_is_class_scope()
+                    && (matches!(
+                        self.peek_kind(),
+                        TokenKind::Identifier | TokenKind::Hash | TokenKind::DoubleColon
+                    ) || self.peek_is_packed_dims_then_identifier()) =>
             {
                 let data_type = self.parse_data_type();
                 let mut declarators = Vec::new();
                 loop {
-                    let ds = self.current().span.start;
+                    let ds = self.current_span().start;
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
                         Some(self.parse_expression())
-                    } else { None };
-                    declarators.push(VarDeclarator { name, dimensions, init, span: self.span_from(ds) });
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    } else {
+                        None
+                    };
+                    declarators.push(VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
+                        name,
+                        dimensions,
+                        init: init.map(Box::new),
+                        span: self.span_from(ds),
+                    });
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Semicolon);
-                Statement::new(StatementKind::VarDecl { data_type, lifetime: None, declarators }, self.span_from(start))
+                Statement::new(
+                    StatementKind::VarDecl {
+                        data_type,
+                        lifetime: None,
+                        declarators,
+                    },
+                    self.span_from(start),
+                )
             }
             // Expression statement (assignment, call, inc/dec)
             _ => {
                 // Parse LHS expression, but stop at <= to allow nonblocking assignment
                 let expr = self.parse_lvalue_or_expr();
                 // Check for blocking/nonblocking assignment
-                if self.at(TokenKind::Assign) || self.at_any(&[
-                    TokenKind::PlusAssign, TokenKind::MinusAssign,
-                    TokenKind::StarAssign, TokenKind::SlashAssign,
-                    TokenKind::PercentAssign, TokenKind::AndAssign,
-                    TokenKind::OrAssign, TokenKind::XorAssign,
-                    TokenKind::ShiftLeftAssign, TokenKind::ShiftRightAssign,
-                    TokenKind::ArithShiftLeftAssign, TokenKind::ArithShiftRightAssign,
-                ]) {
-                    let op_kind = self.current().kind.clone();
+                if self.at(TokenKind::Assign)
+                    || self.at_any(&[
+                        TokenKind::PlusAssign,
+                        TokenKind::MinusAssign,
+                        TokenKind::StarAssign,
+                        TokenKind::SlashAssign,
+                        TokenKind::PercentAssign,
+                        TokenKind::AndAssign,
+                        TokenKind::OrAssign,
+                        TokenKind::XorAssign,
+                        TokenKind::ShiftLeftAssign,
+                        TokenKind::ShiftRightAssign,
+                        TokenKind::ArithShiftLeftAssign,
+                        TokenKind::ArithShiftRightAssign,
+                    ])
+                {
+                    let op_kind = self.current_kind().clone();
                     self.bump();
                     // §9.4.5 intra-assignment timing (only on plain `=`).
-                    if op_kind == TokenKind::Assign { self.skip_intra_assignment_timing(); }
+                    if op_kind == TokenKind::Assign {
+                        self.skip_intra_assignment_timing();
+                    }
                     let rhs = self.parse_expression();
                     self.expect(TokenKind::Semicolon);
                     // Expand compound assignments: lhs += rhs => lhs = lhs + rhs
                     let rvalue = match op_kind {
-                        TokenKind::PlusAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Add, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::MinusAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Sub, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::StarAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Mul, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::SlashAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Div, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::PercentAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Mod, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::AndAssign => Expression::new(ExprKind::Binary { op: BinaryOp::BitAnd, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::OrAssign => Expression::new(ExprKind::Binary { op: BinaryOp::BitOr, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::XorAssign => Expression::new(ExprKind::Binary { op: BinaryOp::BitXor, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::ShiftLeftAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ShiftLeft, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::ShiftRightAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ShiftRight, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::ArithShiftLeftAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ArithShiftLeft, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
-                        TokenKind::ArithShiftRightAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ArithShiftRight, left: Box::new(expr.clone()), right: Box::new(rhs) }, self.span_from(start)),
+                        TokenKind::PlusAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Add,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::MinusAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Sub,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::StarAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Mul,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::SlashAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Div,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::PercentAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Mod,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::AndAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::BitAnd,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::OrAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::BitOr,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::XorAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::BitXor,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::ShiftLeftAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ShiftLeft,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::ShiftRightAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ShiftRight,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::ArithShiftLeftAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ArithShiftLeft,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
+                        TokenKind::ArithShiftRightAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ArithShiftRight,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            self.span_from(start),
+                        ),
                         _ => rhs, // TokenKind::Assign - plain assignment
                     };
-                    Statement::new(StatementKind::BlockingAssign { lvalue: expr, rvalue }, self.span_from(start))
+                    Statement::new(
+                        StatementKind::BlockingAssign {
+                            lvalue: expr,
+                            rvalue,
+                        },
+                        self.span_from(start),
+                    )
                 } else if self.at(TokenKind::Leq) {
                     // Nonblocking assignment: lvalue <= rvalue
                     self.bump();
                     self.skip_intra_assignment_timing(); // §9.4.5
                     let rvalue = self.parse_expression();
                     self.expect(TokenKind::Semicolon);
-                    Statement::new(StatementKind::NonblockingAssign {
-                        lvalue: expr, delay: None, rvalue,
-                    }, self.span_from(start))
+                    Statement::new(
+                        StatementKind::NonblockingAssign {
+                            lvalue: expr,
+                            delay: None,
+                            rvalue,
+                        },
+                        self.span_from(start),
+                    )
                 } else {
                     self.expect(TokenKind::Semicolon);
+                    // §13.5 / A.6.9: a statement that is only a name is a
+                    // subroutine call written without parentheses —
+                    // `t;`, `u.t;`, `a.b.t;`, `pkg::t;`, `obj.m;`. Give it the
+                    // same zero-argument `Call` shape as `t();`, so every
+                    // later stage (blocking analysis, inlining, lint) sees a
+                    // call instead of a bare read that does nothing.
+                    let expr = match &expr.kind {
+                        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                            let span = expr.span;
+                            Expression::new(
+                                ExprKind::Call {
+                                    func: Box::new(expr),
+                                    args: Vec::new(),
+                                },
+                                span,
+                            )
+                        }
+                        _ => expr,
+                    };
                     Statement::new(StatementKind::Expr(expr), self.span_from(start))
                 }
             }
         }
     }
 
+    /// One block item or statement of a sequential/parallel block or a
+    /// subroutine body. IEEE 1800-2023 §11.13: a `let` may be declared in
+    /// any of those (`block_item_declaration ::= ... | let_declaration`,
+    /// A.2.8); it adds no statement (in a fork it must not become a
+    /// process), it is expanded where it is used.
+    pub(super) fn parse_block_item(&mut self, stmts: &mut Vec<Statement>) {
+        // A compiler directive is not a statement: the statement grammar (A.6)
+        // has no directive production. Closing directives — `endprotect` and
+        // `endprotected` (legacy protected envelopes), `endcelldefine`
+        // (§22.10), `end_keywords` (§22.14) — delimit a region, so dispatching
+        // one to `parse_statement` consumed the block's own terminator and
+        // desynced the rest of the file (measured: one stray `endprotect`
+        // inside an if-block produced 15 cascade errors).
+        let mut skipped_directive = false;
+        while self.at(TokenKind::Directive) {
+            let text = self.current_text();
+            let bare = text.trim_start_matches('`');
+            if !CLOSING_DIRECTIVES.contains(&bare) {
+                break;
+            }
+            self.bump();
+            skipped_directive = true;
+        }
+        // The skip may have landed on the block's terminator, where there is
+        // no statement to collect. Return only for a token that also ends the
+        // caller's loop -- a function/task body loops on `endfunction`/
+        // `endtask`, not `end` (declarations.rs:519, :647) -- because returning
+        // with the cursor unmoved would make that loop re-enter forever.
+        if skipped_directive
+            && self.at_any(&[
+                TokenKind::KwEnd,
+                TokenKind::KwJoin,
+                TokenKind::KwJoin_any,
+                TokenKind::KwJoin_none,
+                TokenKind::KwEndfunction,
+                TokenKind::KwEndtask,
+                TokenKind::Eof,
+            ])
+        {
+            return;
+        }
+        if self.at(TokenKind::KwLet) {
+            self.parse_let_declaration();
+            return;
+        }
+        let st = self.parse_statement();
+        self.hide_let_names_of_stmt(&st);
+        stmts.push(st);
+    }
+
     fn parse_seq_block(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
+        let prefixed = self.after_block_label();
         self.expect(TokenKind::KwBegin);
         let name = if self.eat(TokenKind::Colon).is_some() {
             Some(self.parse_identifier())
-        } else { None };
+        } else {
+            None
+        };
         let mut stmts = Vec::new();
+        self.push_let_scope();
         while !self.at(TokenKind::KwEnd) && !self.at(TokenKind::Eof) {
-            stmts.push(self.parse_statement());
+            self.parse_block_item(&mut stmts);
         }
+        self.pop_let_scope();
+        self.check_block_redeclarations(&mut stmts);
         self.expect(TokenKind::KwEnd);
         // §9.3.4: an end label must match the block name (if any).
         match name {
-            Some(ref n) => { let _ = self.parse_block_end_label_checked(&n.name); }
-            None => { let _ = self.parse_end_label(); }
+            Some(ref n) => {
+                let _ = self.parse_block_end_label_checked(&n.name);
+            }
+            None => {
+                if let Some(l) = self.parse_end_label()
+                    && !prefixed
+                {
+                    self.unnamed_block_end_label(&l);
+                }
+            }
         }
-        Statement::new(StatementKind::SeqBlock { name, stmts }, self.span_from(start))
+        // Freeze only the used statement slots. Growth capacity is useful
+        // while parsing, but otherwise stays resident in every shared block.
+        let stmts = compact_syntax_list(stmts);
+        Statement::new(
+            StatementKind::SeqBlock { name, stmts: stmts.into() },
+            self.span_from(start),
+        )
     }
 
     fn parse_par_block(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
+        let prefixed = self.after_block_label();
         self.expect(TokenKind::KwFork);
         let name = if self.eat(TokenKind::Colon).is_some() {
             Some(self.parse_identifier())
-        } else { None };
+        } else {
+            None
+        };
         let mut stmts = Vec::new();
-        while !self.at_any(&[TokenKind::KwJoin, TokenKind::KwJoin_any, TokenKind::KwJoin_none, TokenKind::Eof]) {
-            stmts.push(self.parse_statement());
+        self.push_let_scope();
+        while !self.at_any(&[
+            TokenKind::KwJoin,
+            TokenKind::KwJoin_any,
+            TokenKind::KwJoin_none,
+            TokenKind::Eof,
+        ]) {
+            self.parse_block_item(&mut stmts);
         }
+        self.pop_let_scope();
+        self.check_block_redeclarations(&mut stmts);
         let join_type = match self.current_kind() {
-            TokenKind::KwJoin_any => { self.bump(); JoinType::JoinAny }
-            TokenKind::KwJoin_none => { self.bump(); JoinType::JoinNone }
-            _ => { self.expect(TokenKind::KwJoin); JoinType::Join }
+            TokenKind::KwJoin_any => {
+                self.bump();
+                JoinType::JoinAny
+            }
+            TokenKind::KwJoin_none => {
+                self.bump();
+                JoinType::JoinNone
+            }
+            _ => {
+                self.expect(TokenKind::KwJoin);
+                JoinType::Join
+            }
         };
         // §9.3.4: a fork/join end label must match the fork name (if any).
         match name {
-            Some(ref n) => { let _ = self.parse_block_end_label_checked(&n.name); }
-            None => { let _ = self.parse_end_label(); }
+            Some(ref n) => {
+                let _ = self.parse_block_end_label_checked(&n.name);
+            }
+            None => {
+                if let Some(l) = self.parse_end_label()
+                    && !prefixed
+                {
+                    self.unnamed_block_end_label(&l);
+                }
+            }
         }
-        Statement::new(StatementKind::ParBlock { name, join_type, stmts }, self.span_from(start))
+        let stmts = compact_syntax_list(stmts);
+        Statement::new(
+            StatementKind::ParBlock {
+                name,
+                join_type,
+                stmts: stmts.into(),
+            },
+            self.span_from(start),
+        )
     }
 
     fn parse_if_or_case(&mut self) -> Statement {
@@ -831,42 +1294,24 @@ impl Parser {
 
     fn parse_unique_priority(&mut self) -> Option<UniquePriority> {
         match self.current_kind() {
-            TokenKind::KwUnique => { self.bump(); Some(UniquePriority::Unique) }
-            TokenKind::KwUnique0 => { self.bump(); Some(UniquePriority::Unique0) }
-            TokenKind::KwPriority => { self.bump(); Some(UniquePriority::Priority) }
+            TokenKind::KwUnique => {
+                self.bump();
+                Some(UniquePriority::Unique)
+            }
+            TokenKind::KwUnique0 => {
+                self.bump();
+                Some(UniquePriority::Unique0)
+            }
+            TokenKind::KwPriority => {
+                self.bump();
+                Some(UniquePriority::Priority)
+            }
             _ => None,
         }
     }
 
-    /// IEEE 1800-2017 §12.6: wrap `stmt` so each `.name` pattern binding is
-    /// declared as an implicit logic local visible inside it. The bindings are
-    /// prepended as `logic <name>;` decls in a synthetic begin/end block, so
-    /// elaboration's scope walk finds them in `locals` before the matched
-    /// statement runs. Returns `stmt` unchanged when there are no bindings.
-    fn wrap_with_pattern_bindings(&self, bindings: Vec<crate::ast::Identifier>, stmt: Statement) -> Statement {
-        if bindings.is_empty() { return stmt; }
-        let span = stmt.span;
-        let mut stmts: Vec<Statement> = Vec::with_capacity(bindings.len() + 1);
-        for id in bindings {
-            let id_span = id.span;
-            let decl = StatementKind::VarDecl {
-                data_type: DataType::IntegerVector {
-                    kind: crate::ast::types::IntegerVectorType::Logic,
-                    signing: None, dimensions: Vec::new(), span: id_span,
-                },
-                lifetime: None,
-                declarators: vec![VarDeclarator {
-                    name: id, dimensions: Vec::new(), init: None, span: id_span,
-                }],
-            };
-            stmts.push(Statement::new(decl, id_span));
-        }
-        stmts.push(stmt);
-        Statement::new(StatementKind::SeqBlock { name: None, stmts }, span)
-    }
-
     fn parse_if_with_priority(&mut self, up: Option<UniquePriority>) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwIf);
         self.expect(TokenKind::LParen);
         // Clear any stale bindings (e.g. from a `matches` in a prior
@@ -882,11 +1327,18 @@ impl Parser {
         let then_stmt = self.parse_statement();
         let else_stmt = if self.eat(TokenKind::KwElse).is_some() {
             Some(Box::new(self.parse_statement()))
-        } else { None };
-        Statement::new(StatementKind::If {
-            condition, then_stmt: Box::new(then_stmt), else_stmt,
-            unique_priority: up,
-        }, self.span_from(start))
+        } else {
+            None
+        };
+        Statement::new(
+            StatementKind::If {
+                condition,
+                then_stmt: Box::new(then_stmt),
+                else_stmt,
+                unique_priority: up,
+            },
+            self.span_from(start),
+        )
     }
 
     fn parse_case_statement(&mut self) -> Statement {
@@ -894,7 +1346,7 @@ impl Parser {
     }
 
     fn parse_case_with_priority(&mut self, up: Option<UniquePriority>) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let kind = match self.bump().kind {
             TokenKind::KwCasex => CaseKind::Casex,
             TokenKind::KwCasez => CaseKind::Casez,
@@ -906,7 +1358,24 @@ impl Parser {
         // Check for "inside" keyword
         let kind = if kind == CaseKind::Case && self.eat(TokenKind::KwInside).is_some() {
             CaseKind::CaseInside
-        } else { kind };
+        } else if matches!(kind, CaseKind::Casex | CaseKind::Casez)
+            && self.at(TokenKind::KwInside)
+            && crate::RELAX_CASEX_INSIDE.get()
+        {
+            // XEZIM_RELAX_CASEX_INSIDE (#626): only `case` takes `inside`
+            // (A.6.7); read `casex (e) inside` as `case (e) inside`.
+            let tok = self.bump();
+            let span = self.token_span(tok);
+            self.diagnostics
+                .push(crate::diagnostics::Diagnostic::warning(
+                    "`inside` follows only `case`; read as `case (...) inside` \
+                     (IEEE 1800-2023 §12.5.4, A.6.7, XEZIM_RELAX_CASEX_INSIDE)",
+                    span,
+                ));
+            CaseKind::CaseInside
+        } else {
+            kind
+        };
 
         // IEEE 1800-2017 §12.6.1: pattern case statement
         // `case (expr) matches { pattern [&&& expr] : stmt } endcase`.
@@ -917,43 +1386,74 @@ impl Parser {
         if self.eat(TokenKind::KwMatches).is_some() {
             let mut items = Vec::new();
             while !self.at(TokenKind::KwEndcase) && !self.at(TokenKind::Eof) {
-                let istart = self.current().span.start;
+                let istart = self.current_span().start;
                 let before = self.pos;
                 if self.eat(TokenKind::KwDefault).is_some() {
                     self.eat(TokenKind::Colon);
                     let stmt = self.parse_statement();
-                    items.push(CaseItem { patterns: Vec::new(), is_default: true, stmt, span: self.span_from(istart), pattern: None, guard: None });
+                    items.push(CaseItem {
+                        patterns: Vec::new(),
+                        is_default: true,
+                        stmt,
+                        span: self.span_from(istart),
+                        pattern: None,
+                        guard: None,
+                    });
                 } else {
                     self.pending_pattern_bindings.clear();
                     let pattern = self.parse_pattern();
                     // Optional pattern guard: `&&& <expression>`.
                     // `&&&` lexes as LogAnd (`&&`) followed by BitAnd (`&`).
-                    let guard = if self.at(TokenKind::LogAnd) && self.peek_kind() == TokenKind::BitAnd {
-                        self.bump(); self.bump();
-                        Some(self.parse_expression())
-                    } else {
-                        None
-                    };
+                    let guard =
+                        if self.at(TokenKind::LogAnd) && self.peek_kind() == TokenKind::BitAnd {
+                            self.bump();
+                            self.bump();
+                            Some(self.parse_expression())
+                        } else {
+                            None
+                        };
                     self.expect(TokenKind::Colon);
                     self.pending_pattern_bindings.clear();
                     let stmt = self.parse_statement();
-                    items.push(CaseItem { patterns: Vec::new(), is_default: false, stmt, span: self.span_from(istart), pattern: Some(pattern), guard });
+                    items.push(CaseItem {
+                        patterns: Vec::new(),
+                        is_default: false,
+                        stmt,
+                        span: self.span_from(istart),
+                        pattern: Some(Box::new(pattern)),
+                        guard: guard.map(Box::new),
+                    });
                 }
-                if self.pos == before { self.bump(); }
+                if self.pos == before {
+                    self.bump();
+                }
             }
             self.expect(TokenKind::KwEndcase);
-            return Statement::new(StatementKind::Case {
-                unique_priority: up, kind, expr, items,
-            }, self.span_from(start));
+            return Statement::new(
+                StatementKind::Case {
+                    unique_priority: up,
+                    kind,
+                    expr,
+                    items,
+                },
+                self.span_from(start),
+            );
         }
 
         let mut items = Vec::new();
         while !self.at(TokenKind::KwEndcase) && !self.at(TokenKind::Eof) {
-            let istart = self.current().span.start;
+            let istart = self.current_span().start;
             if self.eat(TokenKind::KwDefault).is_some() {
                 self.eat(TokenKind::Colon);
                 let stmt = self.parse_statement();
-                items.push(CaseItem { patterns: Vec::new(), is_default: true, stmt, span: self.span_from(istart), pattern: None, guard: None });
+                items.push(CaseItem {
+                    patterns: Vec::new(),
+                    is_default: true,
+                    stmt,
+                    span: self.span_from(istart),
+                    pattern: None,
+                    guard: None,
+                });
             } else {
                 let mut patterns = Vec::new();
                 loop {
@@ -962,7 +1462,7 @@ impl Parser {
                     // the range as a single Expr::Range value; downstream
                     // elaboration / case-eval can map it.
                     if matches!(kind, CaseKind::CaseInside) && self.at(TokenKind::LBracket) {
-                        let bstart = self.current().span.start;
+                        let bstart = self.current_span().start;
                         self.bump(); // [
                         let lo = self.parse_expression();
                         self.expect(TokenKind::Colon);
@@ -975,21 +1475,72 @@ impl Parser {
                     } else {
                         patterns.push(self.parse_expression());
                     }
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::Colon);
                 let stmt = self.parse_statement();
-                items.push(CaseItem { patterns, is_default: false, stmt, span: self.span_from(istart), pattern: None, guard: None });
+                items.push(CaseItem {
+                    patterns,
+                    is_default: false,
+                    stmt,
+                    span: self.span_from(istart),
+                    pattern: None,
+                    guard: None,
+                });
             }
         }
         self.expect(TokenKind::KwEndcase);
-        Statement::new(StatementKind::Case {
-            unique_priority: up, kind, expr, items,
-        }, self.span_from(start))
+        Statement::new(
+            StatementKind::Case {
+                unique_priority: up,
+                kind,
+                expr,
+                items,
+            },
+            self.span_from(start),
+        )
+    }
+
+    /// At an identifier followed by one or more balanced `[...]` groups and
+    /// then an identifier: `typedef_t [packed-dims] var`, a declaration, as
+    /// opposed to `arr[idx] = ...`. §7.4.1: a typedef may carry SEVERAL
+    /// packed dims (`s_t [1:0][1:0] m;`), so every consecutive balanced group
+    /// is walked before judging.
+    fn peek_is_packed_dims_then_identifier(&self) -> bool {
+        if self.peek_kind() != TokenKind::LBracket {
+            return false;
+        }
+        let mut depth: i32 = 0;
+        let mut k: usize = 0;
+        let mut next_after = TokenKind::Eof;
+        loop {
+            let kind = self.peek_kind_n(k + 1);
+            match kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        next_after = self.peek_kind_n(k + 2);
+                        if next_after != TokenKind::LBracket {
+                            break;
+                        }
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+            k += 1;
+            if k > 64 {
+                break;
+            }
+        }
+        matches!(next_after, TokenKind::Identifier)
     }
 
     fn parse_for_statement(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwFor);
         self.expect(TokenKind::LParen);
         // Init — IEEE 1800-2023 §12.7.1 allows a comma-separated list, each
@@ -1005,19 +1556,42 @@ impl Parser {
             loop {
                 // Optional `var`/`const` lifetime/qualifier prefix on a typed
                 // init declaration: `for (var int i = 1, bit c = 0; …)`.
-                let var_prefix = matches!(self.current_kind(),
-                    TokenKind::KwVar | TokenKind::KwConst);
-                if var_prefix { self.bump(); }
-                if var_prefix || self.is_data_type_keyword() ||
-                    (self.at(TokenKind::Identifier) &&
-                        matches!(self.peek_kind(),
-                            TokenKind::Identifier | TokenKind::DoubleColon | TokenKind::Hash)) {
+                let var_prefix =
+                    matches!(self.current_kind(), TokenKind::KwVar | TokenKind::KwConst);
+                if var_prefix {
+                    self.bump();
+                    // §12.7.1: a for-loop variable declaration names a data
+                    // type; `var` with only a range or signing has none.
+                    if crate::strict_checks()
+                        && matches!(
+                            self.current_kind(),
+                            TokenKind::LBracket | TokenKind::KwSigned | TokenKind::KwUnsigned
+                        )
+                    {
+                        self.error(
+                            "a for-loop variable declaration needs a data type \
+                             (IEEE 1800-2017 §12.7.1)",
+                        );
+                    }
+                }
+                if var_prefix
+                    || self.is_data_type_keyword()
+                    || (self.at(TokenKind::Identifier)
+                        && (matches!(
+                            self.peek_kind(),
+                            TokenKind::Identifier | TokenKind::DoubleColon | TokenKind::Hash
+                        ) || self.peek_is_packed_dims_then_identifier()))
+                {
                     let dt = self.parse_data_type();
                     let name = self.parse_identifier();
                     self.expect(TokenKind::Assign);
                     let val = self.parse_expression();
                     decl_dt = Some(dt.clone());
-                    init.push(ForInit::VarDecl { data_type: dt, name, init: val });
+                    init.push(ForInit::VarDecl {
+                        data_type: dt,
+                        name,
+                        init: val,
+                    });
                 } else if decl_dt.is_some()
                     && self.at(TokenKind::Identifier)
                     && self.peek_kind() == TokenKind::Assign
@@ -1034,109 +1608,244 @@ impl Parser {
                     let lv = self.parse_expression();
                     self.expect(TokenKind::Assign);
                     let rv = self.parse_expression();
-                    init.push(ForInit::Assign { lvalue: lv, rvalue: rv });
+                    init.push(ForInit::Assign {
+                        lvalue: lv,
+                        rvalue: rv,
+                    });
                 }
-                if self.eat(TokenKind::Comma).is_none() { break; }
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
             }
         }
         self.expect(TokenKind::Semicolon);
+        for it in &init {
+            if let ForInit::VarDecl { name, .. } = it {
+                let n = name.name.clone();
+                self.hide_let_name(&n);
+            }
+        }
         let condition = if !self.at(TokenKind::Semicolon) {
             Some(self.parse_expression())
-        } else { None };
+        } else {
+            None
+        };
         self.expect(TokenKind::Semicolon);
         let mut step = Vec::new();
         if !self.at(TokenKind::RParen) {
             loop {
                 // Step can be assignment (i = i + 1 / i += 2) or expression (i++).
                 let expr = self.parse_lvalue_or_expr();
-                if self.at(TokenKind::Assign) || self.at_any(&[
-                    TokenKind::PlusAssign, TokenKind::MinusAssign,
-                    TokenKind::StarAssign, TokenKind::SlashAssign,
-                    TokenKind::PercentAssign, TokenKind::AndAssign,
-                    TokenKind::OrAssign, TokenKind::XorAssign,
-                    TokenKind::ShiftLeftAssign, TokenKind::ShiftRightAssign,
-                    TokenKind::ArithShiftLeftAssign, TokenKind::ArithShiftRightAssign,
-                ]) {
-                    let op_kind = self.current().kind;
+                if self.at(TokenKind::Assign)
+                    || self.at_any(&[
+                        TokenKind::PlusAssign,
+                        TokenKind::MinusAssign,
+                        TokenKind::StarAssign,
+                        TokenKind::SlashAssign,
+                        TokenKind::PercentAssign,
+                        TokenKind::AndAssign,
+                        TokenKind::OrAssign,
+                        TokenKind::XorAssign,
+                        TokenKind::ShiftLeftAssign,
+                        TokenKind::ShiftRightAssign,
+                        TokenKind::ArithShiftLeftAssign,
+                        TokenKind::ArithShiftRightAssign,
+                    ])
+                {
+                    let op_kind = self.current_kind();
                     self.bump();
                     let rhs = self.parse_expression();
                     let span = self.span_from(start);
                     let rvalue = match op_kind {
-                        TokenKind::PlusAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Add, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::MinusAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Sub, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::StarAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Mul, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::SlashAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Div, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::PercentAssign => Expression::new(ExprKind::Binary { op: BinaryOp::Mod, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::AndAssign => Expression::new(ExprKind::Binary { op: BinaryOp::BitAnd, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::OrAssign => Expression::new(ExprKind::Binary { op: BinaryOp::BitOr, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::XorAssign => Expression::new(ExprKind::Binary { op: BinaryOp::BitXor, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::ShiftLeftAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ShiftLeft, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::ShiftRightAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ShiftRight, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::ArithShiftLeftAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ArithShiftLeft, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
-                        TokenKind::ArithShiftRightAssign => Expression::new(ExprKind::Binary { op: BinaryOp::ArithShiftRight, left: Box::new(expr.clone()), right: Box::new(rhs) }, span),
+                        TokenKind::PlusAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Add,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::MinusAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Sub,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::StarAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Mul,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::SlashAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Div,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::PercentAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::Mod,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::AndAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::BitAnd,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::OrAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::BitOr,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::XorAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::BitXor,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::ShiftLeftAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ShiftLeft,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::ShiftRightAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ShiftRight,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::ArithShiftLeftAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ArithShiftLeft,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
+                        TokenKind::ArithShiftRightAssign => Expression::new(
+                            ExprKind::Binary {
+                                op: BinaryOp::ArithShiftRight,
+                                left: Box::new(expr.clone()),
+                                right: Box::new(rhs),
+                            },
+                            span,
+                        ),
                         _ => rhs,
                     };
                     step.push(Expression::new(
-                        ExprKind::AssignExpr { lvalue: Box::new(expr), rvalue: Box::new(rvalue) },
+                        ExprKind::AssignExpr {
+                            lvalue: Box::new(expr),
+                            rvalue: Box::new(rvalue),
+                        },
                         span,
                     ));
                 } else {
                     step.push(expr);
                 }
-                if !self.eat(TokenKind::Comma).is_some() { break; }
+                if !self.eat(TokenKind::Comma).is_some() {
+                    break;
+                }
             }
         }
         self.expect(TokenKind::RParen);
         let body = self.parse_statement();
-        Statement::new(StatementKind::For {
-            init, condition, step, body: Box::new(body),
-        }, self.span_from(start))
+        Statement::new(
+            StatementKind::For {
+                init,
+                condition,
+                step,
+                body: Box::new(body),
+            },
+            self.span_from(start),
+        )
     }
 
     fn parse_foreach_statement(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwForeach);
         self.expect(TokenKind::LParen);
-        
+
         // Array name: can be hierarchical, but NO indices yet.
         let array_hier = self.parse_hierarchical_identifier();
         let array_expr = Expression::new(ExprKind::Ident(array_hier), self.span_from(start));
         // Actually, parse_expression_prefix might be too limited.
         // Let's just parse a HierarchicalIdentifier manually or via a new helper.
         // For UVM, most are simple or pkg::name.
-        
+
         let mut vars = Vec::new();
         self.expect(TokenKind::LBracket);
         loop {
-            if self.at(TokenKind::RBracket) { break; }
+            if self.at(TokenKind::RBracket) {
+                break;
+            }
             if self.at(TokenKind::Comma) {
                 vars.push(None);
             } else {
                 vars.push(Some(self.parse_identifier()));
             }
-            if self.eat(TokenKind::Comma).is_none() { break; }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
         self.expect(TokenKind::RBracket);
-        
+
         self.expect(TokenKind::RParen);
+        for v in vars.iter().flatten() {
+            let n = v.name.clone();
+            self.hide_let_name(&n);
+        }
         let body = self.parse_statement();
-        Statement::new(StatementKind::Foreach {
-            array: array_expr, vars, body: Box::new(body),
-        }, self.span_from(start))
+        Statement::new(
+            StatementKind::Foreach {
+                array: array_expr,
+                vars,
+                body: Box::new(body),
+            },
+            self.span_from(start),
+        )
     }
 
     fn parse_while_statement(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwWhile);
         self.expect(TokenKind::LParen);
         let condition = self.parse_expression();
         self.expect(TokenKind::RParen);
         let body = self.parse_statement();
-        Statement::new(StatementKind::While { condition, body: Box::new(body) }, self.span_from(start))
+        Statement::new(
+            StatementKind::While {
+                condition,
+                body: Box::new(body),
+            },
+            self.span_from(start),
+        )
     }
 
     fn parse_do_while_statement(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwDo);
         let body = self.parse_statement();
         self.expect(TokenKind::KwWhile);
@@ -1144,17 +1853,29 @@ impl Parser {
         let condition = self.parse_expression();
         self.expect(TokenKind::RParen);
         self.expect(TokenKind::Semicolon);
-        Statement::new(StatementKind::DoWhile { body: Box::new(body), condition }, self.span_from(start))
+        Statement::new(
+            StatementKind::DoWhile {
+                body: Box::new(body),
+                condition,
+            },
+            self.span_from(start),
+        )
     }
 
     fn parse_repeat_statement(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwRepeat);
         self.expect(TokenKind::LParen);
         let count = self.parse_expression();
         self.expect(TokenKind::RParen);
         let body = self.parse_statement();
-        Statement::new(StatementKind::Repeat { count, body: Box::new(body) }, self.span_from(start))
+        Statement::new(
+            StatementKind::Repeat {
+                count,
+                body: Box::new(body),
+            },
+            self.span_from(start),
+        )
     }
 
     /// IEEE 1800-2017 §9.4.5: intra-assignment timing control that may appear
@@ -1170,13 +1891,18 @@ impl Parser {
                     let _ = self.parse_expression();
                     self.expect(TokenKind::RParen);
                 }
-                if self.at(TokenKind::At) { let _ = self.parse_event_control(); }
+                if self.at(TokenKind::At) {
+                    let _ = self.parse_event_control();
+                }
             }
-            TokenKind::At => { let _ = self.parse_event_control(); }
+            TokenKind::At => {
+                let _ = self.parse_event_control();
+            }
             TokenKind::Hash => {
                 self.bump();
                 if self.eat(TokenKind::LParen).is_some() {
-                    let _ = self.parse_expression();
+                    let first = self.parse_expression();
+                    let _ = self.parse_mintypmax_rest(first);
                     self.expect(TokenKind::RParen);
                 } else {
                     // `#5`, `#delay_id`, `#1.5ns` — consume the single delay
@@ -1198,73 +1924,161 @@ impl Parser {
                 self.expect(TokenKind::RParen);
                 return EventControl::ParenStar;
             }
-            let mut events = Vec::new();
-            loop {
-                let estart = self.current().span.start;
-                let edge = match self.current_kind() {
-                    TokenKind::KwPosedge => { self.bump(); Some(Edge::Posedge) }
-                    TokenKind::KwNegedge => { self.bump(); Some(Edge::Negedge) }
-                    TokenKind::KwEdge => { self.bump(); Some(Edge::Edge) }
-                    _ => None,
-                };
-                // LRM §9.4.2.3 `@(posedge clk iff guard)`. `parse_expression`
-                // treats `iff` as a low-precedence binary operator
-                // (`BinaryOp::Iff`), so it slurps the whole tail into
-                // `Binary(Iff, clk, guard)` and the dedicated `KwIff` eat
-                // below never fires. Peel that back out into the `iff` field
-                // so the edge expression is just the signal (otherwise the
-                // signal is buried inside a Binary node and the sensitivity
-                // list comes up empty — the `@` never suspends). The explicit
-                // `KwIff` eat is kept as a fallback in case expression
-                // precedence ever stops treating `iff` as an operator.
-                let parsed = self.parse_expression();
-                let (expr, iff) = match parsed.kind {
-                    ExprKind::Binary { op: BinaryOp::Iff, left, right } => {
-                        (*left, Some(*right))
-                    }
-                    other => {
-                        let expr = Expression { kind: other, span: parsed.span };
-                        let iff = if self.eat(TokenKind::KwIff).is_some() {
-                            Some(self.parse_expression())
-                        } else { None };
-                        (expr, iff)
-                    }
-                };
-                events.push(EventExpr { edge, expr, iff, span: self.span_from(estart) });
-                if self.eat(TokenKind::KwOr).is_some() || self.eat(TokenKind::Comma).is_some() {
-                    continue;
-                }
-                break;
-            }
+            let events = self.parse_event_expression_list();
             self.expect(TokenKind::RParen);
             EventControl::EventExpr(events)
+        } else if self.at(TokenKind::KwThis) && crate::RELAX_EVENT_THIS.get() {
+            // XEZIM_RELAX_EVENT_THIS (#625): a hierarchical identifier cannot
+            // start with `this` (A.6.5), so `@this.ev` needs parentheses;
+            // read it as `@(this.ev)`, as other tools do.
+            let span = self.current_span();
+            self.diagnostics
+                .push(crate::diagnostics::Diagnostic::warning(
+                    "an event control on `this.` needs parentheses; read as `@(this. ...)` \
+                     (IEEE 1800-2017 §9.4.2, A.6.5, XEZIM_RELAX_EVENT_THIS)",
+                    span,
+                ));
+            EventControl::EventExpr(self.parse_event_expression_term())
         } else {
+            let start = self.current_span().start;
             let expr = self.parse_hierarchical_identifier_expr();
-            EventControl::HierIdentifier(expr)
+            // §9.4.2: `@name` is `@(name)`. A plain identifier keeps the bare
+            // form; a member name (`@vif.cb`, `@h.ev`) takes the one-term
+            // event expression the parenthesized spelling builds, so it
+            // resolves through bound vifs and clocking blocks the same way.
+            // As a bare form `@vif.cb` had no sensitivity and returned at once.
+            if matches!(expr.kind, ExprKind::Ident(_)) {
+                EventControl::HierIdentifier(expr)
+            } else {
+                EventControl::EventExpr(vec![EventExpr {
+                    edge: None,
+                    expr,
+                    iff: None,
+                    span: self.span_from(start),
+                }])
+            }
         }
     }
 
+    /// §9.4.2 / A.6.5: flatten parenthesized unions into event terms,
+    /// retaining a separate edge and iff for each term.
+    pub(super) fn parse_event_expression_list(&mut self) -> Vec<EventExpr> {
+        let mut events = self.parse_event_expression_term();
+        while self.eat(TokenKind::KwOr).is_some() || self.eat(TokenKind::Comma).is_some() {
+            events.extend(self.parse_event_expression_term());
+        }
+        events
+    }
+
+    pub(super) fn parse_event_expression_term(&mut self) -> Vec<EventExpr> {
+        let start = self.current_span().start;
+        // A parenthesized event expression can contain edge keywords and
+        // unions. A parenthesized arithmetic expression must still reach
+        // the expression parser, including operators after its closing ')'.
+        if self.at(TokenKind::LParen) {
+            let saved = self.pos;
+            let diagnostics = self.diagnostics.len();
+            self.bump();
+            let group = self.parse_event_expression_list();
+            let closed = self.eat(TokenKind::RParen).is_some();
+            if closed
+                && self.diagnostics.len() == diagnostics
+                && (group.len() > 1 || group.iter().any(|e| e.edge.is_some() || e.iff.is_some()))
+            {
+                return group;
+            }
+            self.pos = saved;
+            self.diagnostics.truncate(diagnostics);
+        }
+        let edge = match self.current_kind() {
+            TokenKind::KwPosedge => {
+                self.bump();
+                Some(Edge::Posedge)
+            }
+            TokenKind::KwNegedge => {
+                self.bump();
+                Some(Edge::Negedge)
+            }
+            TokenKind::KwEdge => {
+                self.bump();
+                Some(Edge::Edge)
+            }
+            _ => None,
+        };
+        let parsed = self.parse_expression();
+        let (expr, iff) = match parsed.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Iff,
+                left,
+                right,
+            } => (*left, Some(*right)),
+            other => {
+                let expr = Expression::new(other, parsed.span);
+                let iff = self.eat(TokenKind::KwIff).map(|_| self.parse_expression());
+                (expr, iff)
+            }
+        };
+        vec![EventExpr {
+            edge,
+            expr,
+            iff,
+            span: self.span_from(start),
+        }]
+    }
+
+    /// §16.14.4 `restrict property ( property_spec ) ;`: a constraint for
+    /// formal tools, which a simulator does not check. Consumed whole.
+    pub(super) fn skip_restrict_property(&mut self) {
+        self.bump(); // restrict
+        self.expect(TokenKind::KwProperty);
+        if self.eat(TokenKind::LParen).is_some() {
+            let mut depth = 1usize;
+            while depth > 0 && !self.at(TokenKind::Eof) {
+                match self.current_kind() {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => depth -= 1,
+                    _ => {}
+                }
+                self.bump();
+            }
+        }
+        self.expect(TokenKind::Semicolon);
+    }
+
     pub(super) fn parse_assertion_statement(&mut self) -> AssertionStatement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         let kind = match self.bump().kind {
             TokenKind::KwAssume => AssertionKind::Assume,
             TokenKind::KwCover => AssertionKind::Cover,
             _ => AssertionKind::Assert,
         };
         // Handle `assert final` and `assert #0`
-        self.eat(TokenKind::KwFinal);
+        let mut deferred = self
+            .eat(TokenKind::KwFinal)
+            .map(|_| crate::ast::stmt::DeferredAssertion::Final);
         if self.at(TokenKind::Hash) {
+            deferred = Some(crate::ast::stmt::DeferredAssertion::Observed);
             self.bump();
             // Skip delay value (could be `#0` or `#(0)`)
             if self.at(TokenKind::LParen) {
-                let mut d = 1; self.bump();
+                let mut d = 1;
+                self.bump();
                 while !self.at(TokenKind::Eof) && d > 0 {
-                    match self.current_kind() { TokenKind::LParen => d += 1, TokenKind::RParen => d -= 1, _ => {} }
+                    match self.current_kind() {
+                        TokenKind::LParen => d += 1,
+                        TokenKind::RParen => d -= 1,
+                        _ => {}
+                    }
                     self.bump();
                 }
-            } else { self.bump(); }
+            } else {
+                self.bump();
+            }
         }
-        let is_property = self.eat(TokenKind::KwProperty).is_some();
+        // §16.14.3 `cover sequence (...)` runs on the concurrent-cover
+        // machinery and counts every match of the sequence.
+        let is_sequence = kind == AssertionKind::Cover && self.eat(TokenKind::KwSequence).is_some();
+        let is_property = is_sequence || self.eat(TokenKind::KwProperty).is_some();
         self.expect(TokenKind::LParen);
         // LRM §16.6 property_spec grammar:
         //   [ clocking_event ] [ disable iff ( expr_or_dist ) ] property_expr
@@ -1272,28 +2086,15 @@ impl Parser {
         // `disable iff` clause, so BOTH orderings work:
         //   @(posedge clk) disable iff (!rst_n) body   (explicit clock)
         //   disable iff (!rst_n) body                  (default clocking)
-        // Captured as Binary{LogAnd, !guard, body} so the SVA executor can
-        // short-circuit when the guard is true.
+        // Captured as Binary{SvaDisableIff, guard, body}: the executor
+        // cancels every attempt in flight while the guard is true.
         let clk_event = if self.at(TokenKind::At) {
             self.bump(); // @
-            let e = if self.at(TokenKind::LParen) {
-                self.bump();
-                let _ = self.eat(TokenKind::KwPosedge);
-                let _ = self.eat(TokenKind::KwNegedge);
-                let _ = self.eat(TokenKind::KwEdge);
-                let e = self.parse_expression();
-                self.expect(TokenKind::RParen);
-                e
-            } else {
-                let _ = self.eat(TokenKind::KwPosedge);
-                let _ = self.eat(TokenKind::KwNegedge);
-                let _ = self.eat(TokenKind::KwEdge);
-                self.parse_expression()
-            };
-            Some(e)
-        } else { None };
-        let disable_guard = if self.at(TokenKind::KwDisable)
-            && self.peek_kind() == TokenKind::KwIff
+            Some(self.parse_sva_clock_event())
+        } else {
+            None
+        };
+        let disable_guard = if self.at(TokenKind::KwDisable) && self.peek_kind() == TokenKind::KwIff
         {
             self.bump(); // disable
             self.bump(); // iff
@@ -1304,20 +2105,20 @@ impl Parser {
         } else {
             None
         };
+        // Property context: `and` / `or` are property operators here
+        // (§16.12.3 / §16.12.4), not event-list separators.
+        let prev_sva = self.in_sva_seq;
+        self.in_sva_seq = true;
         let body_inner = self.parse_expression();
+        self.in_sva_seq = prev_sva;
+        // §16.10: an assertion's own property declares no local variables.
+        self.check_sva_match_assignments(&body_inner, &[]);
         let body = if let Some(g) = disable_guard {
             let span = body_inner.span;
-            let not_g = Expression::new(
-                ExprKind::Unary {
-                    op: crate::ast::expr::UnaryOp::LogNot,
-                    operand: Box::new(g),
-                },
-                span,
-            );
             Expression::new(
                 ExprKind::Binary {
-                    op: crate::ast::expr::BinaryOp::LogAnd,
-                    left: Box::new(not_g),
+                    op: crate::ast::expr::BinaryOp::SvaDisableIff,
+                    left: Box::new(g),
                     right: Box::new(body_inner),
                 },
                 span,
@@ -1329,17 +2130,21 @@ impl Parser {
         let action = if !self.at(TokenKind::Semicolon) && !self.at(TokenKind::KwElse) {
             Some(Box::new(self.parse_statement()))
         } else {
-            if self.at(TokenKind::Semicolon) { self.bump(); }
+            if self.at(TokenKind::Semicolon) {
+                self.bump();
+            }
             None
         };
         let else_action = if self.eat(TokenKind::KwElse).is_some() {
             Some(Box::new(self.parse_statement()))
-        } else { None };
+        } else {
+            None
+        };
         self.eat(TokenKind::Semicolon);
-        let expr = if let Some(clk) = clk_event {
+        let expr = if let Some(events) = clk_event {
             Expression::new(
                 ExprKind::SvaClocked {
-                    clock: Box::new(clk),
+                    events,
                     body: Box::new(body),
                 },
                 self.span_from(start),
@@ -1347,13 +2152,192 @@ impl Parser {
         } else {
             body
         };
-        AssertionStatement { kind, expr, action, else_action, is_property, span: self.span_from(start) }
+        AssertionStatement {
+            kind,
+            expr,
+            action,
+            else_action,
+            is_property,
+            is_sequence,
+            deferred,
+            label: None,
+            procedural: false,
+            inferred_clock: None,
+            span: self.span_from(start),
+        }
+    }
+
+    /// §16.17 `expect (@(clk) b0 ##d1 b1 ...) pass else fail;` BLOCKS the
+    /// process: one attempt starts at the next clocking event and the
+    /// statement completes when that attempt passes or fails. A property that
+    /// is a fixed-delay chain of boolean expressions is lowered here to the
+    /// equivalent procedural wait-and-check sequence. Any other shape (no
+    /// explicit clock, `disable iff`, ranges, repetition, sampled-value
+    /// functions, implication) returns `None` and keeps the assertion form.
+    fn lower_expect(a: &AssertionStatement, span: crate::ast::Span) -> Option<Statement> {
+        let ExprKind::SvaClocked { events, body } = &a.expr.kind else {
+            return None;
+        };
+        let mut steps: Vec<(u64, Expression)> = Vec::new();
+        let mut pending = 0u64;
+        if !Self::expect_steps(body, &mut steps, &mut pending) || pending != 0 || steps.is_empty() {
+            return None;
+        }
+        let stmt = |kind: StatementKind| Statement::new(kind, span);
+        let wait = stmt(StatementKind::TimingControl {
+            control: TimingControl::Event(EventControl::EventExpr(events.clone())),
+            stmt: Box::new(stmt(StatementKind::Null)),
+        });
+        let pass = a
+            .action
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| stmt(StatementKind::Null));
+        // §16.17: with no else clause a failure calls `$error`.
+        let fail = a.else_action.as_deref().cloned().unwrap_or_else(|| {
+            stmt(StatementKind::Expr(Expression::new(
+                ExprKind::SystemCall {
+                    name: "$error".to_string(),
+                    args: vec![Expression::new(
+                        ExprKind::StringLiteral("expect property failed".to_string()),
+                        span,
+                    )],
+                },
+                span,
+            )))
+        });
+        let mut inner = pass;
+        for (delay, cond) in steps.into_iter().rev() {
+            inner = stmt(StatementKind::If {
+                unique_priority: None,
+                condition: cond,
+                then_stmt: Box::new(inner),
+                else_stmt: Some(Box::new(fail.clone())),
+            });
+            if delay > 0 {
+                let count = Expression::new(
+                    ExprKind::Number(NumberLiteral::Integer {
+                        size: None,
+                        signed: false,
+                        base: NumberBase::Decimal,
+                        value: delay.to_string(),
+                        cached_val: crate::ast::cache::LiteralCache::new(None),
+                    }),
+                    span,
+                );
+                let cycles = stmt(StatementKind::Repeat {
+                    count,
+                    body: Box::new(wait.clone()),
+                });
+                inner = stmt(StatementKind::SeqBlock {
+                    name: None,
+                    stmts: vec![cycles, inner].into(),
+                });
+            }
+        }
+        Some(stmt(StatementKind::SeqBlock {
+            name: None,
+            stmts: vec![wait, inner].into(),
+        }))
+    }
+
+    /// Flatten `b0 ##d1 b1 ##d2 b2` (as parsed: `SeqAnd` over `HashHash`
+    /// nodes) into `(cycles-before, boolean)` steps. False for anything that
+    /// is not a constant-delay chain of plain boolean expressions.
+    fn expect_steps(e: &Expression, out: &mut Vec<(u64, Expression)>, pending: &mut u64) -> bool {
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::SeqAnd,
+                left,
+                right,
+            } => Self::expect_steps(left, out, pending) && Self::expect_steps(right, out, pending),
+            ExprKind::Binary {
+                op: BinaryOp::HashHash,
+                left,
+                right,
+            } => {
+                let ExprKind::Number(NumberLiteral::Integer { value, .. }) = &left.kind else {
+                    return false;
+                };
+                let Ok(n) = value.replace('_', "").parse::<u64>() else {
+                    return false;
+                };
+                *pending += n;
+                Self::expect_steps(right, out, pending)
+            }
+            ExprKind::Paren(inner) if !Self::expect_bool(inner) => {
+                Self::expect_steps(inner, out, pending)
+            }
+            _ if Self::expect_bool(e) => {
+                out.push((std::mem::take(pending), e.clone()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A plain boolean expression: no sequence/property operator and no
+    /// sampled-value function (those need the assertion engine's history).
+    fn expect_bool(e: &Expression) -> bool {
+        use crate::ast::expr::UnaryOp;
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Paren(x) => Self::expect_bool(x),
+            ExprKind::Unary { op, operand } => {
+                !matches!(
+                    op,
+                    UnaryOp::HashHash | UnaryOp::SEventually | UnaryOp::SAlways
+                ) && Self::expect_bool(operand)
+            }
+            ExprKind::Binary { op, left, right } => {
+                !matches!(
+                    op,
+                    BinaryOp::Assign
+                        | BinaryOp::OrMinusArrow
+                        | BinaryOp::OrFatArrow
+                        | BinaryOp::HashHash
+                        | BinaryOp::Iff
+                        | BinaryOp::Throughout
+                        | BinaryOp::Within
+                        | BinaryOp::Intersect
+                        | BinaryOp::SeqAnd
+                        | BinaryOp::SeqOr
+                        | BinaryOp::Until
+                        | BinaryOp::SUntil
+                        | BinaryOp::SvaAnd
+                        | BinaryOp::SvaDisableIff
+                ) && Self::expect_bool(left)
+                    && Self::expect_bool(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                Self::expect_bool(condition)
+                    && Self::expect_bool(then_expr)
+                    && Self::expect_bool(else_expr)
+            }
+            ExprKind::Index { expr, index } => Self::expect_bool(expr) && Self::expect_bool(index),
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => Self::expect_bool(expr) && Self::expect_bool(left) && Self::expect_bool(right),
+            ExprKind::MemberAccess { expr, .. } => Self::expect_bool(expr),
+            ExprKind::Concatenation(xs) => xs.iter().all(Self::expect_bool),
+            ExprKind::SystemCall { name, args } => {
+                !matches!(
+                    name.as_str(),
+                    "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled"
+                ) && args.iter().all(Self::expect_bool)
+            }
+            _ => false,
+        }
     }
 
     /// `randcase { weight : statement }+ endcase`
     /// Lowered to `if (w0 != 0) s0 else if (w1 != 0) s1 else ...`.
     fn parse_randcase(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwRandcase);
         let mut items: Vec<(Expression, Statement)> = Vec::new();
         while !self.at(TokenKind::KwEndcase) && !self.at(TokenKind::Eof) {
@@ -1372,13 +2356,15 @@ impl Parser {
     /// `randsequence ( name ) production_list endsequence`.
     /// Lowered by recursively expanding `name`. Productions are kept in a map.
     fn parse_randsequence(&mut self) -> Statement {
-        let start = self.current().span.start;
+        let start = self.current_span().start;
         self.expect(TokenKind::KwRandsequence);
         let main_name = if self.eat(TokenKind::LParen).is_some() {
             let id = self.parse_identifier();
             self.expect(TokenKind::RParen);
             id.name
-        } else { "main".to_string() };
+        } else {
+            "main".to_string()
+        };
 
         let mut prods: HashMap<String, (Vec<(DataType, String)>, RsAlt)> = HashMap::new();
         let mut first_name: Option<String> = None;
@@ -1403,22 +2389,34 @@ impl Parser {
             if self.eat(TokenKind::LParen).is_some() {
                 while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                     // Optional direction qualifier
-                    if matches!(self.current_kind(), TokenKind::KwInput | TokenKind::KwOutput | TokenKind::KwInout | TokenKind::KwRef) {
+                    if matches!(
+                        self.current_kind(),
+                        TokenKind::KwInput
+                            | TokenKind::KwOutput
+                            | TokenKind::KwInout
+                            | TokenKind::KwRef
+                    ) {
                         self.bump();
                     }
-                    let dt = if self.is_data_type_keyword() { self.parse_data_type() }
-                        else {
-                            // Fallback: treat as int.
-                            DataType::IntegerAtom {
-                                kind: crate::ast::types::IntegerAtomType::Int,
-                                signing: None,
-                                span: self.current().span,
-                            }
-                        };
-                    if !self.at(TokenKind::Identifier) { self.bump(); continue; }
+                    let dt = if self.is_data_type_keyword() {
+                        self.parse_data_type()
+                    } else {
+                        // Fallback: treat as int.
+                        DataType::IntegerAtom {
+                            kind: crate::ast::types::IntegerAtomType::Int,
+                            signing: None,
+                            span: self.current_span(),
+                        }
+                    };
+                    if !self.at(TokenKind::Identifier) {
+                        self.bump();
+                        continue;
+                    }
                     let pn = self.parse_identifier().name;
                     params.push((dt, pn));
-                    if self.eat(TokenKind::Comma).is_none() { break; }
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::RParen);
             }
@@ -1426,26 +2424,46 @@ impl Parser {
                 let a = self.parse_rs_alt();
                 a
             } else {
-                RsAlt { alts: vec![(RsSeq { items: Vec::new() }, None)] }
+                RsAlt {
+                    alts: vec![(RsSeq { items: Vec::new() }, None)],
+                }
             };
             self.eat(TokenKind::Semicolon);
-            if first_name.is_none() { first_name = Some(pname.clone()); }
+            if first_name.is_none() {
+                first_name = Some(pname.clone());
+            }
             prods.insert(pname, (params, alt));
         }
         self.expect(TokenKind::KwEndsequence);
         let span = self.span_from(start);
-        let main = if prods.contains_key(&main_name) { main_name }
-                   else if let Some(f) = first_name { f }
-                   else { return Statement::new(StatementKind::Null, span); };
+        let main = if prods.contains_key(&main_name) {
+            main_name
+        } else if let Some(f) = first_name {
+            f
+        } else {
+            return Statement::new(StatementKind::Null, span);
+        };
         let mut depth = 0u32;
         let body = expand_rs_ref(&prods, &main, &mut depth, span);
         // Wrap in `repeat (1) ...` so a `break` inside a production aborts the
         // sequence without leaking the break_flag out to enclosing code.
-        let one = Expression::new(ExprKind::Number(NumberLiteral::Integer {
-            size: None, signed: true, base: NumberBase::Decimal,
-            value: "1".into(), cached_val: Cell::new(None),
-        }), span);
-        Statement::new(StatementKind::Repeat { count: one, body: Box::new(body) }, span)
+        let one = Expression::new(
+            ExprKind::Number(NumberLiteral::Integer {
+                size: None,
+                signed: true,
+                base: NumberBase::Decimal,
+                value: "1".into(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            }),
+            span,
+        );
+        Statement::new(
+            StatementKind::Repeat {
+                count: one,
+                body: Box::new(body),
+            },
+            span,
+        )
     }
 
     /// rs_alt ::= rs_seq ('|' rs_seq)* with optional `:= weight` after each seq.
@@ -1456,28 +2474,43 @@ impl Parser {
             let weight = if self.eat(TokenKind::ColonAssign).is_some() {
                 // §18.17.1: `|` separates ALTERNATIVES here, so the weight must
                 // not be parsed as a bitwise-OR expression — bind tighter than
-                // `|` (bp 7/8) so `a := 0 | b := 1` yields two alternatives
+                // `|` (bp 17/18) so `a := 0 | b := 1` yields two alternatives
                 // rather than one weight of `0 | b`.
-                Some(self.parse_expr_bp(9))
-            } else { None };
+                Some(self.parse_expr_bp(19))
+            } else {
+                None
+            };
             alts.push((seq, weight));
-            if self.eat(TokenKind::BitOr).is_none() { break; }
+            if self.eat(TokenKind::BitOr).is_none() {
+                break;
+            }
         }
         RsAlt { alts }
     }
 
     fn parse_rs_seq(&mut self) -> RsSeq {
         let mut items = Vec::new();
+        let mark = self.rs_values.len();
         loop {
             match self.current_kind() {
-                TokenKind::BitOr | TokenKind::Semicolon | TokenKind::KwEndsequence
-                | TokenKind::ColonAssign | TokenKind::Eof | TokenKind::RParen
-                | TokenKind::RBrace | TokenKind::KwEndcase | TokenKind::KwElse => break,
+                TokenKind::BitOr
+                | TokenKind::Semicolon
+                | TokenKind::KwEndsequence
+                | TokenKind::ColonAssign
+                | TokenKind::Eof
+                | TokenKind::RParen
+                | TokenKind::RBrace
+                | TokenKind::KwEndcase
+                | TokenKind::KwElse => break,
                 _ => {}
             }
             let item = self.parse_rs_prod();
+            if let RsProd::Ref(name, _) = &item {
+                self.rs_values.push(name.clone());
+            }
             items.push(item);
         }
+        self.rs_values.truncate(mark);
         RsSeq { items }
     }
 
@@ -1492,20 +2525,22 @@ impl Parser {
                 // in an `RsAction` that catches it at the production
                 // boundary. `break` inside the block keeps its usual
                 // meaning (abort the whole sequence).
-                let start = self.current().span.start;
+                let start = self.current_span().start;
                 self.bump();
                 let mut stmts = Vec::new();
                 while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
                     stmts.push(self.parse_statement());
                 }
                 self.expect(TokenKind::RBrace);
-                for s in &mut stmts { rs_rewrite_return_as_rsreturn(s); }
+                for s in &mut stmts {
+                    rs_rewrite_return_as_rsreturn(s);
+                }
                 let span = self.span_from(start);
-                let inner = Statement::new(StatementKind::SeqBlock {
-                    name: None, stmts,
-                }, span);
+                let inner = Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span);
                 RsProd::Block(Statement::new(
-                    StatementKind::RsAction { body: Box::new(inner) },
+                    StatementKind::RsAction {
+                        body: Box::new(inner),
+                    },
                     span,
                 ))
             }
@@ -1517,7 +2552,9 @@ impl Parser {
                 let then_a = self.parse_rs_alt();
                 let else_a = if self.eat(TokenKind::KwElse).is_some() {
                     Some(Box::new(self.parse_rs_alt()))
-                } else { None };
+                } else {
+                    None
+                };
                 RsProd::If(cond, Box::new(then_a), else_a)
             }
             TokenKind::KwCase => {
@@ -1537,7 +2574,9 @@ impl Parser {
                         let mut pats = Vec::new();
                         loop {
                             pats.push(self.parse_expression());
-                            if self.eat(TokenKind::Comma).is_none() { break; }
+                            if self.eat(TokenKind::Comma).is_none() {
+                                break;
+                            }
                         }
                         self.expect(TokenKind::Colon);
                         let a = self.parse_rs_alt();
@@ -1563,17 +2602,31 @@ impl Parser {
                     let mut depth = 0i32;
                     loop {
                         match self.current_kind() {
-                            TokenKind::LParen => { depth += 1; self.bump(); }
-                            TokenKind::RParen => { depth -= 1; self.bump(); if depth == 0 { break; } }
+                            TokenKind::LParen => {
+                                depth += 1;
+                                self.bump();
+                            }
+                            TokenKind::RParen => {
+                                depth -= 1;
+                                self.bump();
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
                             TokenKind::Eof => break,
-                            _ => { self.bump(); }
+                            _ => {
+                                self.bump();
+                            }
                         }
                     }
                 }
                 let body = self.parse_rs_seq();
                 RsProd::RandJoin(body.items)
             }
-            TokenKind::KwBreak => { self.bump(); RsProd::Break }
+            TokenKind::KwBreak => {
+                self.bump();
+                RsProd::Break
+            }
             TokenKind::KwReturn => {
                 self.bump();
                 if !self.at(TokenKind::Semicolon) && !self.at(TokenKind::BitOr) {
@@ -1587,7 +2640,9 @@ impl Parser {
                 if self.eat(TokenKind::LParen).is_some() {
                     while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                         args.push(self.parse_expression());
-                        if self.eat(TokenKind::Comma).is_none() { break; }
+                        if self.eat(TokenKind::Comma).is_none() {
+                            break;
+                        }
                     }
                     self.expect(TokenKind::RParen);
                 }
@@ -1596,30 +2651,6 @@ impl Parser {
             _ => {
                 self.bump();
                 RsProd::Break
-            }
-        }
-    }
-
-    fn parse_statement_skip(&mut self) -> () {
-        // Skip a single statement, balancing braces/parens. Used when we don't
-        // care about content (e.g. action of an SVA assertion we don't model).
-        let mut depth = 0i32;
-        let mut block_depth = 0i32;
-        while !self.at(TokenKind::Eof) {
-            match self.current_kind() {
-                TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => { depth += 1; self.bump(); }
-                TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
-                    if depth > 0 { depth -= 1; self.bump(); } else { break; }
-                }
-                TokenKind::KwBegin => { block_depth += 1; self.bump(); }
-                TokenKind::KwEnd => {
-                    if block_depth > 0 { block_depth -= 1; self.bump(); if block_depth == 0 && depth == 0 { break; } } else { break; }
-                }
-                TokenKind::Semicolon => {
-                    self.bump();
-                    if depth == 0 && block_depth == 0 { break; }
-                }
-                _ => { self.bump(); }
             }
         }
     }
@@ -1644,7 +2675,11 @@ enum RsProd {
     Block(Statement),
     Ref(String, Vec<Expression>),
     If(Expression, Box<RsAlt>, Option<Box<RsAlt>>),
-    Case(Expression, Vec<(Vec<Expression>, Box<RsAlt>)>, Option<Box<RsAlt>>),
+    Case(
+        Expression,
+        Vec<(Vec<Expression>, Box<RsAlt>)>,
+        Option<Box<RsAlt>>,
+    ),
     Repeat(Expression, Box<RsAlt>),
     RandJoin(Vec<RsProd>),
     Break,
@@ -1657,30 +2692,34 @@ enum RsProd {
 /// captured), so only bare returns in the straight-line body are touched.
 fn rs_rewrite_return_as_rsreturn(s: &mut Statement) {
     match &mut s.kind {
-        StatementKind::Return(None) => { s.kind = StatementKind::RsReturn; }
-        StatementKind::SeqBlock { stmts, .. } => {
-            for c in stmts { rs_rewrite_return_as_rsreturn(c); }
+        StatementKind::Return(None) => {
+            s.kind = StatementKind::RsReturn;
         }
-        StatementKind::If { then_stmt, else_stmt, .. } => {
+        StatementKind::SeqBlock { stmts, .. } => {
+            for c in stmts {
+                rs_rewrite_return_as_rsreturn(c);
+            }
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
             rs_rewrite_return_as_rsreturn(then_stmt);
-            if let Some(e) = else_stmt { rs_rewrite_return_as_rsreturn(e); }
+            if let Some(e) = else_stmt {
+                rs_rewrite_return_as_rsreturn(e);
+            }
         }
         StatementKind::Case { items, .. } => {
-            for it in items { rs_rewrite_return_as_rsreturn(&mut it.stmt); }
+            for it in items {
+                rs_rewrite_return_as_rsreturn(&mut it.stmt);
+            }
         }
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
             rs_rewrite_return_as_rsreturn(stmt);
         }
         _ => {}
     }
-}
-
-fn is_zero_const(e: &Expression) -> bool {
-    if let ExprKind::Number(NumberLiteral::Integer { value, .. }) = &e.kind {
-        let v = value.trim();
-        return v == "0" || v.parse::<i64>().ok() == Some(0);
-    }
-    false
 }
 
 type ProdMap = HashMap<String, (Vec<(DataType, String)>, RsAlt)>;
@@ -1692,10 +2731,18 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::S
     if alt.alts.len() == 1 {
         return expand_seq(prods, &alt.alts[0].0, depth, span);
     }
-    let one = |sp| Expression::new(ExprKind::Number(NumberLiteral::Integer {
-        size: None, signed: true, base: NumberBase::Decimal,
-        value: "1".into(), cached_val: Cell::new(None),
-    }), sp);
+    let one = |sp| {
+        Expression::new(
+            ExprKind::Number(NumberLiteral::Integer {
+                size: None,
+                signed: true,
+                base: NumberBase::Decimal,
+                value: "1".into(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            }),
+            sp,
+        )
+    };
     let items: Vec<(Expression, Statement)> = alt
         .alts
         .iter()
@@ -1711,8 +2758,12 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::S
 }
 
 fn expand_seq(prods: &ProdMap, seq: &RsSeq, depth: &mut u32, span: crate::ast::Span) -> Statement {
-    let stmts: Vec<Statement> = seq.items.iter().map(|p| expand_prod(prods, p, depth, span)).collect();
-    Statement::new(StatementKind::SeqBlock { name: None, stmts }, span)
+    let stmts: Vec<Statement> = seq
+        .items
+        .iter()
+        .map(|p| expand_prod(prods, p, depth, span))
+        .collect();
+    Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
 }
 
 fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::Span) -> Statement {
@@ -1724,15 +2775,21 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
         RsProd::Ref(name, args) => {
             let body = expand_rs_ref(prods, name, depth, span);
             let params = prods.get(name).map(|(p, _)| p.clone()).unwrap_or_default();
-            if params.is_empty() && args.is_empty() { return body; }
+            if params.is_empty() && args.is_empty() {
+                return body;
+            }
             // Bind call args to fresh local variables inside a begin/end
             // wrapper so the production body sees them.
             let mut stmts: Vec<Statement> = Vec::new();
             for ((dt, pname), arg) in params.iter().zip(args.iter()) {
                 let declarator = VarDeclarator {
-                    name: crate::ast::Identifier { name: pname.clone(), span },
+                    decl: crate::ast::binding::Bound::UNSET,
+                    name: crate::ast::Identifier {
+                        name: pname.clone(),
+                        span,
+                    },
                     dimensions: Vec::new(),
-                    init: Some(arg.clone()),
+                    init: Some(Box::new(arg.clone())),
                     span,
                 };
                 stmts.push(Statement::new(
@@ -1745,32 +2802,38 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
                 ));
             }
             stmts.push(body);
-            Statement::new(StatementKind::SeqBlock { name: None, stmts }, span)
+            Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
         }
         RsProd::If(cond, then_a, else_a) => {
             *depth += 1;
             let then_s = expand_alt(prods, then_a, depth, span);
-            let else_s = else_a.as_ref().map(|a| Box::new(expand_alt(prods, a, depth, span)));
+            let else_s = else_a
+                .as_ref()
+                .map(|a| Box::new(expand_alt(prods, a, depth, span)));
             *depth -= 1;
-            Statement::new(StatementKind::If {
-                unique_priority: None,
-                condition: cond.clone(),
-                then_stmt: Box::new(then_s),
-                else_stmt: else_s,
-            }, span)
+            Statement::new(
+                StatementKind::If {
+                    unique_priority: None,
+                    condition: cond.clone(),
+                    then_stmt: Box::new(then_s),
+                    else_stmt: else_s,
+                },
+                span,
+            )
         }
         RsProd::Case(head, items, default) => {
             *depth += 1;
-            let mut case_items: Vec<CaseItem> = items.iter().map(|(pats, alt)| {
-                CaseItem {
+            let mut case_items: Vec<CaseItem> = items
+                .iter()
+                .map(|(pats, alt)| CaseItem {
                     patterns: pats.clone(),
                     is_default: false,
                     stmt: expand_alt(prods, alt, depth, span),
                     span,
                     pattern: None,
                     guard: None,
-                }
-            }).collect();
+                })
+                .collect();
             if let Some(d) = default {
                 case_items.push(CaseItem {
                     patterns: Vec::new(),
@@ -1782,30 +2845,47 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
                 });
             }
             *depth -= 1;
-            Statement::new(StatementKind::Case {
-                unique_priority: None,
-                kind: CaseKind::Case,
-                expr: head.clone(),
-                items: case_items,
-            }, span)
+            Statement::new(
+                StatementKind::Case {
+                    unique_priority: None,
+                    kind: CaseKind::Case,
+                    expr: head.clone(),
+                    items: case_items,
+                },
+                span,
+            )
         }
         RsProd::Repeat(n, body) => {
             *depth += 1;
             let b = expand_alt(prods, body, depth, span);
             *depth -= 1;
-            Statement::new(StatementKind::Repeat { count: n.clone(), body: Box::new(b) }, span)
+            Statement::new(
+                StatementKind::Repeat {
+                    count: n.clone(),
+                    body: Box::new(b),
+                },
+                span,
+            )
         }
         RsProd::RandJoin(items) => {
             // Treat as sequential for now.
-            let stmts: Vec<Statement> = items.iter().map(|p| expand_prod(prods, p, depth, span)).collect();
-            Statement::new(StatementKind::SeqBlock { name: None, stmts }, span)
+            let stmts: Vec<Statement> = items
+                .iter()
+                .map(|p| expand_prod(prods, p, depth, span))
+                .collect();
+            Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
         }
         RsProd::Break => Statement::new(StatementKind::Break, span),
         RsProd::Return => Statement::new(StatementKind::Return(None), span),
     }
 }
 
-fn expand_rs_ref(prods: &ProdMap, name: &str, depth: &mut u32, span: crate::ast::Span) -> Statement {
+fn expand_rs_ref(
+    prods: &ProdMap,
+    name: &str,
+    depth: &mut u32,
+    span: crate::ast::Span,
+) -> Statement {
     if *depth > 64 {
         return Statement::new(StatementKind::Null, span);
     }
@@ -1818,3 +2898,14 @@ fn expand_rs_ref(prods: &ProdMap, name: &str, depth: &mut u32, span: crate::ast:
         Statement::new(StatementKind::Null, span)
     }
 }
+
+/// Compiler directives that *close* a region rather than introduce a
+/// statement. They reach the parser unexpanded (the preprocessor knows them
+/// but never consumes them), so a statement-list loop that dispatches one to
+/// parse_statement desyncs on whatever terminator follows it.
+const CLOSING_DIRECTIVES: &[&str] = &[
+    "endprotect",
+    "endprotected",
+    "endcelldefine",
+    "end_keywords",
+];
