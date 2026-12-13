@@ -456,7 +456,8 @@ impl Widget for Button {
             ui.icon_slot(&icon, icon_size, text);
         }
         if !icon_only {
-            ui.text_leaf_range(ltr_label(ui, self.text.clone()), size, text, false);
+            let label = ltr_label(ui, self.text.clone());
+            ui.text_leaf_range(label, size, text, false);
             if let Some(icon) = self.icon_end {
                 ui.icon_slot(&icon, icon_size, text);
             }
