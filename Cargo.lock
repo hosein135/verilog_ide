@@ -692,8 +692,6 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8906bd40fc202b82df1ed091e162119f7b626ba10870745a494b2be983e3961d"
 dependencies = [
  "accesskit",
  "accesskit_winit",

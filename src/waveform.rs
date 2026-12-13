@@ -4,7 +4,8 @@
 //! Wellen is compiled with the rest of the crate. Surfer's own window is egui, so
 //! the traces, overview, and scope tree are drawn here with CPUI. Interaction
 //! follows Surfer: scroll zooms, drag pans, Ctrl-drag zooms to a range, Shift-drag
-//! measures, and a middle-button drag runs the compass gestures.
+//! measures, and a middle-button drag runs the compass gestures. The bottom bar
+//! is the time scrollbar; the signal list and scope tree each have a vertical one.
 
 use cpui::{Color, CursorIcon, Font, IconName, Key, KeyCode, Painter, Rect, Shortcut};
 use std::mem;
@@ -27,6 +28,9 @@ pub const WAVE_KEYS: &[Key] = &[
 
 const RULER_H: f32 = 26.0;
 const OVERVIEW_H: f32 = 26.0;
+const BAR_W: f32 = 10.0;
+const THUMB_MIN: f32 = 28.0;
+const EDGE_W: f32 = 7.0;
 const ROW_H: f32 = 26.0;
 const SCOPE_H: f32 = 22.0;
 const VALUE_W: f32 = 78.0;
@@ -245,7 +249,16 @@ enum Hit {
     Name(usize),
     Ruler,
     Wave { item: Option<usize> },
-    Overview,
+    /// The time-range thumb in the bottom scrollbar.
+    HThumb,
+    /// A resize edge of that thumb. `right` is the end of the visible range.
+    HEdge { right: bool },
+    /// The time scrollbar track, outside the thumb.
+    HTrack,
+    VThumb,
+    VTrack,
+    ScopeThumb,
+    ScopeTrack,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -257,7 +270,12 @@ enum Drag {
     Zoom { origin: f64 },
     ScopeSize { last_x: f32 },
     NameSize { last_x: f32 },
-    Overview,
+    /// `offset` is the pointer's time minus `view_start` where the drag began.
+    HThumb { offset: f64 },
+    HEdge { right: bool },
+    /// `grab` is the pointer's distance below the top of the thumb.
+    VThumb { grab: f32 },
+    ScopeThumb { grab: f32 },
     ScopeScroll { last_y: f32 },
     Reorder { item: usize },
     Gesture { origin: (f32, f32) },
@@ -297,6 +315,10 @@ struct Geo {
     overview_y: f32,
     overview_h: f32,
     body_h: f32,
+    /// Width reserved on the right for the signal scrollbar. Zero when the list fits.
+    vbar: f32,
+    /// Width of the scope scrollbar, drawn inside the scope column. Zero when it fits.
+    scope_bar: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -548,10 +570,30 @@ impl WaveView {
         match hit {
             Hit::ScopeSplit => self.drag = Drag::ScopeSize { last_x: at.0 },
             Hit::NameSplit => self.drag = Drag::NameSize { last_x: at.0 },
-            Hit::Overview => {
-                self.drag = Drag::Overview;
-                self.center_overview(at.0, geo);
+            Hit::HThumb => {
+                let time = self.overview_time(at.0, geo);
+                self.drag = Drag::HThumb {
+                    offset: time - self.view_start,
+                };
             }
+            Hit::HEdge { right } => self.drag = Drag::HEdge { right },
+            Hit::HTrack => self.page_time(at.0, geo),
+            Hit::VThumb => {
+                let grab = self
+                    .signal_thumb(geo)
+                    .map(|(start, _)| at.1 - start)
+                    .unwrap_or(0.0);
+                self.drag = Drag::VThumb { grab };
+            }
+            Hit::VTrack => self.page_signals(at.1, geo),
+            Hit::ScopeThumb => {
+                let grab = self
+                    .scope_thumb(geo)
+                    .map(|(start, _)| at.1 - start)
+                    .unwrap_or(0.0);
+                self.drag = Drag::ScopeThumb { grab };
+            }
+            Hit::ScopeTrack => self.page_scopes(at.1, geo),
             Hit::ScopeSignal(index) => {
                 self.pick_signal(index, notices);
                 self.drag = Drag::Pressed { at, hit };
@@ -631,7 +673,16 @@ impl WaveView {
                 self.name_width = (self.name_width + at.0 - last_x).clamp(NAME_MIN, NAME_MAX);
                 self.drag = Drag::NameSize { last_x: at.0 };
             }
-            Drag::Overview => self.center_overview(at.0, geo),
+            Drag::HThumb { offset } => self.move_time_thumb(self.overview_time(at.0, geo), offset),
+            Drag::HEdge { right } => self.move_time_edge(self.overview_time(at.0, geo), right),
+            Drag::VThumb { grab } => {
+                let y = self.scroll_from_thumb(at.1 - grab, geo.body_h, self.content_h());
+                self.scroll_y = y;
+            }
+            Drag::ScopeThumb { grab } => {
+                let y = self.scroll_from_thumb(at.1 - grab, geo.body_h, self.scope_content_h());
+                self.scope_scroll = y;
+            }
             Drag::ScopeScroll { last_y } => {
                 self.scope_scroll -= at.1 - last_y;
                 self.drag = Drag::ScopeScroll { last_y: at.1 };
@@ -721,7 +772,19 @@ impl WaveView {
         }
         let over_scope = geo.scope_w > 0.0 && at.0 < geo.scope_w;
         let over_name = at.0 >= geo.scope_w && at.0 < geo.wave_x;
-        let vertical = over_scope || over_name || input.command;
+        let over_vbar = geo.vbar > 0.0 && at.0 >= geo.wave_x + geo.wave_w && at.1 < geo.overview_y;
+        let over_time = geo.overview_h > 0.0 && at.1 >= geo.overview_y && at.0 >= geo.wave_x;
+        if over_time && !input.command && !input.shift {
+            let steps = if input.notches {
+                1.0
+            } else {
+                (input.scroll.abs() / 80.0).clamp(1.0, 4.0)
+            };
+            let fraction = if input.scroll > 0.0 { -0.1 } else { 0.1 } * f64::from(steps);
+            self.pan_fraction(fraction);
+            return;
+        }
+        let vertical = over_scope || over_name || over_vbar || input.command;
         if vertical && !input.shift {
             let dy = if input.notches {
                 input.scroll * 48.0
@@ -849,7 +912,10 @@ impl WaveView {
             return None;
         }
         match self.drag {
-            Drag::Pan { .. } | Drag::Overview => return Some(CursorIcon::Grabbing),
+            Drag::Pan { .. } | Drag::HThumb { .. } | Drag::VThumb { .. } | Drag::ScopeThumb { .. } => {
+                return Some(CursorIcon::Grabbing);
+            }
+            Drag::HEdge { .. } => return Some(CursorIcon::ResizeColumn),
             Drag::ScopeSize { .. } | Drag::NameSize { .. } => {
                 return Some(CursorIcon::ResizeColumn);
             }
@@ -864,8 +930,9 @@ impl WaveView {
             return None;
         };
         match self.hit(at, geo) {
-            Hit::ScopeSplit | Hit::NameSplit => Some(CursorIcon::ResizeColumn),
-            Hit::Wave { .. } | Hit::Ruler | Hit::Overview => Some(CursorIcon::Crosshair),
+            Hit::ScopeSplit | Hit::NameSplit | Hit::HEdge { .. } => Some(CursorIcon::ResizeColumn),
+            Hit::HThumb | Hit::VThumb | Hit::ScopeThumb => Some(CursorIcon::Grab),
+            Hit::Wave { .. } | Hit::Ruler => Some(CursorIcon::Crosshair),
             _ => None,
         }
     }
@@ -954,10 +1021,95 @@ impl WaveView {
         }
     }
 
-    fn center_overview(&mut self, x: f32, geo: &Geo) {
+    fn overview_time(&self, x: f32, geo: &Geo) -> f64 {
         let (min, max) = self.bounds();
         let frac = ((x - geo.wave_x) / geo.wave_w.max(1.0)).clamp(0.0, 1.0);
-        self.center_on(min + f64::from(frac) * (max - min));
+        min + f64::from(frac) * (max - min)
+    }
+
+    /// Left and right edges of the time-scrollbar thumb, in canvas pixels.
+    fn time_thumb(&self, geo: &Geo) -> (f32, f32) {
+        let (min, max) = self.bounds();
+        let full = (max - min).max(1.0);
+        let mut x0 =
+            geo.wave_x + ((self.view_start - min) / full).clamp(0.0, 1.0) as f32 * geo.wave_w;
+        let mut x1 =
+            geo.wave_x + ((self.view_end - min) / full).clamp(0.0, 1.0) as f32 * geo.wave_w;
+        let min_w = THUMB_MIN.min(geo.wave_w);
+        if x1 - x0 < min_w {
+            let mid = (x0 + x1) * 0.5;
+            x0 = (mid - min_w * 0.5).clamp(geo.wave_x, geo.wave_x + geo.wave_w - min_w);
+            x1 = x0 + min_w;
+        }
+        (x0, x1)
+    }
+
+    fn move_time_thumb(&mut self, pointer_time: f64, offset: f64) {
+        let span = self.span();
+        self.view_start = pointer_time - offset;
+        self.view_end = self.view_start + span;
+        self.clamp_view();
+    }
+
+    fn move_time_edge(&mut self, pointer_time: f64, right: bool) {
+        let (min, max) = self.bounds();
+        if right {
+            self.view_end = pointer_time.clamp(self.view_start + 1.0, max);
+        } else {
+            self.view_start = pointer_time.clamp(min, self.view_end - 1.0);
+        }
+        self.clamp_view();
+    }
+
+    fn page_time(&mut self, x: f32, geo: &Geo) {
+        let (x0, x1) = self.time_thumb(geo);
+        let page = self.span() * 0.9;
+        if x < x0 {
+            self.pan(-page);
+        } else if x > x1 {
+            self.pan(page);
+        }
+    }
+
+    fn signal_thumb(&self, geo: &Geo) -> Option<(f32, f32)> {
+        axis_thumb(self.scroll_y, self.content_h(), geo.body_h, RULER_H)
+    }
+
+    fn scope_thumb(&self, geo: &Geo) -> Option<(f32, f32)> {
+        axis_thumb(
+            self.scope_scroll,
+            self.scope_content_h(),
+            geo.body_h,
+            RULER_H,
+        )
+    }
+
+    fn scroll_from_thumb(&self, thumb_top: f32, view_h: f32, content: f32) -> f32 {
+        scroll_from_axis(thumb_top, content, view_h, RULER_H)
+    }
+
+    fn page_signals(&mut self, y: f32, geo: &Geo) {
+        let Some((start, end)) = self.signal_thumb(geo) else {
+            return;
+        };
+        let page = geo.body_h * 0.9;
+        if y < start {
+            self.scroll_y -= page;
+        } else if y > end {
+            self.scroll_y += page;
+        }
+    }
+
+    fn page_scopes(&mut self, y: f32, geo: &Geo) {
+        let Some((start, end)) = self.scope_thumb(geo) else {
+            return;
+        };
+        let page = geo.body_h * 0.9;
+        if y < start {
+            self.scope_scroll -= page;
+        } else if y > end {
+            self.scope_scroll += page;
+        }
     }
 
     fn anchor(&self) -> f64 {
@@ -1463,8 +1615,20 @@ impl WaveView {
             name_w = clamp_range(w * 0.42, 72.0, w);
         }
         let wave_x = scope_w + name_w;
-        let wave_w = (w - wave_x).max(1.0);
         let overview_y = (h - overview_h).max(RULER_H);
+        let body_h = (overview_y - RULER_H).max(1.0);
+        let room = (w - wave_x).max(1.0);
+        let vbar = if self.content_h() > body_h + 1.0 && room > BAR_W + 40.0 {
+            BAR_W
+        } else {
+            0.0
+        };
+        let scope_bar = if scope_w > BAR_W + 36.0 && self.scope_content_h() > body_h + 1.0 {
+            BAR_W
+        } else {
+            0.0
+        };
+        let wave_w = (room - vbar).max(1.0);
         Geo {
             scope_w,
             name_w,
@@ -1472,20 +1636,55 @@ impl WaveView {
             wave_w,
             overview_y,
             overview_h,
-            body_h: (overview_y - RULER_H).max(1.0),
+            body_h,
+            vbar,
+            scope_bar,
         }
     }
 
     fn hit(&self, at: (f32, f32), geo: &Geo) -> Hit {
         let (x, y) = at;
-        if geo.scope_w > SPLIT && (x - geo.scope_w).abs() <= SPLIT && y >= RULER_H {
+        let in_body = y >= RULER_H && y < geo.overview_y;
+        if geo.scope_w > SPLIT && (x - geo.scope_w).abs() <= SPLIT && in_body {
             return Hit::ScopeSplit;
         }
-        if (x - geo.wave_x).abs() <= SPLIT && y >= RULER_H && x > geo.scope_w {
+        if (x - geo.wave_x).abs() <= SPLIT && in_body && x > geo.scope_w {
             return Hit::NameSplit;
         }
+        if geo.vbar > 0.0
+            && x >= geo.wave_x + geo.wave_w
+            && y >= RULER_H
+            && y < geo.overview_y
+        {
+            return match self.signal_thumb(geo) {
+                Some((start, end)) if y >= start && y <= end => Hit::VThumb,
+                Some(_) => Hit::VTrack,
+                None => Hit::None,
+            };
+        }
+        if geo.scope_bar > 0.0 && y >= RULER_H && y < geo.overview_y {
+            let bar_x = geo.scope_w - SPLIT - geo.scope_bar;
+            if x >= bar_x && x < geo.scope_w - SPLIT {
+                return match self.scope_thumb(geo) {
+                    Some((start, end)) if y >= start && y <= end => Hit::ScopeThumb,
+                    Some(_) => Hit::ScopeTrack,
+                    None => Hit::None,
+                };
+            }
+        }
         if geo.overview_h > 0.0 && y >= geo.overview_y && x >= geo.wave_x {
-            return Hit::Overview;
+            let (x0, x1) = self.time_thumb(geo);
+            let wide = x1 - x0 > EDGE_W * 3.0;
+            if wide && x >= x0 && x <= x0 + EDGE_W {
+                return Hit::HEdge { right: false };
+            }
+            if wide && x >= x1 - EDGE_W && x <= x1 {
+                return Hit::HEdge { right: true };
+            }
+            if x >= x0 && x <= x1 {
+                return Hit::HThumb;
+            }
+            return Hit::HTrack;
         }
         if y < RULER_H {
             return if x >= geo.wave_x {
@@ -1842,6 +2041,12 @@ pub fn paint(painter: &mut Painter, view: &WaveView) {
 
     if geo.overview_h > 0.0 {
         draw_overview(painter, view, &geo, bg, muted, grid, accent, cursor_color);
+    }
+    if geo.vbar > 0.0 {
+        draw_vbar(painter, view, &geo, fg, muted);
+    }
+    if geo.scope_bar > 0.0 {
+        draw_scope_bar(painter, view, &geo, fg, muted);
     }
     if let Some(Preview::Reorder { y }) = view.preview {
         let y = y.clamp(RULER_H, geo.overview_y);
@@ -2289,32 +2494,99 @@ fn draw_overview(
     cursor: Color,
 ) {
     let y = geo.overview_y;
-    painter.rect(
-        Rect::new(0.0, y, geo.wave_x + geo.wave_w, geo.overview_h),
-        bg,
-    );
-    painter.line((0.0, y), (geo.wave_x + geo.wave_w, y), 1.0, grid);
+    let full_w = geo.wave_x + geo.wave_w + geo.vbar;
+    painter.rect(Rect::new(0.0, y, full_w, geo.overview_h), bg);
+    painter.line((0.0, y), (full_w, y), 1.0, grid);
     painter.text(
         Font::ui(11.0),
         (geo.scope_w + 8.0, y + 6.0),
         "Overview",
         muted,
     );
+    let track_y = y + 4.0;
+    let track_h = (geo.overview_h - 8.0).max(4.0);
+    painter.rounded(
+        Rect::new(geo.wave_x, track_y, geo.wave_w, track_h),
+        4.0,
+        muted.alpha(0.18),
+    );
+    let (x0, x1) = view.time_thumb(geo);
+    let dragging = matches!(view.drag, Drag::HThumb { .. } | Drag::HEdge { .. });
+    let thumb = if dragging { accent.alpha(0.9) } else { accent.alpha(0.62) };
+    painter.rounded(Rect::new(x0, track_y, (x1 - x0).max(4.0), track_h), 4.0, thumb);
+    if x1 - x0 > EDGE_W * 3.0 {
+        let mid = y + geo.overview_h * 0.5;
+        painter.line((x0 + 4.0, mid - 4.0), (x0 + 4.0, mid + 4.0), 2.0, bg);
+        painter.line((x1 - 4.0, mid - 4.0), (x1 - 4.0, mid + 4.0), 2.0, bg);
+    }
     let (min, max) = view.bounds();
     let full = (max - min).max(1.0);
-    let x0 = geo.wave_x + ((view.view_start - min) / full).clamp(0.0, 1.0) as f32 * geo.wave_w;
-    let x1 = geo.wave_x + ((view.view_end - min) / full).clamp(0.0, 1.0) as f32 * geo.wave_w;
-    painter.rounded(
-        Rect::new(x0, y + 6.0, (x1 - x0).max(4.0), geo.overview_h - 12.0),
-        3.0,
-        accent.alpha(0.28),
-    );
-    painter.line((x0, y + 5.0), (x0, y + geo.overview_h - 5.0), 2.0, accent);
-    painter.line((x1, y + 5.0), (x1, y + geo.overview_h - 5.0), 2.0, accent);
     if let Some(time) = view.cursor {
         let x = geo.wave_x + ((time - min) / full).clamp(0.0, 1.0) as f32 * geo.wave_w;
-        painter.line((x, y + 4.0), (x, y + geo.overview_h - 4.0), 1.5, cursor);
+        painter.line((x, y + 3.0), (x, y + geo.overview_h - 3.0), 1.5, cursor);
     }
+}
+
+fn draw_vbar(painter: &mut Painter, view: &WaveView, geo: &Geo, fg: Color, muted: Color) {
+    let Some((start, end)) = view.signal_thumb(geo) else {
+        return;
+    };
+    draw_vertical_bar(
+        painter,
+        geo.wave_x + geo.wave_w,
+        RULER_H,
+        geo.vbar,
+        geo.body_h,
+        start,
+        end,
+        matches!(view.drag, Drag::VThumb { .. }),
+        fg,
+        muted,
+    );
+}
+
+fn draw_scope_bar(painter: &mut Painter, view: &WaveView, geo: &Geo, fg: Color, muted: Color) {
+    let Some((start, end)) = view.scope_thumb(geo) else {
+        return;
+    };
+    draw_vertical_bar(
+        painter,
+        geo.scope_w - SPLIT - geo.scope_bar,
+        RULER_H,
+        geo.scope_bar,
+        geo.body_h,
+        start,
+        end,
+        matches!(view.drag, Drag::ScopeThumb { .. }),
+        fg,
+        muted,
+    );
+}
+
+fn draw_vertical_bar(
+    painter: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thumb_start: f32,
+    thumb_end: f32,
+    dragging: bool,
+    fg: Color,
+    muted: Color,
+) {
+    painter.rounded(Rect::new(x + 1.0, y + 2.0, (w - 2.0).max(2.0), (h - 4.0).max(2.0)), 4.0, muted.alpha(0.22));
+    let thumb = if dragging { fg.alpha(0.72) } else { fg.alpha(0.42) };
+    painter.rounded(
+        Rect::new(
+            x + 1.0,
+            thumb_start,
+            (w - 2.0).max(2.0),
+            (thumb_end - thumb_start).max(4.0),
+        ),
+        4.0,
+        thumb,
+    );
 }
 
 fn draw_gesture(
@@ -2806,6 +3078,29 @@ fn assemble(traces: Vec<Trace>, scale: Scale, t_min: u64, t_max: u64) -> WaveVie
     }
 }
 
+/// Thumb `(start, end)` along a vertical track that begins at `origin`.
+fn axis_thumb(scroll: f32, content: f32, view: f32, origin: f32) -> Option<(f32, f32)> {
+    if content <= view + 0.5 || view < 1.0 {
+        return None;
+    }
+    let thumb = (view * view / content).clamp(THUMB_MIN.min(view), view);
+    let max_scroll = (content - view).max(1.0);
+    let travel = (view - thumb).max(1.0);
+    let start = origin + (scroll.clamp(0.0, max_scroll) / max_scroll) * travel;
+    Some((start, start + thumb))
+}
+
+fn scroll_from_axis(thumb_top: f32, content: f32, view: f32, origin: f32) -> f32 {
+    if content <= view + 0.5 || view < 1.0 {
+        return 0.0;
+    }
+    let thumb = (view * view / content).clamp(THUMB_MIN.min(view), view);
+    let max_scroll = (content - view).max(0.0);
+    let travel = (view - thumb).max(1.0);
+    let frac = ((thumb_top - origin) / travel).clamp(0.0, 1.0);
+    frac * max_scroll
+}
+
 fn nice_ticks(start: f64, end: f64, target: usize) -> Vec<f64> {
     let span = (end - start).max(1.0);
     let raw = span / target.max(2) as f64;
@@ -2987,6 +3282,50 @@ mod tests {
     }
 
     #[test]
+    fn time_scrollbar_pans_from_the_grab_point_and_pages_the_track() {
+        let mut view = sample();
+        view.zoom_around(0.5, 20.0);
+        let geo = view.geo(800.0, 500.0);
+        let span = view.span();
+        let start = view.view_start;
+        let at = geo.wave_x + 120.0;
+        let offset = view.overview_time(at, &geo) - view.view_start;
+        view.move_time_thumb(view.overview_time(at + 80.0, &geo), offset);
+        assert!((view.span() - span).abs() < 0.01);
+        assert!(view.view_start > start + 1.0);
+
+        let mut view = sample();
+        view.zoom_around(0.5, 20.0);
+        let geo = view.geo(800.0, 500.0);
+        let (x0, x1) = view.time_thumb(&geo);
+        view.page_time(x0 - 4.0, &geo);
+        assert!(view.view_start < 1.0);
+        assert!((view.span() - 20.0).abs() < 0.01);
+        view.page_time(x1 + 400.0, &geo);
+        assert!(view.view_start > 1.0);
+    }
+
+    fn time_scrollbar_edge_changes_the_visible_span() {
+        let mut view = sample();
+        view.zoom_around(0.5, 20.0);
+        let before = view.span();
+        view.move_time_edge(view.view_end - 8.0, true);
+        assert!(view.span() < before - 1.0);
+        assert!((view.view_start - 10.0).abs() < 0.01);
+    }
+
+    fn signal_scrollbar_maps_the_thumb_onto_the_list() {
+        let mut view = sample();
+        let geo = view.geo(800.0, 100.0);
+        assert!(geo.vbar > 0.0);
+        let max = view.content_h() - geo.body_h;
+        let (start, end) = view.signal_thumb(&geo).expect("signal thumb");
+        let top = RULER_H + geo.body_h - (end - start);
+        view.scroll_y = view.scroll_from_thumb(top, geo.body_h, view.content_h());
+        assert!((view.scroll_y - max).abs() < 0.5);
+        assert!(start >= RULER_H);
+    }
+
     fn hierarchy_splits_on_dots_outside_brackets() {
         let (parts, local) = split_hier("tb.bus[7:0].value");
         assert_eq!(parts, vec!["tb".to_string(), "bus[7:0]".to_string()]);

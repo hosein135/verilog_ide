@@ -1,4 +1,4 @@
-//! Startup choices: new project, open folder, sample, and recent folders.
+//! Startup choices: new project, open folder, and recent folders.
 
 use crate::icons::language_icon;
 use crate::language::ProjectLanguage;
@@ -10,7 +10,6 @@ pub enum StartChoice {
     None,
     New(ProjectLanguage),
     OpenFolder,
-    Sample(ProjectLanguage),
     Recent(usize),
     Dismiss,
 }
@@ -71,13 +70,6 @@ fn primary_actions(ui: &mut Ui<'_>, allow_close: bool) -> StartChoice {
         .text_sm()
         .muted();
 
-    section(ui, "Samples");
-    if action(ui, "Verilog half adder", IconName::FileCode, false) {
-        choice = StartChoice::Sample(ProjectLanguage::Verilog);
-    }
-    if action(ui, "VHDL half adder", IconName::Braces, false) {
-        choice = StartChoice::Sample(ProjectLanguage::Vhdl);
-    }
     if allow_close && action(ui, "Close", IconName::Close, false) {
         choice = StartChoice::Dismiss;
     }

@@ -71,54 +71,6 @@ impl IdeProject {
     }
 }
 
-/// Locate the bundled `samples/` directory (repo or cwd).
-pub fn locate_samples_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-
-    if let Ok(env) = std::env::var("VERILOG_IDE_SAMPLES_DIR") {
-        if !env.is_empty() {
-            candidates.push(PathBuf::from(env));
-        }
-    }
-
-    candidates.push(PathBuf::from("samples"));
-
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("samples"));
-        candidates.extend(walk_up(cwd).into_iter().map(|p| p.join("samples")));
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("samples"));
-            candidates.extend(
-                walk_up(dir.to_path_buf())
-                    .into_iter()
-                    .map(|p| p.join("samples")),
-            );
-        }
-    }
-
-    candidates.into_iter().find(|p| {
-        p.is_dir()
-            && (p.join("half_adder").join("half_adder.v").is_file()
-                || p.join("half_adder.v").is_file()
-                || p.join("half_adder_vhdl").join("half_adder.vhd").is_file())
-    })
-}
-
-/// Bundled sample for `language`, if this tree has one.
-pub fn locate_language_sample(language: ProjectLanguage) -> Option<PathBuf> {
-    let samples = locate_samples_dir()?;
-    match language {
-        ProjectLanguage::Verilog => locate_half_adder_sample(),
-        ProjectLanguage::Vhdl => {
-            let nested = samples.join("half_adder_vhdl");
-            nested.join("half_adder.vhd").is_file().then_some(nested)
-        }
-    }
-}
-
 /// Folder where File → New Project creates a directory.
 pub fn default_projects_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -380,36 +332,12 @@ pub fn delete_file(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| format!("Delete failed: {e}"))
 }
 
-fn walk_up(mut start: PathBuf) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    loop {
-        if !start.pop() {
-            break;
-        }
-        out.push(start.clone());
-    }
-    out
-}
-
 /// First Verilog source file under `root` (sorted by path).
 pub fn find_first_verilog(root: &Path) -> Option<PathBuf> {
     let mut files = Vec::new();
     collect_verilog_files(root, &mut files);
     files.sort();
     files.into_iter().next()
-}
-
-/// The bundled Verilog half-adder sample, if this tree has one.
-pub fn locate_half_adder_sample() -> Option<PathBuf> {
-    let samples = locate_samples_dir()?;
-    let nested = samples.join("half_adder");
-    if nested.join("half_adder.v").is_file() && nested.join("half_adder_tb.v").is_file() {
-        Some(nested)
-    } else if samples.join("half_adder.v").is_file() {
-        Some(samples)
-    } else {
-        None
-    }
 }
 
 /// Files to open when a folder is loaded: the design, then its testbench.

@@ -4,13 +4,12 @@ Desktop IDE for **Verilog** and **VHDL**, written in Rust with [CPUI](https://gi
 
 ## Features
 
-- Welcome window on startup: load a sample, create a Verilog or VHDL project, or open a folder as the project. Recent folders are listed there and under **File**
+- Welcome window on startup: create a Verilog or VHDL project, or open a folder as the project. Recent folders are listed there and under **File**
 - Activity bar for Explorer, Search, and Run, plus a command palette, Go to File, Go to Line, and search across the folder
 - Explorer tree with indent guides, file-type icons, and a context menu to create, rename, delete, and copy a path. Ctrl-click and Shift-click select more than one file
 - Dark theme by default, with Light under **View → Appearance**
 - Multi-tab editor with syntax highlighting for Verilog and VHDL. The status bar shows the caret line and column
 - New design / testbench templates for the project's language
-- **Samples** menu: Verilog half adder (`samples/half_adder`) and VHDL half adder (`samples/half_adder_vhdl`)
 - **Run** (F5): Verilog and VHDL both use [xezim](https://github.com/aionhw/xezim) (`vhd` branch) and write a `.vcd`
 - **Text / Wave** for the active `.vcd`, `.fst`, or `.ghw` sits at the top of the text editor and the waveform viewer. Traces are drawn with [wellen](https://github.com/ekiwi/wellen) from [Surfer](https://gitlab.com/surfer-project/surfer), with Surfer-style zoom, pan, markers, measure, and value formats
 - **Anon VCD**: flatten and rename the open `.vcd` with [vcd-anon](https://gitlab.com/surfer-project/vcd-anon). Writes `name.anon.vcd` and `name.anon.mapping.txt`
@@ -58,7 +57,7 @@ Useful flags:
 
 Create or open a project, then click **Run** (or press **F5**).
 
-Verilog and VHDL projects simulate with the bundled [xezim](https://github.com/aionhw/xezim) simulator **in-process** and write a `.vcd`. VHDL support is the `vhd` branch (not `main`): xezim lowers the VHDL to SystemVerilog, and a small wrapper calls `$dumpfile` / `$dumpvars` so the run writes a VCD directly. `--fst` can write an FST, but this IDE does not use that path. The Verilog sample is `samples/half_adder/half_adder.v` and `half_adder_tb.v`. The VHDL sample is `samples/half_adder_vhdl/half_adder.vhd` and `half_adder_tb.vhd`.
+Verilog and VHDL projects simulate with the bundled [xezim](https://github.com/aionhw/xezim) simulator **in-process** and write a `.vcd`. VHDL support is the `vhd` branch (not `main`): xezim lowers the VHDL to SystemVerilog, and a small wrapper calls `$dumpfile` / `$dumpvars` so the run writes a VCD directly. `--fst` can write an FST, but this IDE does not use that path.
 
 ## Waveforms (Surfer / wellen)
 
@@ -109,8 +108,8 @@ vendor/xezim-core Vendored xezim-core @ 5c78c90a (xezim path/patch dep)
 vendor/surfer     Vendored [Surfer](https://gitlab.com/surfer-project/surfer) v0.7.0
 vendor/vcd-anon   Vendored [vcd-anon](https://gitlab.com/surfer-project/vcd-anon)
 vendor/wave2saif  Vendored [wave2saif](https://gitlab.com/surfer-project/wave2saif)
-samples/half_adder       Verilog half adder and testbench
-samples/half_adder_vhdl  VHDL half adder and testbench
+vendor/cpui       Vendored [CPUI](https://github.com/DEEIX-AI/cpui) 0.2.1 (button labels start at the left, LTR)
+samples/           Half-adder sources used by simulator tests
 assets/           Application icon
 scripts/host-prep.sh  Git, disk, and Nix preflight used by run.sh
 Cargo.lock        Pinned Rust crate graph
@@ -123,6 +122,6 @@ run.sh                 Bootstrap Nix + run inside flake env
 
 ## GUI stack
 
-- [CPUI](https://github.com/DEEIX-AI/cpui) 0.2, an immediate-mode UI rendered on the CPU (no Vulkan/OpenGL/nixGL)
+- [CPUI](https://github.com/DEEIX-AI/cpui) 0.2, vendored at `vendor/cpui`, an immediate-mode UI rendered on the CPU (no Vulkan/OpenGL/nixGL). Button labels are left-aligned and left-to-right
 
 Works on non-NixOS Linux without [nixGL](https://github.com/nix-community/nixGL) or GPU drivers.

@@ -37,8 +37,6 @@ cpui::actions! {
         Save = "save",
         SaveAll = "save-all",
         CloseProject = "close-project",
-        SampleVerilog = "sample-verilog",
-        SampleVhdl = "sample-vhdl",
         Find = "find",
         Refresh = "refresh",
         ViewText = "view-text",
@@ -248,7 +246,7 @@ impl VerilogIde {
             search_focus: false,
             open: Vec::new(),
             active: None,
-            console: "Open a folder as a project, create one, or load a sample.\n".into(),
+            console: "Open a folder as a project, or create one.\n".into(),
             problems: Vec::new(),
             bottom: BottomTab::Console,
             bottom_visible: true,
@@ -471,14 +469,6 @@ impl VerilogIde {
             Cmd::Save => self.save_active(),
             Cmd::SaveAll => self.save_all(),
             Cmd::CloseProject => self.close_project(),
-            Cmd::SampleVerilog => {
-                self.dialog = None;
-                self.open_sample(ui, ProjectLanguage::Verilog);
-            }
-            Cmd::SampleVhdl => {
-                self.dialog = None;
-                self.open_sample(ui, ProjectLanguage::Vhdl);
-            }
             Cmd::Find => {
                 self.dialog = Some(Dialog::Find {
                     query: self.search_query.clone(),
@@ -1284,7 +1274,7 @@ impl VerilogIde {
                             ui.icon(IconName::Cpu).size(28);
                             ui.heading("Verilog IDE");
                         });
-                        ui.text("Load a sample, create a project, or open a folder.")
+                        ui.text("Create a project, or open a folder.")
                             .muted();
                         choice = welcome::start_panel(ui, &recent, true, false);
                     });
@@ -1716,9 +1706,14 @@ impl VerilogIde {
         let title = dialog_title(&dialog);
         let mut next = dialog;
         let mut action = DialogAction::None;
-        let _ = ui.dialog(DIALOG).title(title).children(|ui| {
+        let mut closed = false;
+        let _ = ui.dialog(DIALOG).children(|ui| {
+            closed = popup_header(ui, &title);
             fill_dialog(ui, &mut next, &mut action);
         });
+        if closed {
+            action = DialogAction::Cancel;
+        }
         match action {
             DialogAction::None => self.dialog = Some(next),
             DialogAction::Cancel => {
@@ -1758,17 +1753,22 @@ impl VerilogIde {
         }
         let recent = self.recent.clone();
         let mut choice = StartChoice::None;
-        let _ = ui.dialog(DIALOG).title("Welcome").children(|ui| {
+        let mut closed = false;
+        let _ = ui.dialog(DIALOG).children(|ui| {
+            closed = popup_header(ui, "Welcome");
             ui.row().gap(8).items_center().children(|ui| {
                 ui.icon(IconName::Cpu).size(22);
                 ui.text("Verilog · VHDL");
             });
-            ui.text("Load a sample, create a project, or open a folder.")
+            ui.text("Create a project, or open a folder.")
                 .muted();
             ui.scroll().h(440).children(|ui| {
                 choice = welcome::start_panel(ui, &recent, false, true);
             });
         });
+        if closed {
+            choice = StartChoice::Dismiss;
+        }
         self.apply_start(ui, choice);
     }
 
@@ -1780,13 +1780,6 @@ impl VerilogIde {
                 self.dialog = None;
                 ui.close_dialog(DIALOG);
                 self.pick_folder(ui);
-            }
-            StartChoice::Sample(language) => {
-                self.dialog = None;
-                self.open_sample(ui, language);
-                if self.dialog.is_none() {
-                    ui.close_dialog(DIALOG);
-                }
             }
             StartChoice::Recent(index) => {
                 if let Some(item) = self.recent.get(index).cloned() {
@@ -1815,7 +1808,9 @@ impl VerilogIde {
         let files = self.files_index.clone();
         let root = self.project_root();
         let mut pick = None;
-        let _ = ui.dialog(DIALOG).title(title).children(|ui| {
+        let mut closed = false;
+        let _ = ui.dialog(DIALOG).children(|ui| {
+            closed = popup_header(ui, title);
             let submitted = ui
                 .text_input(&mut query)
                 .placeholder(placeholder)
@@ -1894,6 +1889,11 @@ impl VerilogIde {
                 }
             });
         });
+        if closed {
+            self.dialog = None;
+            ui.close_dialog(DIALOG);
+            return;
+        }
         if let Some(pick) = pick {
             self.apply_palette(ui, pick);
         } else {
@@ -1989,23 +1989,6 @@ impl VerilogIde {
         self.dialog = Some(Dialog::NewFile {
             name: format!("untitled.{ext}"),
         });
-    }
-
-    fn open_sample(&mut self, ui: &Ui<'_>, language: ProjectLanguage) {
-        if let Some(sample) = project::locate_language_sample(language) {
-            self.open_project(ui, sample, Some(language));
-            let which = match language {
-                ProjectLanguage::Verilog => {
-                    "Opened the Verilog half adder. Press F5 to simulate with xezim.\n"
-                }
-                ProjectLanguage::Vhdl => {
-                    "Opened the VHDL half adder. Press F5 to simulate with xezim.\n"
-                }
-            };
-            self.log(which);
-        } else {
-            self.log_err("That bundled sample was not found under samples/.");
-        }
     }
 
     fn open_active_wave_as(&mut self, ui: &Ui<'_>, mode: OpenMode) {
@@ -3267,16 +3250,6 @@ fn command_catalog() -> &'static [CommandEntry] {
             cmd: Cmd::Welcome,
         },
         CommandEntry {
-            label: "Verilog Half Adder",
-            icon: IconName::FileCode,
-            cmd: Cmd::SampleVerilog,
-        },
-        CommandEntry {
-            label: "VHDL Half Adder",
-            icon: IconName::Braces,
-            cmd: Cmd::SampleVhdl,
-        },
-        CommandEntry {
             label: "Go to File…",
             icon: IconName::File,
             cmd: Cmd::QuickOpen,
@@ -3464,6 +3437,27 @@ fn rank_file(rel: &str, query: &str) -> u8 {
     } else {
         2
     }
+}
+
+/// Title row for a popup, with a button that removes it. Returns true when that button is pressed.
+fn popup_header(ui: &mut Ui<'_>, title: &str) -> bool {
+    let mut close = false;
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.text(title).font_semibold();
+        ui.spacer();
+        if ui
+            .button("Close")
+            .icon(IconName::Close)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip("Close")
+            .clicked()
+        {
+            close = true;
+        }
+    });
+    close
 }
 
 fn dialog_title(dialog: &Dialog) -> String {
